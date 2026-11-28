@@ -668,6 +668,41 @@ async def health():
     return {"ok": True, "service": "onexbet-search"}
 
 
+@app.get("/upcoming")
+async def upcoming():
+    """All upcoming fixtures for the known leagues (the same line leg
+    the search falls back to), in one call. The Live Sports page loads
+    this once at startup so its single search bar can match a team
+    instantly from data already in hand — like the Movies search —
+    instead of asking the mirror on every keystroke. Bounded at 30s:
+    a degraded mirror must not hang the call forever."""
+    async with httpx.AsyncClient(trust_env=False) as client:
+        for base in [MIRRORS[0], MIRRORS[0]] + MIRRORS[1:]:
+            try:
+                games = await asyncio.wait_for(
+                    fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES),
+                    timeout=30,
+                )
+            except Exception:
+                continue
+            if games:
+                games.sort(key=lambda a: a.get("startTs") or 0)
+                return {
+                    "source": "1xbet",
+                    "games": games,
+                    "fetchedAt": datetime.now(timezone.utc).isoformat(),
+                }
+    return JSONResponse(
+        status_code=502,
+        content={
+            "source": "1xbet",
+            "games": [],
+            "fetchedAt": datetime.now(timezone.utc).isoformat(),
+            "error": "1xbet unreachable from this server",
+        },
+    )
+
+
 @app.get("/search")
 async def search(q: str = Query(default="")):
     last_error = ""
