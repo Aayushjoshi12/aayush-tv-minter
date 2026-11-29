@@ -624,91 +624,108 @@ async function resolveLivetv(ref) {
   if (!gowmUrl.startsWith("http")) return null;
   const eidM = gowmUrl.match(/[?&]eid=(\d+)/);
   const eid = eidM ? eidM[1] : "";
+  const t0 = Date.now();
+  // Round 8: the p2p chain is flaky (tvope hosts 403/timeout, links
+  // page slow) — a single failure used to return the gowm iframe at
+  // once, and the 22:39 NPT check saw Server 4 play via that iframe
+  // (0 azplay58.me requests in the capture) after ~15s of black.
+  // Retry the chain once when the first attempt fails fast, so a
+  // transient upstream failure still yields the native .m3u8. The
+  // elapsed guards keep the total under the player's 12s resolve
+  // cap. A confirmed YouTube event returns the iframe immediately
+  // (no retry) — the early returns below exit the function.
   let p2pHosts = null;
   if (eid) {
     const m = livetvP2pMemo.get(eid);
     if (m && Date.now() - m.ts < LIVETV_P2P_MEMO_TTL_MS) p2pHosts = m.hosts;
   }
-  if (!p2pHosts) {
-    p2pHosts = [];
-    const pushP2p = (host, id) => {
-      if (host && id && !p2pHosts.some((h) => h.host === host && h.id === id)) p2pHosts.push({ host, id });
-    };
-    // The P2P embed URL, when a page names it outright. Note it
-    // is protocol-relative (src="//emb.tvpNN.xyz/p2p/?id=...").
-    const collectP2p = (html) => {
-      if (!html) return;
-      const p2pM = html.match(/(?:https?:)?\/\/(emb\.tvp\d+\.xyz)\/p2p\/\?id=(\d+)/);
-      if (p2pM) { pushP2p(p2pM[1], p2pM[2]); return; }
-      const idM = html.match(/\/p2p\/\?id=(\d+)/);
-      if (idM) {
-        for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) pushP2p(h, idM[1]);
-      }
-    };
-    // The gowm fetch and the links-page race run CONCURRENTLY:
-    // gowm hangs the full 3s from datacentre IPs, and the old
-    // code waited for it before even starting the links page.
-    const gowmP = fetchWithTimeout(gowmUrl, 3000)
-      .then((r) => (r.ok ? r.text() : ""))
-      .catch(() => "");
-    if (eid) {
-      // Links page: race the two known hosts (livetv.sx answers;
-      // livetv-924.me 403s datacentre IPs at times). Each href
-      // carries c=<channel> and, later in the query, lid=<link>;
-      // the webplayer is fetched from the winning host.
-      const links = await firstOk(
-        ["livetv.sx", "livetv-924.me"].map((h) => "https://" + h + "/player/links/ru/" + eid),
-        3000
-      );
-      if (links) {
-        const host = new URL(links.url).hostname;
-        const tvopeLinks = [...links.text.matchAll(/webplayer2\.php\?t=tvope&(?:amp;)?c=(\d+)[^"'\s]*/g)].slice(0, 2);
-        const wpHtmls = await Promise.all(
-          tvopeLinks.map((tl) => {
-            const cid = tl[1];
-            const lidM = tl[0].match(/(?:&|&amp;)lid=(\d+)/);
-            const lid = lidM ? lidM[1] : "";
-            return fetchWithTimeout(
-              "https://" + host + "/webplayer2.php?t=tvope&c=" + cid + "&lang=ru&eid=" + eid + (lid ? "&lid=" + lid : ""),
-              2500
-            )
-              .then((r) => (r.ok ? r.text() : ""))
-              .catch(() => "");
-          })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (!p2pHosts) {
+      p2pHosts = [];
+      const pushP2p = (host, id) => {
+        if (host && id && !p2pHosts.some((h) => h.host === host && h.id === id)) p2pHosts.push({ host, id });
+      };
+      // The P2P embed URL, when a page names it outright. Note it
+      // is protocol-relative (src="//emb.tvpNN.xyz/p2p/?id=...").
+      const collectP2p = (html) => {
+        if (!html) return;
+        const p2pM = html.match(/(?:https?:)?\/\/(emb\.tvp\d+\.xyz)\/p2p\/\?id=(\d+)/);
+        if (p2pM) { pushP2p(p2pM[1], p2pM[2]); return; }
+        const idM = html.match(/\/p2p\/\?id=(\d+)/);
+        if (idM) {
+          for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) pushP2p(h, idM[1]);
+        }
+      };
+      // The gowm fetch and the links-page race run CONCURRENTLY:
+      // gowm hangs the full 3s from datacentre IPs, and the old
+      // code waited for it before even starting the links page.
+      const gowmP = fetchWithTimeout(gowmUrl, 3000)
+        .then((r) => (r.ok ? r.text() : ""))
+        .catch(() => "");
+      if (eid) {
+        // Links page: race the two known hosts (livetv.sx answers;
+        // livetv-924.me 403s datacentre IPs at times). Each href
+        // carries c=<channel> and, later in the query, lid=<link>;
+        // the webplayer is fetched from the winning host.
+        const links = await firstOk(
+          ["livetv.sx", "livetv-924.me"].map((h) => "https://" + h + "/player/links/ru/" + eid),
+          3000
         );
-        for (const h of wpHtmls) collectP2p(h);
+        if (links) {
+          const host = new URL(links.url).hostname;
+          const tvopeLinks = [...links.text.matchAll(/webplayer2\.php\?t=tvope&(?:amp;)?c=(\d+)[^"'\s]*/g)].slice(0, 2);
+          const wpHtmls = await Promise.all(
+            tvopeLinks.map((tl) => {
+              const cid = tl[1];
+              const lidM = tl[0].match(/(?:&|&amp;)lid=(\d+)/);
+              const lid = lidM ? lidM[1] : "";
+              return fetchWithTimeout(
+                "https://" + host + "/webplayer2.php?t=tvope&c=" + cid + "&lang=ru&eid=" + eid + (lid ? "&lid=" + lid : ""),
+                2500
+              )
+                .then((r) => (r.ok ? r.text() : ""))
+                .catch(() => "");
+            })
+          );
+          for (const h of wpHtmls) collectP2p(h);
+        }
       }
+      if (!p2pHosts.length) {
+        // No tvope link found (or no eid): fall back to the gowm
+        // page itself, which may name the p2p embed outright — or
+        // a YouTube embed, which means iframe only.
+        const webHtml = await gowmP;
+        if (webHtml) {
+          if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
+          const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
+          if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
+          collectP2p(webHtml);
+        }
+      }
+      if (p2pHosts.length && eid) livetvP2pMemo.set(eid, { ts: Date.now(), hosts: p2pHosts });
     }
     if (!p2pHosts.length) {
-      // No tvope link found (or no eid): fall back to the gowm
-      // page itself, which may name the p2p embed outright — or
-      // a YouTube embed, which means iframe only.
-      const webHtml = await gowmP;
-      if (webHtml) {
-        if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
-        const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
-        if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
-        collectP2p(webHtml);
+      if (attempt === 0 && Date.now() - t0 < 6000) { p2pHosts = null; continue; }
+      return { kind: "iframe", url: gowmUrl };
+    }
+    // The emb.tvp hosts are mirrors: one may block an IP
+    // ("Website Access Blocked") while a sibling answers — race
+    // them all instead of trying them one by one (old code paid
+    // up to 1.2s per 403, six times).
+    const p2pTries = [];
+    for (const { host, id } of p2pHosts) {
+      for (const h of [host, "emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) {
+        if (!p2pTries.some((t) => t.host === h && t.id === id)) p2pTries.push({ host: h, id });
       }
     }
-    if (p2pHosts.length && eid) livetvP2pMemo.set(eid, { ts: Date.now(), hosts: p2pHosts });
+    const stream = await firstStream(
+      p2pTries.slice(0, 6).map(({ host, id }) => "https://" + host + "/p2p/?id=" + id),
+      1500
+    );
+    if (stream) return { kind: "hls", url: stream };
+    if (attempt === 0 && Date.now() - t0 < 8000) { p2pHosts = null; continue; }
+    return { kind: "iframe", url: gowmUrl };
   }
-  if (!p2pHosts.length) return { kind: "iframe", url: gowmUrl };
-  // The emb.tvp hosts are mirrors: one may block an IP
-  // ("Website Access Blocked") while a sibling answers — race
-  // them all instead of trying them one by one (old code paid
-  // up to 1.2s per 403, six times).
-  const p2pTries = [];
-  for (const { host, id } of p2pHosts) {
-    for (const h of [host, "emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) {
-      if (!p2pTries.some((t) => t.host === h && t.id === id)) p2pTries.push({ host: h, id });
-    }
-  }
-  const stream = await firstStream(
-    p2pTries.slice(0, 6).map(({ host, id }) => "https://" + host + "/p2p/?id=" + id),
-    1500
-  );
-  if (stream) return { kind: "hls", url: stream };
   return { kind: "iframe", url: gowmUrl };
 }
 
