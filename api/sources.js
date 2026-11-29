@@ -7,26 +7,58 @@
 // only by kind/ref/quality; the site labels them Server 1, 2, 3...
 //
 // GET /api/sources?home=<team1>&away=<team2>
-//   -> { home, away, sources: [{kind, ref, quality}], fetchedAt }
+//   -> { home, away, sources: [{kind, ref, quality}], startTs, status, fetchedAt }
 // GET /api/sources?list=1
 //   -> { matches: [{home, away, league, sport, startTs, status, sources}],
 //        fetchedAt }
 // GET /api/sources?...&debug=1 -> + { debug: {<upstream>: {ok, ms, n} } }
+// GET /api/sources?resolve=1&kind=<kind>&ref=<ref>[&iframe=<embed url>]
+//   -> { kind: 'hls'|'dash', url[, key] } for a directly playable
+//      link minted fresh at click time (never stored), or
+//      { kind: 'iframe', url } when only the embed exists.
+//      No-store: resolved links are signed and time-limited.
 //
 // Source kinds:
 //   tvapp     ref = numeric id, native HLS via the TVApp minter
 //             /stream?id=<id> (1080p, needs the StripLoader)
 //   footybite ref = numeric id, native HLS via the Footybite minter
 //             /stream?id=<id> (best variant, usually 720p)
-//   iframe    ref = full embed URL (StreamFree, ppv, Pitsport,
-//             FlyEmbed, BINTV, DaddyLive, LiveTV)
-//   hls       ref = direct .m3u8 URL (none wired yet)
+//   sf        ref = StreamFree stream key, resolved at click time to
+//             a signed .m3u8 (1080p, CORS-open, verified live);
+//             iframe field = the embed URL as fallback
+//   ppv       ref = ppv.st embed URL (iframe only — no direct link
+//             is exposed anywhere; its player resolves the stream
+//             at runtime via an obfuscated same-origin POST)
+//   pit       ref = Pitsport program id, resolved at click time to
+//             a direct HLS URL via the embed's watch API
+//             (unverified in a real browser: the minted URL 403s
+//             from datacentre IPs, so the browser is the judge)
+//   fly       ref = FlyEmbed IframeURL (iframe only — its ticket
+//             URL is built at runtime inside an obfuscated player
+//             script; the embed still works)
+//   bintv     ref = BINTV event embed URL, resolved at click time to
+//             a direct DASH manifest + ClearKey from the page's
+//             STREAM object; iframe field = the embed URL
+//   livetv    ref = LiveTV gowm.php URL, resolved at click time to a
+//             direct .m3u8 from the webplayer's P2P page (tvope
+//             events only; youtube events stay iframes)
+//   iframe    ref = full embed URL (DaddyLive — its player never got
+//             past the robot/Turnstile gates, so no direct link)
+//   hls       ref = direct .m3u8 URL (already resolved)
+//   dash      ref = direct DASH manifest URL (+ key for ClearKey)
 //
-// Ranking (best first): TVApp native 1080p, StreamFree 1080p iframe,
-// Footybite native, ppv HD, Pitsport HD/UHD, FlyEmbed, BINTV,
-// DaddyLive, LiveTV. Native HLS outranks iframes at the same quality
-// because the site's hls.js buffer config makes it the smoothest;
-// the 1080p iframe is the best non-native source.
+// Ranking (best first): TVApp native 1080p, StreamFree direct 1080p,
+// Footybite native 720p, BINTV direct DASH, LiveTV direct HLS,
+// Pitsport direct HD/UHD, ppv HD iframe, FlyEmbed iframe,
+// DaddyLive iframe. Direct native playback outranks iframes at the
+// same quality because it carries no ad-wrapped embed page.
+//
+// Status / startTs: every collector reports the match's kickoff
+// (startTs, unix seconds) and whether it is live or upcoming, so
+// the list page can show soon-cards and the player can wait
+// instead of auto-playing an empty pre-kickoff embed. A match
+// whose kickoff is more than 12h away, or that ended over 3h ago,
+// is skipped entirely.
 //
 // NOTE (Vercel Hobby 12-function limit, see VERCEL_NOTES.md): api/
 // held 10 function files before this one; this is #11. Do not add
@@ -59,9 +91,13 @@ const PPV_API = "https://api.ppv.st/api/streams";
 const PIT_API = "https://pitsport.st/api/v1";
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 const BINTV_API = "https://api.bintv.link/api/public/bintvjson";
+const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
   "https://livetv910.me/export/webmasters.php?s=0&lang=en";
+const SF_EMBED = "https://strmfree.st/embed";
+const SF_KEY_API = "https://strmfree.st/get-stream-key";
+const PIT_WATCH_API = "https://api.embdlol.st/watch";
 
 // Short team-name aliases, same idea as onexbet.js SEARCH_ALIASES:
 // "barca" must match "barcelona", "man utd" must match
@@ -104,6 +140,15 @@ function json(res, status, obj) {
     "Cache-Control",
     "public, s-maxage=30, stale-while-revalidate=60"
   );
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(obj));
+}
+
+// Resolved links are signed and time-limited: never cached.
+function jsonNoStore(res, status, obj) {
+  cors(res);
+  res.setHeader("Cache-Control", "no-store");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.end(JSON.stringify(obj));
@@ -218,6 +263,311 @@ function timed(promise) {
   );
 }
 
+// Live/upcoming from a kickoff (startTs, unix seconds) and an
+// optional end (endsAt, unix seconds). Live from kickoff until
+// the end (or +3h when the end is unknown); upcoming when the
+// kickoff is within the next 12h; null otherwise (too far out,
+// or finished) — the caller skips the entry.
+function statusFor(startTs, endsAt) {
+  if (typeof startTs !== "number" || !startTs) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
+  if (now >= startTs && now < end) return "live";
+  if (startTs > now && startTs <= now + 12 * 3600) return "upcoming";
+  return null;
+}
+
+// "2026-11-29" + "21:00" as UTC -> unix seconds (or null).
+function parseUtcDateTime(dateStr, timeStr) {
+  const dm = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const tm = String(timeStr || "").match(/^(\d{1,2}):(\d{2})/);
+  if (!dm || !tm) return null;
+  return Math.floor(
+    Date.UTC(+dm[1], +dm[2] - 1, +dm[3], +tm[1], +tm[2]) / 1000
+  );
+}
+
+// "HH:MM" today as UTC -> unix seconds (or null).
+function parseUtcTimeToday(timeStr) {
+  const tm = String(timeStr || "").match(/^(\d{1,2}):(\d{2})/);
+  if (!tm) return null;
+  const d = new Date();
+  return Math.floor(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), +tm[1], +tm[2]) / 1000
+  );
+}
+
+async function fetchWithTimeout(url, ms, opts) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms || FETCH_MS);
+  try {
+    return await fetch(url, {
+      headers: { "User-Agent": UA, Accept: "*/*" },
+      signal: ctrl.signal,
+      ...(opts || {}),
+    });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// --- click-time resolvers ------------------------------------------
+// Each takes a source entry's ref (+ optional iframe fallback
+// URL) and returns {kind:'hls'|'dash', url[, key]} for a directly
+// playable link, {kind:'iframe', url} when only the embed exists,
+// or null when nothing can be produced. Signed links are minted
+// fresh per call and never stored — the same model as the
+// TVApp/Footybite minters.
+
+// StreamFree: the embed page carries a per-variant token map
+// ("{key}1080p": {_t, _ta, _e, _s, _sa}); get-stream-key picks
+// the playlist path (origin -> /live/, other -> /live-cdn/,
+// externalcdn -> /live-externalcdn/). The signed playlist is
+// verified (200 + #EXTM3U) before it is returned — the token map
+// lists variants that sometimes do not serve (720p 404'd once).
+function sfTokens(embedHtml, variantKey) {
+  const esc = variantKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = embedHtml.match(new RegExp('"' + esc + '"\\s*:\\s*\\{([^}]*)\\}'));
+  if (!m) return null;
+  const body = m[1];
+  const get = (k) => {
+    const mm = body.match(
+      new RegExp('"' + k + '"\\s*:\\s*(?:"([^"]+)"|(\\d+))')
+    );
+    return mm ? mm[1] || mm[2] : null;
+  };
+  const t = { _t: get("_t"), _ta: get("_ta"), _e: get("_e"), _s: get("_s"), _sa: get("_sa") };
+  if (!t._t || !t._ta || !t._e || !t._s || !t._sa) return null;
+  return t;
+}
+
+async function resolveStreamfree(ref, iframeUrl) {
+  const key = String(ref || "").trim();
+  if (!key) return null;
+  const embedUrl =
+    iframeUrl && String(iframeUrl).startsWith("http")
+      ? String(iframeUrl)
+      : SF_EMBED + "/soccer/" + key + "1080p";
+  const variant = embedUrl.split("/").pop() || key + "1080p";
+  let embedHtml = "";
+  let keyInfo = null;
+  try {
+    const [embedRes, keyRes] = await Promise.all([
+      fetchWithTimeout(embedUrl, 2500).then((r) => (r.ok ? r.text() : "")).catch(() => ""),
+      fetchWithTimeout(SF_KEY_API + "/" + encodeURIComponent(key), 2500)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]);
+    embedHtml = embedRes || "";
+    keyInfo = keyRes;
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  if (!embedHtml) return { kind: "iframe", url: embedUrl };
+  if (keyInfo && keyInfo.is_external && keyInfo.external_url) {
+    return { kind: "hls", url: String(keyInfo.external_url) };
+  }
+  const server = keyInfo && keyInfo.server_name ? String(keyInfo.server_name) : "origin";
+  const path =
+    server === "origin"
+      ? "/live/"
+      : server === "externalcdn"
+        ? "/live-externalcdn/"
+        : "/live-cdn/";
+  const baseVariant = variant.replace(/\d+$/, "");
+  const candidates = [
+    variant,
+    baseVariant + "2",
+    baseVariant + "3",
+    baseVariant + "4",
+    baseVariant + "5",
+    key + "720p",
+    key + "540p",
+    key + "360p",
+  ];
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    const tok = sfTokens(embedHtml, cand);
+    if (!tok) continue;
+    const url =
+      "https://strmfree.st" +
+      path +
+      cand +
+      "/index.m3u8?_t=" + encodeURIComponent(tok._t) +
+      "&_ta=" + encodeURIComponent(tok._ta) +
+      "&_e=" + encodeURIComponent(tok._e) +
+      "&_s=" + encodeURIComponent(tok._s) +
+      "&_sa=" + encodeURIComponent(tok._sa);
+    try {
+      const r = await fetchWithTimeout(url, 2500);
+      if (!r.ok) continue;
+      const body = await r.text();
+      if (body.includes("#EXTM3U")) return { kind: "hls", url };
+    } catch (e) {
+      continue;
+    }
+  }
+  return { kind: "iframe", url: embedUrl };
+}
+
+// Pitsport: /programs/{id}/play gives the embed URL; the embed's
+// watch API mints the direct HLS URL. NOTE: the minted URL 403s
+// when fetched from a datacentre IP (this server included) —
+// that is an IP gate, not proof the browser will fail, so the URL
+// is returned unverified and the player's fallthrough is the
+// judge. If the browser also 403s, the player advances to the
+// next server.
+async function resolvePitsport(ref) {
+  const id = String(ref || "").trim();
+  if (!id) return null;
+  let embedUrl = null;
+  try {
+    const play = await fetchJson(PIT_API + "/programs/" + encodeURIComponent(id) + "/play", 2500);
+    const vid = play && play.data && play.data.video ? play.data.video : null;
+    embedUrl = vid && vid.embedUrl ? String(vid.embedUrl) : null;
+    if (!embedUrl && play && play.data && Array.isArray(play.data.videos) && play.data.videos[0]) {
+      embedUrl = String(play.data.videos[0].embedUrl || "");
+    }
+  } catch (e) {
+    return null;
+  }
+  if (!embedUrl) return null;
+  const uuid = embedUrl.split("/").pop();
+  if (!uuid) return { kind: "iframe", url: embedUrl };
+  try {
+    const r = await fetchWithTimeout(PIT_WATCH_API, 2500, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ watchId: uuid }),
+    });
+    if (!r.ok) return { kind: "iframe", url: embedUrl };
+    const j = await r.json().catch(() => null);
+    const url = j && typeof j.url === "string" && j.url.startsWith("http") ? j.url : null;
+    if (!url) return { kind: "iframe", url: embedUrl };
+    return { kind: "hls", url, iframe: embedUrl };
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
+  }
+}
+
+// BINTV events: the embed page carries a STREAM object with a
+// direct DASH manifest (kind "dash") and ClearKey key, or an HLS
+// URL (kind "hls"). The manifest is CORS * and loads from the
+// browser; the page's JS has an hls branch too.
+async function resolveBintv(ref) {
+  const embedUrl = String(ref || "").trim();
+  if (!embedUrl.startsWith("http")) return null;
+  let html = "";
+  try {
+    const r = await fetchWithTimeout(embedUrl, 3000, {
+      headers: { Referer: BINTV_REFERER },
+    });
+    if (!r.ok) return { kind: "iframe", url: embedUrl };
+    html = await r.text();
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  const m = html.match(/var\s+STREAM\s*=\s*(\{[^<]*?\})\s*;?\s*</) ||
+    html.match(/var\s+STREAM\s*=\s*(\{[\s\S]*?\})\s*;?\n/);
+  if (!m) return { kind: "iframe", url: embedUrl };
+  let s = null;
+  try {
+    s = JSON.parse(m[1]);
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  if (!s || typeof s.url !== "string" || !s.url.startsWith("http")) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  if (s.kind === "dash") {
+    const key = Array.isArray(s.key) && s.key.length === 2 ? [String(s.key[0]), String(s.key[1])] : null;
+    return { kind: "dash", url: s.url, key };
+  }
+  if (s.kind === "hls") return { kind: "hls", url: s.url };
+  return { kind: "iframe", url: embedUrl };
+}
+
+// LiveTV: gowm.php returns the webplayer page itself. A
+// YouTube event embeds youtube.com directly (no P2P stream
+// exists for it — iframe only). A P2P (tvope) event embeds the
+// P2P player page (emb.tvpNN.xyz/p2p/?id=<id>), whose page
+// statically contains the direct .m3u8 (CORS *, verified live).
+async function resolveLivetv(ref) {
+  const gowmUrl = String(ref || "").trim();
+  if (!gowmUrl.startsWith("http")) return null;
+  let webHtml = "";
+  try {
+    const r = await fetchWithTimeout(gowmUrl, 3000);
+    if (!r.ok) return { kind: "iframe", url: gowmUrl };
+    webHtml = await r.text();
+  } catch (e) {
+    return { kind: "iframe", url: gowmUrl };
+  }
+  if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
+  const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
+  if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
+  // The P2P embed URL, when the page names it outright. Note it
+  // is protocol-relative (src="//emb.tvpNN.xyz/p2p/?id=...").
+  const p2pM = webHtml.match(/(?:https?:)?\/\/(emb\.tvp\d+\.xyz)\/p2p\/\?id=(\d+)/);
+  const p2pHosts = [];
+  if (p2pM) p2pHosts.push({ host: p2pM[1], id: p2pM[2] });
+  else {
+    const idM = webHtml.match(/\/p2p\/\?id=(\d+)/);
+    if (idM) {
+      for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) {
+        p2pHosts.push({ host: h, id: idM[1] });
+      }
+    }
+  }
+  if (!p2pHosts.length) return { kind: "iframe", url: gowmUrl };
+  for (const { host, id } of p2pHosts) {
+    try {
+      const r = await fetchWithTimeout("https://" + host + "/p2p/?id=" + id, 1500);
+      if (!r.ok) continue;
+      const html = await r.text();
+      const sm = html.match(/window\.__p2pPlayer\s*=\s*\{[\s\S]*?"stream"\s*:\s*"([^"]+)"/) ||
+        html.match(/"stream"\s*:\s*"(https:[^"]+\/index\.m3u8[^"]*)"/);
+      if (sm && sm[1]) {
+        // The stream URL is protocol-relative ("//host/...") —
+        // pin it to https for the player's hls.js.
+        const url = sm[1].startsWith("//") ? "https:" + sm[1] : sm[1];
+        return { kind: "hls", url };
+      }
+    } catch (e) {
+      continue;
+    }
+  }
+  return { kind: "iframe", url: gowmUrl };
+}
+
+async function resolveSource(kind, ref, iframeUrl) {
+  switch (kind) {
+    case "sf":
+      return resolveStreamfree(ref, iframeUrl);
+    case "pit":
+      return resolvePitsport(ref);
+    case "bintv":
+      return resolveBintv(ref);
+    case "livetv":
+      return resolveLivetv(ref);
+    case "ppv":
+    case "fly":
+      // No direct link is exposed for these (see header notes) —
+      // the embed is the only route.
+      return ref && String(ref).startsWith("http")
+        ? { kind: "iframe", url: String(ref) }
+        : null;
+    case "hls":
+      return { kind: "hls", url: String(ref) };
+    case "dash":
+      return { kind: "dash", url: String(ref) };
+    default:
+      return null;
+  }
+}
+
 // --- upstream collectors -------------------------------------------
 // Each returns an array of candidate entries:
 // { home, away, league, sport, startTs, status, src: {kind, ref, quality} }
@@ -230,13 +580,17 @@ async function collectTvapp(home, away, listMode) {
     for (const m of arr) {
       const teams = splitVs(m.title || "");
       if (!teams) continue;
+      const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
+      const endsAt = typeof m.endsAt === "number" ? Math.floor(m.endsAt / 1000) : null;
+      const status = startTs ? statusFor(startTs, endsAt) : "live";
+      if (startTs && !status) continue; // too far out or finished
       out.push({
         home: teams.home,
         away: teams.away,
         league: "",
         sport: "",
-        startTs: typeof m.date === "number" ? Math.floor(m.date / 1000) : null,
-        status: "live",
+        startTs,
+        status,
         src: { kind: "tvapp", ref: String(m.id), quality: "1080p" },
       });
     }
@@ -246,14 +600,18 @@ async function collectTvapp(home, away, listMode) {
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
   const data = await fetchJson(TVAPP_API + "/find" + q);
   if (!data || !data.id) return [];
+  const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
+  const endsAt = typeof data.endsAt === "number" ? Math.floor(data.endsAt / 1000) : null;
+  const status = startTs ? statusFor(startTs, endsAt) : "live";
+  if (startTs && !status) return [];
   return [
     {
       home,
       away,
       league: "",
       sport: "",
-      startTs: typeof data.date === "number" ? Math.floor(data.date / 1000) : null,
-      status: "live",
+      startTs,
+      status,
       src: { kind: "tvapp", ref: String(data.id), quality: "1080p" },
     },
   ];
@@ -278,13 +636,18 @@ async function collectFootybite(home, away, listMode) {
     for (const m of arr) {
       const teams = splitVs(clean(m.title || ""));
       if (!teams) continue;
+      const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
+      // The Footybite catalog is live matches; when a date is
+      // present it is honoured, otherwise the entry is live.
+      const status = startTs ? statusFor(startTs, null) : "live";
+      if (startTs && !status) continue;
       out.push({
         home: teams.home,
         away: teams.away,
         league: "",
         sport: "",
-        startTs: typeof m.date === "number" ? Math.floor(m.date / 1000) : null,
-        status: "live",
+        startTs,
+        status,
         src: { kind: "footybite", ref: String(m.id), quality: "720p" },
       });
     }
@@ -294,14 +657,17 @@ async function collectFootybite(home, away, listMode) {
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
   const data = await fetchJson(FB_API + "/find" + q);
   if (!data || !data.id) return [];
+  const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
+  const status = startTs ? statusFor(startTs, null) : "live";
+  if (startTs && !status) return [];
   return [
     {
       home,
       away,
       league: "",
       sport: "",
-      startTs: typeof data.date === "number" ? Math.floor(data.date / 1000) : null,
-      status: "live",
+      startTs,
+      status,
       src: { kind: "footybite", ref: String(data.id), quality: "720p" },
     },
   ];
@@ -315,14 +681,21 @@ async function collectStreamfree() {
     const t1 = (s.team1 && s.team1.name) || "";
     const t2 = (s.team2 && s.team2.name) || "";
     if (!t1 || !t2 || !s.iframe) continue;
+    const key = String(s.stream_key || "").trim();
+    if (!key) continue;
+    const startTs = typeof s.match_timestamp === "number" ? s.match_timestamp : null;
+    const status = startTs ? statusFor(startTs, null) : "live";
+    if (startTs && !status) continue;
     out.push({
       home: t1,
       away: t2,
       league: s.league || "",
       sport: s.category || "",
-      startTs: typeof s.match_timestamp === "number" ? s.match_timestamp : null,
-      status: "live",
-      src: { kind: "iframe", ref: String(s.iframe), quality: "1080p" },
+      startTs,
+      status,
+      // kind sf: the signed .m3u8 is resolved at click time
+      // (?resolve=1); `iframe` is the embed-URL fallback.
+      src: { kind: "sf", ref: key, quality: "1080p", iframe: String(s.iframe) },
     });
   }
   return out;
@@ -337,14 +710,18 @@ async function collectPpv() {
       if (!s || s.always_live || !s.iframe) continue;
       const teams = splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs "));
       if (!teams) continue;
+      const startsAt = typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null;
+      const endsAt = typeof s.ends_at === "number" && s.ends_at > 0 ? s.ends_at : null;
+      const status = startsAt ? statusFor(startsAt, endsAt) : "live";
+      if (startsAt && !status) continue;
       out.push({
         home: teams.home,
         away: teams.away,
         league: s.tag || g.category || "",
         sport: g.category || "",
-        startTs: typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null,
-        status: "live",
-        src: { kind: "iframe", ref: String(s.iframe), quality: "HD" },
+        startTs: startsAt,
+        status,
+        src: { kind: "ppv", ref: String(s.iframe), quality: "HD" },
       });
     }
   }
@@ -356,7 +733,6 @@ async function collectPitsport() {
   const d = (data && data.data) || {};
   const programs = [...(d.live || []), ...(d.upcoming || [])];
   const out = [];
-  const playable = [];
   for (const p of programs) {
     const title = String(p.titleText || "");
     // Only real "X vs Y" fixtures — session titles like
@@ -365,37 +741,26 @@ async function collectPitsport() {
     if (!teams || !p.programId) continue;
     const q =
       String(p.subtitle || "").toUpperCase().startsWith("UHD") ? "UHD" : "HD";
-    playable.push({ p, teams, q });
+    const startTs = typeof p.sessionStart === "number" ? p.sessionStart : null;
+    const status = startTs
+      ? statusFor(startTs, null)
+      : p.liveState === "live"
+        ? "live"
+        : "upcoming";
+    if (startTs && !status) continue;
+    // kind pit: the direct HLS URL is minted at click time by
+    // the resolver (?resolve=1&kind=pit) from the program id —
+    // no /play call here, so the list is no longer capped at 10.
+    out.push({
+      home: teams.home,
+      away: teams.away,
+      league: p.footer || "",
+      sport: p.competitionSlug || "",
+      startTs,
+      status,
+      src: { kind: "pit", ref: String(p.programId), quality: q },
+    });
   }
-  // The embed URL needs one /play call per matched program — only
-  // for programs that parse as a match, at most 10 in parallel.
-  const plays = await Promise.all(
-    playable.slice(0, 10).map(async ({ p, teams, q }) => {
-      try {
-        const play = await fetchJson(
-          PIT_API + "/programs/" + p.programId + "/play"
-        );
-        const url =
-          play && play.video && play.video.embedUrl
-            ? String(play.video.embedUrl)
-            : null;
-        if (!url) return null;
-        return {
-          home: teams.home,
-          away: teams.away,
-          league: p.footer || "",
-          sport: p.competitionSlug || "",
-          startTs:
-            typeof p.sessionStart === "number" ? p.sessionStart : null,
-          status: p.liveState === "live" ? "live" : "upcoming",
-          src: { kind: "iframe", ref: url, quality: q },
-        };
-      } catch (e) {
-        return null;
-      }
-    })
-  );
-  for (const x of plays) if (x) out.push(x);
   return out;
 }
 
@@ -405,14 +770,23 @@ async function collectFlyembed() {
   const out = [];
   for (const m of arr) {
     if (!m || !m.Team1 || !m.Team2 || !m.IframeURL) continue;
+    // Times are in Pakistan time (UTC+5): Deportivo vs
+    // Barcelona is listed 20:15 for a 21:00 NPT (15:15 UTC)
+    // kickoff, which matches UTC+5 exactly.
+    const startUtc = parseUtcDateTime(m.MatchDate, m.MatchStartTime);
+    const endUtc = parseUtcDateTime(m.MatchDate, m.MatchEndTime);
+    const startTs = startUtc != null ? startUtc - 5 * 3600 : null;
+    const endsAt = endUtc != null ? endUtc - 5 * 3600 : null;
+    const status = startTs ? statusFor(startTs, endsAt) : "live";
+    if (startTs && !status) continue;
     out.push({
       home: String(m.Team1),
       away: String(m.Team2),
       league: m.League || "",
       sport: m.Sport || "",
-      startTs: null,
-      status: "live",
-      src: { kind: "iframe", ref: String(m.IframeURL), quality: "" },
+      startTs,
+      status,
+      src: { kind: "fly", ref: String(m.IframeURL), quality: "" },
     });
   }
   return out;
@@ -429,14 +803,38 @@ async function collectBintv() {
       if (!teams) continue;
       const first = ev.Streams.find((s) => s && s.Iframe);
       if (!first) continue;
+      // "2026-11-29 08:15 UTC" -> unix seconds.
+      let startTs = null;
+      const dm = String(ev.Date || "").match(
+        /^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})/
+      );
+      if (dm)
+        startTs = Math.floor(
+          Date.UTC(+dm[1], +dm[2] - 1, +dm[3], +dm[4], +dm[5]) / 1000
+        );
+      const st = String(ev.Status || "").toLowerCase();
+      let status = null;
+      if (st === "live") {
+        // Listed live but the kickoff was over 3h ago — finished.
+        if (startTs && Math.floor(Date.now() / 1000) >= startTs + 3 * 3600) continue;
+        status = "live";
+      } else if (startTs) {
+        status = statusFor(startTs, null);
+        if (!status) continue;
+      } else {
+        status = st === "upcoming" ? "upcoming" : "live";
+      }
       out.push({
         home: teams.home,
         away: teams.away,
         league: ev.Category || "",
         sport: ev.Category || "",
-        startTs: null,
-        status: key === "Live Events" ? "live" : "upcoming",
-        src: { kind: "iframe", ref: String(first.Iframe), quality: "" },
+        startTs,
+        status,
+        // kind bintv: the direct DASH manifest + ClearKey are
+        // resolved at click time from the embed page's STREAM
+        // object; the embed URL is the fallback.
+        src: { kind: "bintv", ref: String(first.Iframe), quality: "", iframe: String(first.Iframe) },
       });
     }
   }
@@ -451,11 +849,20 @@ async function collectDaddy() {
   // watch.php?id=N links right after. NOTE: the time itself
   // contains a colon ("12:30"), so the trailing time is stripped
   // BEFORE taking the text after the last ":" — taking after the
-  // last colon first yields "00" and matches nothing.
+  // last colon first yields "00" and matches nothing. The time
+  // is UK time (GMT in November = UTC).
   const re = /data-title="([^"]*)"/g;
   let m;
   while ((m = re.exec(html)) !== null) {
     const rawTitle = m[1].replace(/&amp;/g, "&");
+    const timeM = rawTitle.match(/\s+(\d{1,2}):(\d{2})\s*$/);
+    let startTs = timeM ? parseUtcTimeToday(timeM[1] + ":" + timeM[2]) : null;
+    if (startTs) {
+      const now = Math.floor(Date.now() / 1000);
+      if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
+    }
+    const status = startTs ? statusFor(startTs, null) : "live";
+    if (startTs && !status) continue;
     const noTime = rawTitle.replace(/\s+\d{1,2}:\d{2}\s*$/, "").trim();
     const afterColon = noTime.includes(":")
       ? noTime.slice(noTime.lastIndexOf(":") + 1)
@@ -476,8 +883,8 @@ async function collectDaddy() {
       away,
       league: "",
       sport: "",
-      startTs: null,
-      status: "live",
+      startTs,
+      status,
       src: {
         kind: "iframe",
         ref: "https://thedaddy.li/stream/stream-" + idm[1] + ".php",
@@ -491,27 +898,42 @@ async function collectDaddy() {
 async function collectLivetv() {
   const html = await fetchText(LIVETV_WIDGET);
   const out = [];
+  // Each row carries its kickoff in <td class="time">HH:MM</td>
+  // (UTC) and the match as a gowm.php link. Rows without a link
+  // (<span class="grey">) have no webplayer and are skipped.
+  // The middle part is bounded (4000 chars) so the regex stays
+  // fast over the whole widget.
   const re =
-    /href="\/gowm\.php\?lid=(\d+)&(?:amp;)?eid=(\d+)"[^>]*>([^<]+)<\/a>/g;
+    /<td class="time"[^>]*>\s*(\d{1,2}:\d{2})\s*<\/td>[\s\S]{0,4000}?href="\/gowm\.php\?lid=(\d+)&(?:amp;)?eid=(\d+)"[^>]*>([^<]+)<\/a>/g;
   let m;
   while ((m = re.exec(html)) !== null) {
-    const title = m[3]
+    const title = m[4]
       .replace(/&ndash;/g, "–")
       .replace(/&amp;/g, "&")
       .trim();
     const teams = splitVs(title);
     if (!teams) continue;
+    let startTs = parseUtcTimeToday(m[1]);
+    if (startTs) {
+      const now = Math.floor(Date.now() / 1000);
+      if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
+    }
+    const status = startTs ? statusFor(startTs, null) : "live";
+    if (startTs && !status) continue;
     out.push({
       home: teams.home,
       away: teams.away,
       league: "",
       sport: "",
-      startTs: null,
-      status: "live",
+      startTs,
+      status,
+      // kind livetv: the direct .m3u8 is resolved at click time
+      // from the webplayer's P2P page (tvope events); youtube
+      // events fall back to this same gowm URL as an iframe.
       src: {
-        kind: "iframe",
+        kind: "livetv",
         ref:
-          "https://livetv910.me/gowm.php?lid=" + m[1] + "&eid=" + m[2],
+          "https://livetv910.me/gowm.php?lid=" + m[2] + "&eid=" + m[3],
         quality: "",
       },
     });
@@ -519,22 +941,28 @@ async function collectLivetv() {
   return out;
 }
 
-// Rank order: native 1080p, 1080p iframe, native 720p, HD iframe,
-// unknown-quality iframes, gated/last-resort iframes.
+// Rank order (best first): native 1080p, direct 1080p, native
+// 720p, direct DASH, direct HLS, direct HD/UHD, HD iframe,
+// unknown iframe, gated last-resort iframe. Direct native
+// playback outranks iframes because it carries no ad-wrapped
+// embed page. Must match the rank table in streams.html's
+// sourceRank() — Server N is the same source on both.
 const RANK = {
   tvapp: 0,
-  streamfree: 1,
+  sf: 1,
   footybite: 2,
-  ppv: 3,
-  pitsport: 4,
-  flyembed: 5,
-  bintv: 6,
-  daddy: 7,
-  livetv: 8,
+  bintv: 3,
+  livetv: 4,
+  pit: 5, // UHD; HD pitsport is 6 (see rankKey)
+  ppv: 7,
+  fly: 8,
+  iframe: 9,
 };
 
-function rankKey(entry, tag) {
-  return RANK[tag] != null ? RANK[tag] : 9;
+function rankKey(src) {
+  if (!src) return 9;
+  if (src.kind === "pit") return src.quality === "UHD" ? 5 : 6;
+  return RANK[src.kind] != null ? RANK[src.kind] : 9;
 }
 
 function dedupeSources(list) {
@@ -585,6 +1013,32 @@ module.exports = async (req, res) => {
   const listMode = q.list === "1" || q.list === 1;
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
+
+  // Click-time resolver: mint a directly playable link for one
+  // source. Not cached, and deliberately outside the list/single
+  // cache below — every call mints fresh.
+  if (q.resolve === "1" || q.resolve === 1) {
+    const kind = String(q.kind || "").toLowerCase();
+    const ref = String(q.ref || "");
+    const iframeUrl = String(q.iframe || "");
+    if (!kind || !ref) {
+      jsonNoStore(res, 400, {
+        error: "Pass ?resolve=1&kind=<kind>&ref=<ref>.",
+      });
+      return;
+    }
+    try {
+      const r = await resolveSource(kind, ref, iframeUrl);
+      if (!r) {
+        jsonNoStore(res, 502, { error: "Could not resolve this source." });
+        return;
+      }
+      jsonNoStore(res, 200, r);
+    } catch (e) {
+      jsonNoStore(res, 502, { error: "Resolver failed." });
+    }
+    return;
+  }
 
   if (!listMode && (!home || !away)) {
     json(res, 400, {
@@ -672,7 +1126,7 @@ module.exports = async (req, res) => {
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
-      m._rank.push(rankKey(e, e._tag));
+      m._rank.push(rankKey(e.src));
     }
     const outMatches = matches
       .map((m) => {
@@ -701,13 +1155,22 @@ module.exports = async (req, res) => {
       );
     });
     const ordered = hits
-      .map((e) => ({ src: e.src, r: rankKey(e, e._tag) }))
+      .map((e) => ({ src: e.src, r: rankKey(e.src) }))
       .sort((a, b) => a.r - b.r)
       .map((x) => x.src);
+    const startTsList = hits
+      .map((e) => e.startTs)
+      .filter((t) => typeof t === "number" && t > 0);
     out = {
       home,
       away,
       sources: dedupeSources(ordered),
+      startTs: startTsList.length ? Math.min(...startTsList) : null,
+      status: hits.some((e) => e.status === "live")
+        ? "live"
+        : hits.some((e) => e.status === "upcoming")
+          ? "upcoming"
+          : "",
       fetchedAt: new Date().toISOString(),
     };
   }
