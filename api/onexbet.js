@@ -537,6 +537,46 @@ async function featuredGames(base) {
   return data.map(normalizeFeatured).filter(Boolean);
 }
 
+// Raw live lists for the Discord bot (mode=raw): the bot's tick
+// reads the mirror directly from the VM, and the mirror
+// black-holes the VM's IP for hours at a time — while Vercel's
+// egress still reaches it. The bot falls back to this endpoint
+// when its direct fetch fails, so its panel keeps ticking.
+// Returns the two lists UN-normalized (the bot's own detail
+// builder consumes the raw games1x2 shape). Same two parallel
+// fetches as searchGames, each capped at 5s; throws when both
+// legs fail so the caller tries the next mirror.
+async function rawLive(base) {
+  function leg(p) {
+    return Promise.race([
+      p,
+      new Promise((res) => setTimeout(() => res(null), 5000)),
+    ]);
+  }
+  const [liveData, featData] = await Promise.all([
+    leg(
+      fetchJson(
+        base,
+        "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
+        "/en/live/football"
+      ).catch(() => null)
+    ),
+    leg(
+      fetchJson(
+        base,
+        "/service-api/main-live-feed/v3/topGamesByStat?" + TOP_PARAMS,
+        "/en/live/football"
+      ).catch(() => null)
+    ),
+  ]);
+  if (!Array.isArray(liveData) && !Array.isArray(featData))
+    throw new Error("raw live lists failed");
+  return {
+    games1x2: Array.isArray(liveData) ? liveData : [],
+    top: Array.isArray(featData) ? featData : [],
+  };
+}
+
 // Top Games, all sports: the featured list (topGamesByStat) is
 // football-only in practice, so the board's "all sports" section
 // is built from the live list instead — up to 2 live games per
@@ -1426,11 +1466,24 @@ export default async function handler(req, res) {
   const featured = mode === "featured";
   const scoreboard = mode === "scoreboard";
   const search = mode === "search";
+  const raw = mode === "raw";
   const tried = [];
   let lastError = "";
   for (const base of MIRRORS) {
     tried.push(base);
     try {
+      if (raw) {
+        const r = await rawLive(base);
+        json(res, 200, {
+          source: "1xbet",
+          league: "Raw",
+          mirror: base,
+          fetchedAt: new Date().toISOString(),
+          games1x2: r.games1x2,
+          top: r.top,
+        });
+        return;
+      }
       if (search) {
         const dbg = debug ? { line: [], stages: {} } : null;
         const r = await searchGames(base, (req.query && req.query.q) || "", dbg);
@@ -1485,7 +1538,7 @@ export default async function handler(req, res) {
 
   const out = {
     source: "1xbet",
-    league: featured ? "featured" : search ? "Search" : "Nepal Premier League",
+    league: featured ? "featured" : search ? "Search" : raw ? "Raw" : "Nepal Premier League",
     mirror: null,
     fetchedAt: new Date().toISOString(),
     games: [],
