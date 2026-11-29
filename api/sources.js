@@ -52,6 +52,9 @@
 // Pitsport direct HD/UHD, ppv HD iframe, FlyEmbed iframe,
 // DaddyLive iframe. Direct native playback outranks iframes at the
 // same quality because it carries no ad-wrapped embed page.
+// DaddyLive is hidden entirely when a direct source plays for the
+// same match (see hideAdServer) — its iframe carries an ad overlay
+// that cannot be stripped, and no direct link exists for it.
 //
 // Status / startTs: every collector reports the match's kickoff
 // (startTs, unix seconds) and whether it is live or upcoming, so
@@ -76,7 +79,10 @@
 //   to landing pages, not embeds) and is skipped.
 // - DaddyLive's player never played in the user's Chrome (robot /
 //   Turnstile gates, JWPlayer 232404) — it ranks last, as a
-//   last-resort alternate only.
+//   last-resort alternate only. MRET capture 29 Nov 2026 proved no
+//   direct link exists for it (video arrives over WebRTC P2P — zero
+//   manifest/segment requests), so hideAdServer drops it whenever
+//   a direct source plays for the same match.
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -1133,6 +1139,39 @@ function dedupeSources(list) {
   return out;
 }
 
+// DaddyLive ad-server guard: the DaddyLive iframe carries an ad
+// overlay ("Click this button" + gift box) that cannot be
+// stripped from inside a cross-origin iframe, and the MRET
+// network capture proved (29 Nov 2026) there is no direct HTTP
+// stream link to pull — the video arrives over WebRTC P2P, so no
+// manifest or segment request ever appears in the capture. The
+// only fix is not showing that server when a clean (direct /
+// native) one plays for the same match. If DaddyLive is the
+// match's ONLY source it is kept — a stream with ads beats no
+// stream. Applies to both the single-match and list responses.
+const DIRECT_KINDS = {
+  tvapp: true, // native HLS via the TVApp minter
+  footybite: true, // native HLS via the Footybite minter
+  sf: true, // resolves to a signed .m3u8 at click time
+  pit: true, // resolves to a direct HLS URL at click time
+  bintv: true, // resolves to direct DASH/HLS at click time
+  livetv: true, // resolves to a direct .m3u8 at click time (tvope)
+};
+
+function isDaddy(src) {
+  return (
+    src &&
+    src.kind === "iframe" &&
+    String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0
+  );
+}
+
+function hideAdServer(sources) {
+  if (!sources.some((s) => DIRECT_KINDS[s.kind])) return sources;
+  const kept = sources.filter((s) => !isDaddy(s));
+  return kept.length ? kept : sources;
+}
+
 // Two team names refer to the same team when one normalized form
 // contains the other ("deportivo" vs "deportivo la coruna") or
 // when every word of one appears in the other ("inter" vs
@@ -1290,7 +1329,7 @@ module.exports = async (req, res) => {
           .map((s, i) => ({ s, r: m._rank[i] }))
           .sort((a, b) => a.r - b.r)
           .map((x) => x.s);
-        const sources = dedupeSources(order);
+        const sources = hideAdServer(dedupeSources(order));
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -1320,7 +1359,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: dedupeSources(ordered),
+      sources: hideAdServer(dedupeSources(ordered)),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
