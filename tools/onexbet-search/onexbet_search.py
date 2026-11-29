@@ -25,6 +25,7 @@ fails, the site falls back to the Vercel search.
 """
 import asyncio
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -724,11 +725,50 @@ def _cache_stale(key):
 # from cache or 502 immediately. The mirror flaps back on its own,
 # and the breaker lets it back in after a minute.
 _MIRROR_DOWN_UNTIL = {}
-_MIRROR_DOWN_SECS = 60.0
+_MIRROR_DOWN_SECS = float(os.environ.get("ONEXBET_BREAKER_SECS", "60"))
 def _mirror_down(base):
     return time.monotonic() < _MIRROR_DOWN_UNTIL.get(base, 0)
 def _mirror_mark_down(base):
     _MIRROR_DOWN_UNTIL[base] = time.monotonic() + _MIRROR_DOWN_SECS
+
+
+_PROBE_RUNNING = set()
+
+async def _probe_mirror(base):
+    """Background re-probe after the breaker expires: one cheap live
+    fetch to see if the mirror is back. It never runs inside a user
+    request, so no request ever pays the 10s probe for a dead mirror.
+    Success clears the breaker (the next search fetches live);
+    failure re-marks it down for another 60s (fetch_json does that)."""
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            await fetch_json(
+                client, base,
+                "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
+                "/en/live/football",
+            )
+        _MIRROR_DOWN_UNTIL.pop(base, None)
+    except Exception:
+        pass
+    finally:
+        _PROBE_RUNNING.discard(base)
+
+
+def _skip_mirror(base):
+    """True when this request must not touch the mirror for `base`:
+    it is down (breaker warm), or it was down and its 60s are up —
+    in that case a background probe is started instead and this
+    request still skips it, so the probe never costs a user-visible
+    request its 10s. False when the mirror was never down (a first
+    failure pays the normal fetch cost, which is correct)."""
+    if _mirror_down(base):
+        return True
+    if base in _MIRROR_DOWN_UNTIL:
+        if base not in _PROBE_RUNNING:
+            _PROBE_RUNNING.add(base)
+            asyncio.create_task(_probe_mirror(base))
+        return True
+    return False
 
 
 class MirrorDown(Exception):
@@ -760,7 +800,7 @@ async def upcoming():
     if cached is not None:
         return cached
     async with httpx.AsyncClient(trust_env=False) as client:
-        for base in [MIRRORS[0]] + MIRRORS[1:]:
+        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
             try:
                 games, _ = await asyncio.wait_for(
                     fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES),
@@ -798,15 +838,20 @@ async def search(q: str = Query(default="")):
     if cached is not None:
         return cached
     last_error = ""
-    # Mirror 1 is worth one retry when it flakes fast (a reset /
-    # 529 on one call) — but NOT when it fails slow (a timeout /
-    # black-hole): that means the mirror is tar-pitting this IP,
-    # and retrying it at once is what keeps the IP blocked.
-    mirror1_retry_wanted = True
+    # Mirrors the breaker says to skip (down, or expired with a
+    # background probe already checking) are left out entirely —
+    # no request ever pays the 10s probe for a dead mirror.
+    live_bases = [b for b in MIRRORS if not _skip_mirror(b)]
+    # The first live mirror is worth one retry when it flakes fast
+    # (a reset / 529 on one call) — but NOT when it fails slow (a
+    # timeout / black-hole): that means the mirror is tar-pitting
+    # this IP, and retrying it at once is what keeps it blocked.
+    first_retry_wanted = True
     async with httpx.AsyncClient(trust_env=False) as client:
-        attempts = [MIRRORS[0], MIRRORS[0]] + MIRRORS[1:]
+        attempts = ([live_bases[0], live_bases[0]] + live_bases[1:]
+                    if live_bases else [])
         for attempt_no, base in enumerate(attempts):
-            if attempt_no == 1 and not mirror1_retry_wanted:
+            if attempt_no == 1 and not first_retry_wanted:
                 continue
             start = time.monotonic()
             try:
@@ -814,7 +859,7 @@ async def search(q: str = Query(default="")):
             except Exception as e:
                 last_error = str(e)
                 if attempt_no == 0:
-                    mirror1_retry_wanted = (time.monotonic() - start < 3.0)
+                    first_retry_wanted = (time.monotonic() - start < 3.0)
                 continue
             if attempt_no == 0 and not r["games"] and not r["detail"]:
                 # First try on mirror 1 came back empty — either a
