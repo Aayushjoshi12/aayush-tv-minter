@@ -891,3 +891,68 @@ async def search(q: str = Query(default="")):
             "detail_error": last_error,
         },
     )
+
+
+@app.get("/live-score")
+async def live_score(gameId: str = Query(default="")):
+    """One game's live score + clock, straight from the mirror's live
+    leg — two parallel requests (live list + featured list), no
+    13-champ fan-out, no 30s cache. The player page polls this every
+    second once it knows the game id, so a goal lands in ~1s instead
+    of waiting for the search cache. Cache is 2s (absorbs duplicate
+    polls from several tabs, nothing more). While the mirror is down
+    it 502s honestly — the player keeps its last score and falls back
+    to /search. A game missing from both live lists 404s (not in the
+    live top 50 / not live yet) — also a /search fallback."""
+    gid = str(gameId or "").strip()
+    if not gid.isdigit():
+        return JSONResponse(
+            status_code=400,
+            content={"source": "1xbet", "game": None,
+                     "error": "gameId must be numeric"},
+        )
+    key = "live-score:" + gid
+    cached = _cache_get(key, 2)
+    if cached is not None:
+        return cached
+    reached = False
+    async with httpx.AsyncClient(trust_env=False) as client:
+        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
+            live_data, feat_data = await asyncio.gather(
+                _safe_fetch(client, base,
+                    "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
+                    "/en/live/football"),
+                _safe_fetch(client, base,
+                    "/service-api/main-live-feed/v3/topGamesByStat?" + TOP_PARAMS,
+                    "/en/live/football"),
+            )
+            if isinstance(live_data, list) or isinstance(feat_data, list):
+                reached = True
+            games = []
+            if isinstance(live_data, list):
+                games.extend(x for x in (normalize_featured(g) for g in live_data) if x)
+            if isinstance(feat_data, list):
+                for g in feat_data:
+                    fg = normalize_featured(g)
+                    if fg and not any(x["id"] == fg["id"] for x in games):
+                        games.append(fg)
+            hit = next((g for g in games if str(g["id"]) == gid), None)
+            if hit:
+                payload = {
+                    "source": "1xbet",
+                    "game": hit,
+                    "fetchedAt": datetime.now(timezone.utc).isoformat(),
+                }
+                _cache_put(key, payload)
+                return payload
+    if reached:
+        return JSONResponse(
+            status_code=404,
+            content={"source": "1xbet", "game": None,
+                     "error": "game not in the live list right now"},
+        )
+    return JSONResponse(
+        status_code=502,
+        content={"source": "1xbet", "game": None,
+                 "error": "1xbet unreachable from this server"},
+    )
