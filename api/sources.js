@@ -114,6 +114,49 @@ const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
   "https://livetv910.me/export/webmasters.php?s=0&lang=en";
+// Mirror host, same export widget. 910 hangs from datacentre
+// IPs at times (verified 29 Nov 2026: no response after 20s
+// from the dev VM, 5s abort from Vercel) while 902 answers in
+// ~1.5s with the same 114-row widget, Barça included — the
+// fetch tries 910 first, then 902.
+const LIVETV_WIDGET_MIRROR =
+  "https://livetv902.me/export/webmasters.php?s=0&lang=en";
+// Memoized widget HTML: the widget lists the whole day's
+// schedule, so one fetch serves every request for a few minutes
+// (parsed fresh each time — startTs/status are recomputed from
+// now, so a stale memo cannot resurrect a finished match).
+// Fresh 5 min; a stale memo up to 30 min old is still served
+// when both hosts fail, rather than dropping the leg entirely.
+let livetvMemo = { ts: 0, html: "" };
+const LIVETV_MEMO_TTL_MS = 5 * 60 * 1000;
+const LIVETV_MEMO_MAX_AGE_MS = 30 * 60 * 1000;
+
+async function fetchLivetvWidget() {
+  const now = Date.now();
+  if (livetvMemo.html && now - livetvMemo.ts < LIVETV_MEMO_TTL_MS) {
+    return livetvMemo.html;
+  }
+  let html = "";
+  try {
+    html = await fetchText(LIVETV_WIDGET, 3000);
+  } catch (e) {
+    try {
+      html = await fetchText(LIVETV_WIDGET_MIRROR, 3000);
+    } catch (e2) {
+      html = "";
+    }
+  }
+  if (html) {
+    livetvMemo = { ts: now, html };
+    return html;
+  }
+  // Both hosts failed: serve a stale memo (<=30 min) rather than
+  // dropping the whole leg.
+  if (livetvMemo.html && now - livetvMemo.ts < LIVETV_MEMO_MAX_AGE_MS) {
+    return livetvMemo.html;
+  }
+  throw new Error("LiveTV widget unreachable");
+}
 const SF_EMBED = "https://strmfree.st/embed";
 const SF_KEY_API = "https://strmfree.st/get-stream-key";
 const PIT_WATCH_API = "https://api.embdlol.st/watch";
@@ -1082,7 +1125,7 @@ async function collectDaddy() {
 }
 
 async function collectLivetv() {
-  const html = await fetchText(LIVETV_WIDGET);
+  const html = await fetchLivetvWidget();
   const out = [];
   // Each row carries its kickoff in <td class="time">HH:MM</td>
   // (UTC) and the match as a gowm.php link. Rows without a link
