@@ -41,7 +41,15 @@
 # sudo chown -R onexbet:onexbet /opt/onexbet-search/.venv
 #
 # 4. Caddy route (in the mret block, next to /footybite-api/):
-#    handle /onexbet-api/* { reverse_proxy 127.0.0.1:8809 }
+#    handle /onexbet-api/* {
+#        uri strip_prefix /onexbet-api
+#        reverse_proxy 127.0.0.1:8809
+#    }
+#    (the strip_prefix line is REQUIRED — without it Caddy forwards
+#    the full /onexbet-api/... path and the app 404s; the tvapp and
+#    footybite blocks have the same line)
+#    (multi-line block form — the one-line form fails caddy validate:
+#    "Unexpected next token after '{' on same line")
 #    Back up the Caddyfile first, validate with `caddy validate`,
 #    then `systemctl reload caddy`. Never reload to test an edit.
 #

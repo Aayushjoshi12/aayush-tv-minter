@@ -112,14 +112,22 @@ def _headers(base, referer_path):
 
 async def fetch_json(client, base, path, referer_path, timeout=TIMEOUT_S):
     """GET + parse JSON. Raises on non-2xx and on a non-JSON (block) page,
-    exactly like the Vercel fetchJson (r.ok check + r.json())."""
-    r = await client.get(
-        base + path,
-        headers=_headers(base, referer_path),
-        timeout=timeout,
-    )
-    r.raise_for_status()
-    return r.json()
+    exactly like the Vercel fetchJson (r.ok check + r.json()). A
+    failing mirror is marked down for 60s (circuit breaker) so the
+    next call fails fast instead of burning another full timeout."""
+    if _mirror_down(base):
+        raise httpx.TimeoutException("mirror down (circuit breaker)")
+    try:
+        r = await client.get(
+            base + path,
+            headers=_headers(base, referer_path),
+            timeout=timeout,
+        )
+        r.raise_for_status()
+        return r.json()
+    except (httpx.HTTPError, ValueError):
+        _mirror_mark_down(base)
+        raise
 
 
 # --- score helpers (ported from onexbet.js) ---------------------------
@@ -441,29 +449,38 @@ async def line_games_for_champ(client, base, sport_id, champ_id, league_name):
 async def fetch_line_leg(client, base, champs):
     """Batches of 3 (the mirror 529s past ~6 concurrent requests from
     one IP). One retry after 1s on a non-timeout error; a timeout is
-    not retried — the mirror is just slow for that champ."""
+    not retried — the mirror is just slow for that champ. Returns
+    (games, reached): reached is True when at least one champ leg
+    got an answer from the mirror, so callers can tell a dead
+    mirror (reached False) from a live one with no fixtures."""
     all_games = []
+    reached = False
     for i in range(0, len(champs), 3):
         batch = champs[i:i + 3]
 
         async def one(c):
+            nonlocal reached
             try:
-                return await line_games_for_champ(
+                games = await line_games_for_champ(
                     client, base, c["sportId"], c["id"], c["name"])
+                reached = True
+                return games
             except httpx.TimeoutException:
                 return []
             except Exception:
                 await asyncio.sleep(1)
                 try:
-                    return await line_games_for_champ(
+                    games = await line_games_for_champ(
                         client, base, c["sportId"], c["id"], c["name"])
+                    reached = True
+                    return games
                 except Exception:
                     return []
 
         results = await asyncio.gather(*[one(c) for c in batch])
         for games in results:
             all_games.extend(games)
-    return all_games
+    return all_games, reached
 
 
 def expand_search_aliases(text):
@@ -552,7 +569,7 @@ async def game_detail(client, base, g):
 
 
 async def find_upcoming_by_id(client, base, gid):
-    line = await fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES)
+    line, _ = await fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES)
     for g in line:
         if str(g["id"]) == str(gid):
             return g
@@ -573,6 +590,7 @@ async def search_games(client, base, q):
             "/service-api/main-live-feed/v3/topGamesByStat?" + TOP_PARAMS,
             "/en/live/football"),
     )
+    live_ok = isinstance(live_data, list) or isinstance(feat_data, list)
     live = []
     if isinstance(live_data, list):
         live = [x for x in (normalize_featured(g) for g in live_data) if x]
@@ -587,6 +605,7 @@ async def search_games(client, base, q):
         if hit:
             return {"games": [], "detail": await game_detail(client, base, hit)}
         # Alias id: gameInfo carries mainGameId (the live id).
+        info_ok = False
         try:
             info = await fetch_json(
                 client, base,
@@ -594,6 +613,7 @@ async def search_games(client, base, q):
                 + query + "&gr=909&lng=en&ref=1",
                 "/en/live/football",
             )
+            info_ok = True
             if info and info.get("id"):
                 main_id = str(info["mainGameId"]) if info.get("mainGameId") is not None else None
                 if main_id and main_id != query:
@@ -620,6 +640,12 @@ async def search_games(client, base, q):
         line_hit = await find_upcoming_by_id(client, base, query)
         if line_hit:
             return {"games": [], "detail": line_hit}
+        if not live_ok and not info_ok:
+            # Neither the live leg nor gameInfo answered: the mirror
+            # is down, not a genuine "no such game". Raise so the
+            # endpoint answers 502 (or stale cache) instead of a
+            # 200-empty the page would read as "no match".
+            raise MirrorDown("mirror did not answer")
         return {"games": [], "detail": None}
 
     # Text search: live games by team/league name, then the upcoming
@@ -646,10 +672,16 @@ async def search_games(client, base, q):
 
     for g in live:
         push(g)
+    line_ok = False
     if len(out) < SEARCH_MAX:
-        line = await fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES)
+        line, line_ok = await fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES)
         for g in line:
             push(g)
+    if not out and not live_ok and not line_ok:
+        # No leg of the mirror answered: it is down, not a genuine
+        # no-match. Raise so the endpoint answers 502 (or stale
+        # cache) instead of a 200-empty the page reads as "no match".
+        raise MirrorDown("mirror did not answer")
     out.sort(key=lambda a: (0 if a.get("status") == "live" else 1, a.get("startTs") or 0))
     return {"games": out[:SEARCH_MAX], "detail": None}
 
@@ -659,6 +691,49 @@ async def _safe_fetch(client, base, path, referer_path):
         return await fetch_json(client, base, path, referer_path)
     except Exception:
         return None
+
+
+# --- response cache -------------------------------------------------
+# The mirror tar-pits this IP when it is hammered: every /search
+# retries mirror 1 and every /upcoming re-fetches all 13 champs.
+# A short in-memory cache (search 30s, upcoming 120s) plus serving
+# the last good response while the mirror is down keeps the page
+# working during a block and stops the retry storm that prolongs it.
+_CACHE = {}
+def _cache_get(key, ttl_s):
+    e = _CACHE.get(key)
+    if e and time.monotonic() - e[0] < ttl_s:
+        return e[1]
+    return None
+def _cache_put(key, payload):
+    _CACHE[key] = (time.monotonic(), payload)
+def _cache_stale(key):
+    e = _CACHE.get(key)
+    return e[1] if e else None
+
+
+# --- mirror circuit breaker ------------------------------------------
+# When the mirror black-holes this IP, every fetch costs the full
+# 10s timeout — and one /search fans out into dozens of them, so a
+# single search can take 30-60s server-side and saturate the one
+# worker (queued requests then time out for the user, and the ones
+# that do finish come back 200-EMPTY, which the page reads as "no
+# match" instead of "feed down"). A failed fetch therefore marks
+# that mirror down for 60s; while it is down, fetch_json fails
+# fast instead of burning another 10s, and the endpoints answer
+# from cache or 502 immediately. The mirror flaps back on its own,
+# and the breaker lets it back in after a minute.
+_MIRROR_DOWN_UNTIL = {}
+_MIRROR_DOWN_SECS = 60.0
+def _mirror_down(base):
+    return time.monotonic() < _MIRROR_DOWN_UNTIL.get(base, 0)
+def _mirror_mark_down(base):
+    _MIRROR_DOWN_UNTIL[base] = time.monotonic() + _MIRROR_DOWN_SECS
+
+
+class MirrorDown(Exception):
+    """Raised when the mirror did not answer at all, so the caller
+    must not mistake an empty result for a genuine no-match."""
 
 
 # --- HTTP -------------------------------------------------------------
@@ -675,11 +750,19 @@ async def upcoming():
     this once at startup so its single search bar can match a team
     instantly from data already in hand — like the Movies search —
     instead of asking the mirror on every keystroke. Bounded at 30s:
-    a degraded mirror must not hang the call forever."""
+    a degraded mirror must not hang the call forever. Cached 120s;
+    while the mirror is down the last good list is served stale
+    instead of an empty page. Mirror 1 is tried once, not twice:
+    a slow failure means the mirror is tar-pitting this IP, and an
+    immediate retry is what keeps it blocked."""
+    key = "upcoming"
+    cached = _cache_get(key, 120)
+    if cached is not None:
+        return cached
     async with httpx.AsyncClient(trust_env=False) as client:
-        for base in [MIRRORS[0], MIRRORS[0]] + MIRRORS[1:]:
+        for base in [MIRRORS[0]] + MIRRORS[1:]:
             try:
-                games = await asyncio.wait_for(
+                games, _ = await asyncio.wait_for(
                     fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES),
                     timeout=30,
                 )
@@ -687,11 +770,16 @@ async def upcoming():
                 continue
             if games:
                 games.sort(key=lambda a: a.get("startTs") or 0)
-                return {
+                payload = {
                     "source": "1xbet",
                     "games": games,
                     "fetchedAt": datetime.now(timezone.utc).isoformat(),
                 }
+                _cache_put(key, payload)
+                return payload
+    stale = _cache_stale(key)
+    if stale is not None:
+        return {**stale, "stale": True}
     return JSONResponse(
         status_code=502,
         content={
@@ -705,17 +793,28 @@ async def upcoming():
 
 @app.get("/search")
 async def search(q: str = Query(default="")):
+    key = "search:" + q.strip().lower()
+    cached = _cache_get(key, 30)
+    if cached is not None:
+        return cached
     last_error = ""
+    # Mirror 1 is worth one retry when it flakes fast (a reset /
+    # 529 on one call) — but NOT when it fails slow (a timeout /
+    # black-hole): that means the mirror is tar-pitting this IP,
+    # and retrying it at once is what keeps the IP blocked.
+    mirror1_retry_wanted = True
     async with httpx.AsyncClient(trust_env=False) as client:
-        # Mirror 1 flakes transiently (a reset / 529 on one call);
-        # it is worth one retry before falling through to mirror 2,
-        # which is down and only ever answers empty.
         attempts = [MIRRORS[0], MIRRORS[0]] + MIRRORS[1:]
         for attempt_no, base in enumerate(attempts):
+            if attempt_no == 1 and not mirror1_retry_wanted:
+                continue
+            start = time.monotonic()
             try:
                 r = await search_games(client, base, q)
             except Exception as e:
                 last_error = str(e)
+                if attempt_no == 0:
+                    mirror1_retry_wanted = (time.monotonic() - start < 3.0)
                 continue
             if attempt_no == 0 and not r["games"] and not r["detail"]:
                 # First try on mirror 1 came back empty — either a
@@ -723,7 +822,7 @@ async def search(q: str = Query(default="")):
                 # no-match; one retry (attempts[1], mirror 1 again)
                 # tells them apart before falling to mirror 2.
                 continue
-            return {
+            payload = {
                 "source": "1xbet",
                 "league": "Search",
                 "mirror": base,
@@ -732,6 +831,11 @@ async def search(q: str = Query(default="")):
                 "detail": r["detail"],
                 "q": q,
             }
+            _cache_put(key, payload)
+            return payload
+    stale = _cache_stale(key)
+    if stale is not None:
+        return {**stale, "stale": True}
     return JSONResponse(
         status_code=502,
         content={
