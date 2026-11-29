@@ -99,6 +99,53 @@ const SF_EMBED = "https://strmfree.st/embed";
 const SF_KEY_API = "https://strmfree.st/get-stream-key";
 const PIT_WATCH_API = "https://api.embdlol.st/watch";
 
+// --- Footybite staleness guard (ESPN cross-check) -------------------
+// Footybite's own homepage goes stale: it keeps yesterday's
+// finished matches labelled "LIVE" (verified 29 Nov 2026: Inter
+// vs Genoa, PSG vs Lorient and Real Madrid vs Alaves all finished
+// on 28 Nov, yet the homepage still listed them as LIVE a day
+// later), and its feeds are rolling channels, not per-match
+// streams (id 922's feed now serves Moto3 — the channel moved on
+// after the match). The minter re-fetches the homepage every 60s,
+// so the freeze is upstream, not our cache — the aggregator must
+// not trust a Footybite entry that carries no kickoff time. A
+// dateless Footybite entry is only listed as live when ESPN's
+// scoreboard confirms the fixture is actually in progress right
+// now; a full-time fixture is dropped, a scheduled one becomes
+// upcoming with ESPN's kickoff, and a fixture ESPN cannot find
+// on yesterday/today/tomorrow is dropped too (no evidence it is
+// live). When ESPN itself cannot be reached, the entry is kept
+// (fail-open) so an ESPN outage never empties the list.
+const ESPN_API = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+// Footybite league name (from the raw title) -> ESPN league slug.
+// Every slug below was verified live 29 Nov 2026 (200 + events).
+// Coppa Italia / Copa del Rey have no working slug (400) and stay
+// unverified (fail-open).
+const FB_LEAGUE_TO_ESPN = {
+  "premier league": "eng.1",
+  "la liga": "esp.1",
+  "serie a": "ita.1",
+  "bundesliga": "ger.1",
+  "ligue 1": "fra.1",
+  "primeira liga": "por.1",
+  "eredivisie": "ned.1",
+  "serie b": "ita.2",
+  "segunda division": "esp.2",
+  "segunda división": "esp.2",
+  "champions league": "uefa.champions",
+  "europa league": "uefa.europa",
+  "fa cup": "eng.fa",
+  "liga mx": "mex.1",
+  "brasileiro": "bra.1",
+  "scottish premiership": "sco.1",
+  "super league": "sui.1",
+  "pro league": "bel.1",
+};
+// Leagues whose ESPN slug is a guess (ambiguous name): only a
+// positive full-time result drops the entry; absence alone does
+// not, because the fixture may sit under a different slug.
+const FB_ESPN_GUESSY = { "sui.1": true, "bel.1": true };
+
 // Short team-name aliases, same idea as onexbet.js SEARCH_ALIASES:
 // "barca" must match "barcelona", "man utd" must match
 // "manchester united". Only the common ones — matching is
@@ -617,6 +664,109 @@ async function collectTvapp(home, away, listMode) {
   ];
 }
 
+// League name carried in a Footybite raw title ("LIVE Serie A
+// Inter vs Genoa Watch") — longest names first so "Serie A" does
+// not lose to a shorter hit. Returns the league key or null.
+function fbLeagueOf(rawTitle) {
+  const t = String(rawTitle || "").toLowerCase();
+  const names = Object.keys(FB_LEAGUE_TO_ESPN).sort(
+    (a, b) => b.length - a.length
+  );
+  for (const n of names) if (t.includes(n)) return n;
+  return null;
+}
+
+// ESPN scoreboard dates (UTC, YYYYMMDD): yesterday, today,
+// tomorrow. A live match sits on today's or yesterday's board
+// (late UTC kickoffs); a soon match on today's or tomorrow's.
+function espnDates() {
+  const out = [];
+  const d = new Date();
+  for (let off = -1; off <= 1; off++) {
+    const t = new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + off)
+    );
+    out.push(t.toISOString().slice(0, 10).replace(/-/g, ""));
+  }
+  return out;
+}
+
+// ESPN scoreboards for one league, memoized 60s per slug so
+// several entries in the same league share one fetch round.
+// Returns only boards that actually loaded (events array).
+const espnCache = {};
+async function espnBoards(slug) {
+  const now = Date.now();
+  const hit = espnCache[slug];
+  if (hit && now - hit.at < 60000) return hit.boards;
+  const boards = await Promise.all(
+    espnDates().map((dt) =>
+      fetchJson(`${ESPN_API}/${slug}/scoreboard?dates=${dt}`, 3000).catch(
+        () => null
+      )
+    )
+  );
+  const ok = boards.filter((b) => b && Array.isArray(b.events));
+  espnCache[slug] = { at: now, boards: ok };
+  return ok;
+}
+
+// Find an ESPN event for home vs away across fetched boards.
+// ESPN names events "Away at Home" — titleMatches is order-free,
+// so that is fine.
+function espnFindEvent(boards, home, away) {
+  for (const b of boards) {
+    for (const ev of b.events) {
+      if (titleMatches(String(ev.name || ""), home, away)) return ev;
+    }
+  }
+  return null;
+}
+
+// Verify one dateless Footybite entry against ESPN.
+// Returns {status, startTs} to use, null to drop the entry, or
+// "keep" to leave it as-is (league unmapped, or ESPN unreachable).
+async function verifyFootybite(home, away, rawTitle) {
+  const league = fbLeagueOf(rawTitle);
+  if (!league) return "keep";
+  const slug = FB_LEAGUE_TO_ESPN[league];
+  if (!slug) return "keep";
+  const boards = await espnBoards(slug);
+  if (!boards.length) return "keep"; // ESPN unreachable: fail open
+  const ev = espnFindEvent(boards, home, away);
+  if (!ev) {
+    // A healthy board for this league on all three days has no
+    // such fixture: no evidence it is live (or even near). For
+    // guessy slugs the fixture may sit under another slug, so
+    // absence alone is not enough to drop it there.
+    if (FB_ESPN_GUESSY[slug]) return "keep";
+    return null;
+  }
+  const state = ((ev.status || {}).type || {}).state || "";
+  if (state === "post") return null; // full time — drop
+  if (state === "in") return { status: "live", startTs: null };
+  if (state === "pre") {
+    const ts = ev.date ? Math.floor(Date.parse(ev.date) / 1000) : null;
+    if (!ts) return "keep";
+    const s = statusFor(ts, null);
+    if (!s) return null; // too far out — same skip rule as elsewhere
+    return { status: s, startTs: ts };
+  }
+  return "keep"; // unknown state — fail open
+}
+
+function fbEntry(home, away, startTs, status, id) {
+  return {
+    home,
+    away,
+    league: "",
+    sport: "",
+    startTs,
+    status,
+    src: { kind: "footybite", ref: String(id), quality: "720p" },
+  };
+}
+
 async function collectFootybite(home, away, listMode) {
   const clean = (t) =>
     String(t || "")
@@ -632,25 +782,34 @@ async function collectFootybite(home, away, listMode) {
   if (listMode) {
     const data = await fetchJson(FB_API + "/matches");
     const arr = Array.isArray(data) ? data : data.matches || [];
-    const out = [];
+    const dated = [];
+    const dateless = [];
     for (const m of arr) {
       const teams = splitVs(clean(m.title || ""));
       if (!teams) continue;
       const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
-      // The Footybite catalog is live matches; when a date is
-      // present it is honoured, otherwise the entry is live.
-      const status = startTs ? statusFor(startTs, null) : "live";
-      if (startTs && !status) continue;
-      out.push({
-        home: teams.home,
-        away: teams.away,
-        league: "",
-        sport: "",
-        startTs,
-        status,
-        src: { kind: "footybite", ref: String(m.id), quality: "720p" },
-      });
+      if (startTs) {
+        // A dated entry is honoured by its kickoff window.
+        const status = statusFor(startTs, null);
+        if (status) dated.push({ ...teams, startTs, status, id: m.id });
+        continue;
+      }
+      // No kickoff time: the homepage goes stale (it kept
+      // yesterday's finished matches labelled LIVE), so the entry
+      // is only trusted when ESPN confirms the fixture is live
+      // right now. Verified in parallel below.
+      dateless.push({ ...teams, title: m.title || "", id: m.id });
     }
+    const verified = await Promise.all(
+      dateless.map((e) => verifyFootybite(e.home, e.away, e.title))
+    );
+    const out = dated.map((e) => fbEntry(e.home, e.away, e.startTs, e.status, e.id));
+    verified.forEach((v, i) => {
+      if (v === null) return; // finished / not a real near-term fixture
+      const e = dateless[i];
+      if (v === "keep") out.push(fbEntry(e.home, e.away, null, "live", e.id));
+      else out.push(fbEntry(e.home, e.away, v.startTs, v.status, e.id));
+    });
     return out;
   }
   const q =
@@ -658,19 +817,16 @@ async function collectFootybite(home, away, listMode) {
   const data = await fetchJson(FB_API + "/find" + q);
   if (!data || !data.id) return [];
   const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
-  const status = startTs ? statusFor(startTs, null) : "live";
-  if (startTs && !status) return [];
-  return [
-    {
-      home,
-      away,
-      league: "",
-      sport: "",
-      startTs,
-      status,
-      src: { kind: "footybite", ref: String(data.id), quality: "720p" },
-    },
-  ];
+  if (startTs) {
+    const status = statusFor(startTs, null);
+    if (!status) return [];
+    return [fbEntry(home, away, startTs, status, data.id)];
+  }
+  // Dateless single match: same ESPN guard as list mode.
+  const v = await verifyFootybite(home, away, data.title || "");
+  if (v === null) return [];
+  if (v === "keep") return [fbEntry(home, away, null, "live", data.id)];
+  return [fbEntry(home, away, v.startTs, v.status, data.id)];
 }
 
 async function collectStreamfree() {
