@@ -23,16 +23,24 @@
 //             /stream?id=<id> (1080p, needs the StripLoader)
 //   footybite ref = numeric id, native HLS via the Footybite minter
 //             /stream?id=<id> (best variant, usually 720p)
-//   sf        ref = StreamFree stream key, resolved at click time to
-//             a signed .m3u8 (1080p, CORS-open, verified live);
-//             iframe field = the embed URL as fallback
+//   sf        ref = StreamFree stream key; the resolver returns the
+//             embed URL (iframe). A signed .m3u8 CAN be minted
+//             server-side, but its token is bound to the minter's
+//             IP — it 403s in every real browser (proven 29 Nov
+//             2026, MRET capture), and the browser cannot mint its
+//             own tokens (the embed page sends no CORS header), so
+//             the embed — which mints in-browser — is the only
+//             working route. is_external links stay direct.
 //   ppv       ref = ppv.st embed URL (iframe only — no direct link
 //             is exposed anywhere; its player resolves the stream
 //             at runtime via an obfuscated same-origin POST)
-//   pit       ref = Pitsport program id, resolved at click time to
-//             a direct HLS URL via the embed's watch API
-//             (unverified in a real browser: the minted URL 403s
-//             from datacentre IPs, so the browser is the judge)
+//   pit       ref = Pitsport program id; the resolver returns the
+//             embed URL (iframe). The watch API mints a direct HLS
+//             URL, but its token is bound to the minter's IP — it
+//             403s in every real browser (proven 29 Nov 2026,
+//             MRET capture), and the browser cannot mint its own
+//             (/programs/{id}/play sends no CORS header), so the
+//             embed — which mints in-browser — is the only route.
 //   fly       ref = FlyEmbed IframeURL (iframe only — its ticket
 //             URL is built at runtime inside an obfuscated player
 //             script; the embed still works)
@@ -41,17 +49,22 @@
 //             STREAM object; iframe field = the embed URL
 //   livetv    ref = LiveTV gowm.php URL, resolved at click time to a
 //             direct .m3u8 from the webplayer's P2P page (tvope
-//             events only; youtube events stay iframes)
+//             events only — the gowm page's own link, plus the
+//             links-page tvope alternatives; alieztv/youtube
+//             events stay iframes)
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
 //   dash      ref = direct DASH manifest URL (+ key for ClearKey)
 //
-// Ranking (best first): TVApp native 1080p, StreamFree direct 1080p,
+// Ranking (best first): TVApp native 1080p, StreamFree 1080p,
 // Footybite native 720p, BINTV direct DASH, LiveTV direct HLS,
-// Pitsport direct HD/UHD, ppv HD iframe, FlyEmbed iframe,
+// Pitsport HD/UHD, ppv HD iframe, FlyEmbed iframe,
 // DaddyLive iframe. Direct native playback outranks iframes at the
 // same quality because it carries no ad-wrapped embed page.
+// (StreamFree/Pitsport rank as embeds now: their minter-minted
+// direct links are IP-bound and 403 in browsers — see the
+// resolvers. The embed is their working route.)
 // DaddyLive is hidden entirely when a direct source plays for the
 // same match (see hideAdServer) — its iframe carries an ad overlay
 // that cannot be stripped, and no direct link exists for it.
@@ -375,25 +388,20 @@ async function fetchWithTimeout(url, ms, opts) {
 // StreamFree: the embed page carries a per-variant token map
 // ("{key}1080p": {_t, _ta, _e, _s, _sa}); get-stream-key picks
 // the playlist path (origin -> /live/, other -> /live-cdn/,
-// externalcdn -> /live-externalcdn/). The signed playlist is
-// verified (200 + #EXTM3U) before it is returned — the token map
-// lists variants that sometimes do not serve (720p 404'd once).
-function sfTokens(embedHtml, variantKey) {
-  const esc = variantKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const m = embedHtml.match(new RegExp('"' + esc + '"\\s*:\\s*\\{([^}]*)\\}'));
-  if (!m) return null;
-  const body = m[1];
-  const get = (k) => {
-    const mm = body.match(
-      new RegExp('"' + k + '"\\s*:\\s*(?:"([^"]+)"|(\\d+))')
-    );
-    return mm ? mm[1] || mm[2] : null;
-  };
-  const t = { _t: get("_t"), _ta: get("_ta"), _e: get("_e"), _s: get("_s"), _sa: get("_sa") };
-  if (!t._t || !t._ta || !t._e || !t._s || !t._sa) return null;
-  return t;
-}
-
+// externalcdn -> /live-externalcdn/).
+// 29 Nov 2026 — the minter-minted signed playlist is DEAD for
+// browsers, proven live: the minter's own check gets 200 +
+// #EXTM3U, but the same URL 403s from this VM and from the
+// user's Chrome (MRET capture, 20:46 NPT, tab 339457449) with
+// any Referer or UA — the token is bound to the minter's IP.
+// And the browser cannot mint its own tokens: the embed page
+// sends no Access-Control-Allow-Origin, so its token map is
+// unreadable cross-origin (get-stream-key is CORS-open but
+// returns no tokens). So the resolver returns the embed: the
+// embed's own player mints tokens for the viewer's IP and
+// plays. The one exception kept is is_external: an
+// external_url is a plain link to another provider, not a
+// minter-bound token.
 async function resolveStreamfree(ref, iframeUrl) {
   const key = String(ref || "").trim();
   if (!key) return null;
@@ -401,108 +409,53 @@ async function resolveStreamfree(ref, iframeUrl) {
     iframeUrl && String(iframeUrl).startsWith("http")
       ? String(iframeUrl)
       : SF_EMBED + "/soccer/" + key + "1080p";
-  const variant = embedUrl.split("/").pop() || key + "1080p";
-  let embedHtml = "";
   let keyInfo = null;
   try {
-    const [embedRes, keyRes] = await Promise.all([
-      fetchWithTimeout(embedUrl, 2500).then((r) => (r.ok ? r.text() : "")).catch(() => ""),
-      fetchWithTimeout(SF_KEY_API + "/" + encodeURIComponent(key), 2500)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ]);
-    embedHtml = embedRes || "";
-    keyInfo = keyRes;
+    keyInfo = await fetchWithTimeout(SF_KEY_API + "/" + encodeURIComponent(key), 2500)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
   } catch (e) {
-    return { kind: "iframe", url: embedUrl };
+    keyInfo = null;
   }
-  if (!embedHtml) return { kind: "iframe", url: embedUrl };
   if (keyInfo && keyInfo.is_external && keyInfo.external_url) {
     return { kind: "hls", url: String(keyInfo.external_url) };
-  }
-  const server = keyInfo && keyInfo.server_name ? String(keyInfo.server_name) : "origin";
-  const path =
-    server === "origin"
-      ? "/live/"
-      : server === "externalcdn"
-        ? "/live-externalcdn/"
-        : "/live-cdn/";
-  const baseVariant = variant.replace(/\d+$/, "");
-  const candidates = [
-    variant,
-    baseVariant + "2",
-    baseVariant + "3",
-    baseVariant + "4",
-    baseVariant + "5",
-    key + "720p",
-    key + "540p",
-    key + "360p",
-  ];
-  const seen = new Set();
-  for (const cand of candidates) {
-    if (!cand || seen.has(cand)) continue;
-    seen.add(cand);
-    const tok = sfTokens(embedHtml, cand);
-    if (!tok) continue;
-    const url =
-      "https://strmfree.st" +
-      path +
-      cand +
-      "/index.m3u8?_t=" + encodeURIComponent(tok._t) +
-      "&_ta=" + encodeURIComponent(tok._ta) +
-      "&_e=" + encodeURIComponent(tok._e) +
-      "&_s=" + encodeURIComponent(tok._s) +
-      "&_sa=" + encodeURIComponent(tok._sa);
-    try {
-      const r = await fetchWithTimeout(url, 2500);
-      if (!r.ok) continue;
-      const body = await r.text();
-      if (body.includes("#EXTM3U")) return { kind: "hls", url };
-    } catch (e) {
-      continue;
-    }
   }
   return { kind: "iframe", url: embedUrl };
 }
 
 // Pitsport: /programs/{id}/play gives the embed URL; the embed's
-// watch API mints the direct HLS URL. NOTE: the minted URL 403s
-// when fetched from a datacentre IP (this server included) —
-// that is an IP gate, not proof the browser will fail, so the URL
-// is returned unverified and the player's fallthrough is the
-// judge. If the browser also 403s, the player advances to the
-// next server.
+// watch API mints a direct HLS URL — but only for the caller.
+// 29 Nov 2026 — the watch-minted URL is DEAD for browsers,
+// proven live: it 403s from this VM and from the user's Chrome
+// (MRET capture, 20:46 NPT, tab 339457449, prod-e2.tonzoidio.st)
+// with any Referer or Origin — the token is bound to the
+// minter's IP. And the browser cannot mint its own token:
+// /programs/{id}/play sends no Access-Control-Allow-Origin, so
+// the player cannot read it cross-origin. So the resolver
+// returns the embed: the embed's own player calls the CORS-open
+// watch API from the viewer's browser, minting a token for the
+// viewer's IP. The /play call is retried once — it dropped
+// transiently before.
 async function resolvePitsport(ref) {
   const id = String(ref || "").trim();
   if (!id) return null;
-  let embedUrl = null;
-  try {
-    const play = await fetchJson(PIT_API + "/programs/" + encodeURIComponent(id) + "/play", 2500);
-    const vid = play && play.data && play.data.video ? play.data.video : null;
-    embedUrl = vid && vid.embedUrl ? String(vid.embedUrl) : null;
-    if (!embedUrl && play && play.data && Array.isArray(play.data.videos) && play.data.videos[0]) {
-      embedUrl = String(play.data.videos[0].embedUrl || "");
+  let play = null;
+  for (let attempt = 0; attempt < 2 && !play; attempt++) {
+    try {
+      play = await fetchJson(PIT_API + "/programs/" + encodeURIComponent(id) + "/play", 2500);
+    } catch (e) {
+      play = null;
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 300));
     }
-  } catch (e) {
-    return null;
+  }
+  if (!play) return null;
+  const vid = play && play.data && play.data.video ? play.data.video : null;
+  let embedUrl = vid && vid.embedUrl ? String(vid.embedUrl) : null;
+  if (!embedUrl && play && play.data && Array.isArray(play.data.videos) && play.data.videos[0]) {
+    embedUrl = String(play.data.videos[0].embedUrl || "");
   }
   if (!embedUrl) return null;
-  const uuid = embedUrl.split("/").pop();
-  if (!uuid) return { kind: "iframe", url: embedUrl };
-  try {
-    const r = await fetchWithTimeout(PIT_WATCH_API, 2500, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ watchId: uuid }),
-    });
-    if (!r.ok) return { kind: "iframe", url: embedUrl };
-    const j = await r.json().catch(() => null);
-    const url = j && typeof j.url === "string" && j.url.startsWith("http") ? j.url : null;
-    if (!url) return { kind: "iframe", url: embedUrl };
-    return { kind: "hls", url, iframe: embedUrl };
-  } catch (e) {
-    return { kind: "iframe", url: embedUrl };
-  }
+  return { kind: "iframe", url: embedUrl };
 }
 
 // BINTV events: the embed page carries a STREAM object with a
@@ -546,42 +499,113 @@ async function resolveBintv(ref) {
 // YouTube event embeds youtube.com directly (no P2P stream
 // exists for it — iframe only). A P2P (tvope) event embeds the
 // P2P player page (emb.tvpNN.xyz/p2p/?id=<id>), whose page
-// statically contains the direct .m3u8 (CORS *, verified live).
+// statically contains the direct .m3u8 (CORS *, and the .m3u8
+// itself 200s from any IP — unlike the StreamFree/Pitsport
+// tokens — so a tvope link genuinely plays natively).
+// The gowm page does not always name the tvope link: it may
+// default to an alieztv link while the event's links page
+// (/player/links/ru/<eid>) lists tvope alternatives — those are
+// tried next. 29 Nov 2026: Deportivo vs Barcelona's gowm page
+// shows alieztv only, but its links page lists three tvope
+// links and the first yields a working .m3u8. The links-page
+// path runs even when the gowm fetch itself fails (livetv910.me
+// times out sometimes) — the event id comes from the gowm URL.
 async function resolveLivetv(ref) {
   const gowmUrl = String(ref || "").trim();
   if (!gowmUrl.startsWith("http")) return null;
   let webHtml = "";
   try {
     const r = await fetchWithTimeout(gowmUrl, 3000);
-    if (!r.ok) return { kind: "iframe", url: gowmUrl };
-    webHtml = await r.text();
+    if (r.ok) webHtml = await r.text();
   } catch (e) {
-    return { kind: "iframe", url: gowmUrl };
+    webHtml = "";
   }
-  if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
-  const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
-  if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
-  // The P2P embed URL, when the page names it outright. Note it
+  if (webHtml) {
+    if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
+    const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
+    if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
+  }
+  // The P2P embed URL, when a page names it outright. Note it
   // is protocol-relative (src="//emb.tvpNN.xyz/p2p/?id=...").
-  const p2pM = webHtml.match(/(?:https?:)?\/\/(emb\.tvp\d+\.xyz)\/p2p\/\?id=(\d+)/);
   const p2pHosts = [];
-  if (p2pM) p2pHosts.push({ host: p2pM[1], id: p2pM[2] });
-  else {
-    const idM = webHtml.match(/\/p2p\/\?id=(\d+)/);
-    if (idM) {
-      for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) {
-        p2pHosts.push({ host: h, id: idM[1] });
+  const pushP2p = (host, id) => {
+    if (host && id && !p2pHosts.some((h) => h.host === host && h.id === id)) p2pHosts.push({ host, id });
+  };
+  const collectP2p = (html) => {
+    const p2pM = html.match(/(?:https?:)?\/\/(emb\.tvp\d+\.xyz)\/p2p\/\?id=(\d+)/);
+    if (p2pM) pushP2p(p2pM[1], p2pM[2]);
+    else {
+      const idM = html.match(/\/p2p\/\?id=(\d+)/);
+      if (idM) {
+        for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) pushP2p(h, idM[1]);
       }
     }
+  };
+  if (webHtml) collectP2p(webHtml);
+  // Links-page fallback: the gowm page may only name an alieztv
+  // link while the event's links page lists tvope alternatives.
+  // The event id comes from the gowm URL (?eid=); the links
+  // host is read from the gowm HTML when named, else livetv.sx
+  // / livetv-924.me are tried.
+  const eidM = gowmUrl.match(/[?&]eid=(\d+)/);
+  if (eidM && !p2pHosts.length) {
+    const eid = eidM[1];
+    const hostSet = [];
+    const hm = webHtml.match(/livetv\.sx|livetv-[a-z0-9-]+\.me/gi) || [];
+    for (const h of hm.concat(["livetv.sx", "livetv-924.me"])) {
+      const hl = String(h).toLowerCase();
+      if (!hostSet.includes(hl)) hostSet.push(hl);
+    }
+    for (const host of hostSet.slice(0, 3)) {
+      let linksHtml = "";
+      try {
+        // The links page is slow (~1.2s) — the old 1200ms cap
+        // cut it off. livetv-924.me 403s datacentre IPs at
+        // times; livetv.sx answers, so it is tried first.
+        const r = await fetchWithTimeout("https://" + host + "/player/links/ru/" + eid, 3000);
+        if (!r.ok) continue;
+        linksHtml = await r.text();
+      } catch (e) {
+        continue;
+      }
+      // Each href carries c=<channel> and, later in the query,
+      // lid=<link>; the webplayer is fetched from THIS host
+      // (the href's own host 403s datacentre IPs at times).
+      const tvopeLinks = [...linksHtml.matchAll(/webplayer2\.php\?t=tvope&(?:amp;)?c=(\d+)[^"'\s]*/g)].slice(0, 2);
+      if (!tvopeLinks.length) continue;
+      for (const tl of tvopeLinks) {
+        const cid = tl[1];
+        const lidM = tl[0].match(/(?:&|&amp;)lid=(\d+)/);
+        const lid = lidM ? lidM[1] : "";
+        try {
+          const wp = await fetchWithTimeout("https://" + host + "/webplayer2.php?t=tvope&c=" + cid + "&lang=ru&eid=" + eid + (lid ? "&lid=" + lid : ""), 2500);
+          if (!wp.ok) continue;
+          collectP2p(await wp.text());
+        } catch (e) {
+          continue;
+        }
+        if (p2pHosts.length) break;
+      }
+      if (p2pHosts.length) break;
+    }
   }
-  if (!p2pHosts.length) return { kind: "iframe", url: gowmUrl };
+  // The emb.tvp hosts are mirrors: one may block an IP
+  // ("Website Access Blocked") while a sibling answers — 29 Nov
+  // 2026, tvp21 403s this VM while tvp22/tvp23 answer the same
+  // ids. Try the named host first, then the siblings per id.
+  const p2pTries = [];
   for (const { host, id } of p2pHosts) {
+    for (const h of [host, "emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) {
+      if (!p2pTries.some((t) => t.host === h && t.id === id)) p2pTries.push({ host: h, id });
+    }
+  }
+  for (const { host, id } of p2pTries.slice(0, 6)) {
     try {
-      const r = await fetchWithTimeout("https://" + host + "/p2p/?id=" + id, 1500);
+      const r = await fetchWithTimeout("https://" + host + "/p2p/?id=" + id, 1200);
       if (!r.ok) continue;
       const html = await r.text();
       const sm = html.match(/window\.__p2pPlayer\s*=\s*\{[\s\S]*?"stream"\s*:\s*"([^"]+)"/) ||
-        html.match(/"stream"\s*:\s*"(https:[^"]+\/index\.m3u8[^"]*)"/);
+        html.match(/"stream"\s*:\s*"https:[^"]+\/index\.m3u8[^"]*"/);
       if (sm && sm[1]) {
         // The stream URL is protocol-relative ("//host/...") —
         // pin it to https for the player's hls.js.
