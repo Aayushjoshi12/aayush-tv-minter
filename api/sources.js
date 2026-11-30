@@ -65,11 +65,16 @@
 //             not carry shows the wrong match (the FlyEmbed
 //             lesson, round 7). `iframe` = the channel player
 //             page, the fallback when the resolve fails.
-//   zicotv    (kind "iframe") ref = ZicoTV embed URL. The events
-//             API fans out to many embed hosts; hosts already
-//             covered by other upstreams (taifood-blog.asia,
-//             dlhd.pk / thedaddy.li) and placeholder hosts
-//             (google.com) are filtered out in the collector.
+//   zicotv    bp.zicotv.cc player URLs are kind "zico" (ref =
+//             player id, iframe = the player page): the resolver
+//             extracts the page's signed renew URL and the
+//             viewer's browser mints the .m3u8 itself (see
+//             resolveZicotv). Other hosts stay kind "iframe".
+//             The events API fans out to many embed hosts; hosts
+//             already covered by other upstreams
+//             (taifood-blog.asia, dlhd.pk / thedaddy.li) and
+//             placeholder hosts (google.com) are filtered out
+//             in the collector.
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
@@ -509,6 +514,69 @@ async function resolveStreamfree(ref, iframeUrl) {
   return { kind: "iframe", url: embedUrl };
 }
 
+// ZicoTV: the player page is server-fetchable and carries a
+// signed renew URL (ZT_RENEW = {url, ttl, view}). The renew
+// POST itself 403s datacenter IPs, but it is CORS-open
+// (preflight answered ACAO * from a datacenter IP, 30 Nov
+// 2026) and the .m3u8 tokens it mints bind to the caller —
+// so, like Pitsport, only the viewer's own browser can mint a
+// working link. The resolver therefore does just the
+// server-side step: fetch the player page, extract ZT_RENEW,
+// and hand the signed renew URL to the player (stream.html
+// resolveSource, kind 'zico'), which POSTs it from the
+// browser, validates the returned playlist with a plain GET
+// and plays it natively, refreshing the token through hls.js
+// xhrSetup the way the embed's own player does. Players that
+// are connection-gated (ZT_RENEW.conn — the mint needs a
+// per-browser session id) or sit behind the Turnstile source
+// gate (ZT_SRC_GATE set) keep the embed, as does any page
+// whose shape does not parse.
+async function resolveZicotv(ref, iframeUrl) {
+  const id = String(ref || "").trim();
+  const embedUrl =
+    iframeUrl && String(iframeUrl).startsWith("http")
+      ? String(iframeUrl)
+      : "https://bp.zicotv.cc/api/player/" + id;
+  if (!/^\d+$/.test(id)) {
+    return iframeUrl ? { kind: "iframe", url: embedUrl } : null;
+  }
+  let html = "";
+  try {
+    const r = await fetchWithTimeout(
+      "https://bp.zicotv.cc/api/player/" + id,
+      4000
+    );
+    if (!r.ok) return { kind: "iframe", url: embedUrl };
+    html = await r.text();
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  if (/ZT_SRC_GATE\s*=\s*\{/.test(html)) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  const m = html.match(/ZT_RENEW\s*=\s*(\{[^}]*\})/);
+  if (!m) return { kind: "iframe", url: embedUrl };
+  let cfg = null;
+  try {
+    cfg = JSON.parse(m[1]);
+  } catch (e) {
+    cfg = null;
+  }
+  if (!cfg || typeof cfg.url !== "string" || !cfg.url || cfg.conn) {
+    return { kind: "iframe", url: embedUrl };
+  }
+  const renew = cfg.url.startsWith("http")
+    ? cfg.url
+    : "https://bp.zicotv.cc" + (cfg.url.startsWith("/") ? "" : "/") + cfg.url;
+  return {
+    kind: "zico",
+    renew,
+    ttl: typeof cfg.ttl === "number" && cfg.ttl > 0 ? cfg.ttl : 1200,
+    view: !!cfg.view,
+    iframe: embedUrl,
+  };
+}
+
 // Pitsport: /programs/{id}/play gives the embed URL; the embed's
 // watch API mints a direct HLS URL — but only for the caller.
 // 29 Nov 2026 — a minter-minted URL is DEAD for browsers,
@@ -873,6 +941,8 @@ async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "cdnlivetv":
       return resolveCdnlivetv(ref);
+    case "zico":
+      return resolveZicotv(ref, iframeUrl);
     case "sf":
       return resolveStreamfree(ref, iframeUrl);
     case "pit":
@@ -1513,6 +1583,12 @@ async function collectZicotv() {
       q === "UHD" ? 0 : q === "FHD" ? 1 : q === "HD" ? 2 : 3;
     kept.sort((a, b) => rankQ(a.q) - rankQ(b.q));
     for (const k of kept.slice(0, 4)) {
+      // bp.zicotv.cc player pages can be minted natively by the
+      // viewer's browser (kind "zico", ref = player id); every
+      // other host stays an embed.
+      const zm = k.url.match(
+        /^https:\/\/bp\.zicotv\.cc\/api\/player\/(\d+)\/?(?:[?#].*)?$/
+      );
       out.push({
         home,
         away,
@@ -1520,7 +1596,9 @@ async function collectZicotv() {
         sport: e.sport_category || "",
         startTs,
         status,
-        src: { kind: "iframe", ref: k.url, quality: k.q },
+        src: zm
+          ? { kind: "zico", ref: zm[1], quality: k.q, iframe: k.url }
+          : { kind: "iframe", ref: k.url, quality: k.q },
       });
     }
   }
@@ -1543,6 +1621,7 @@ const RANK = {
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
   ppv: 8,
   fly: 9,
+  zico: 10, // browser-minted native, embed fallback — same slot as iframe so Server numbering is unchanged
   iframe: 10,
 };
 
@@ -1582,6 +1661,7 @@ const DIRECT_KINDS = {
   bintv: true, // resolves to direct DASH/HLS at click time
   livetv: true, // resolves to a direct .m3u8 at click time (tvope)
   cdnlivetv: true, // resolves to a native 720p .m3u8 at click time
+  zico: true, // resolves to a browser-minted .m3u8 at click time
 };
 
 function isDaddy(src) {
