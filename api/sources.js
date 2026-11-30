@@ -515,22 +515,26 @@ async function resolveStreamfree(ref, iframeUrl) {
 }
 
 // ZicoTV: the player page is server-fetchable and carries a
-// signed renew URL (ZT_RENEW = {url, ttl, view}). The renew
-// POST itself 403s datacenter IPs, but it is CORS-open
-// (preflight answered ACAO * from a datacenter IP, 30 Nov
-// 2026) and the .m3u8 tokens it mints bind to the caller —
-// so, like Pitsport, only the viewer's own browser can mint a
-// working link. The resolver therefore does just the
-// server-side step: fetch the player page, extract ZT_RENEW,
-// and hand the signed renew URL to the player (stream.html
-// resolveSource, kind 'zico'), which POSTs it from the
-// browser, validates the returned playlist with a plain GET
-// and plays it natively, refreshing the token through hls.js
-// xhrSetup the way the embed's own player does. Players that
-// are connection-gated (ZT_RENEW.conn — the mint needs a
-// per-browser session id) or sit behind the Turnstile source
-// gate (ZT_SRC_GATE set) keep the embed, as does any page
-// whose shape does not parse.
+// signed renew URL (ZT_RENEW = {url, ttl, view}). First
+// design was a Pitsport-style browser mint (the renew POST is
+// CORS-open — preflight ACAO *), but in the user's Chrome the
+// cross-origin POST threw "Failed to fetch" before any
+// response (zdebug trace, 30 Nov 2026), while the same POST
+// from a datacenter shell returned 200 + sources with ACAO *.
+// So the resolver mints server-side, like cdnlivetv: POST the
+// renew, take the first usable source (skipping hidden /
+// locked / off entries, mirroring the embed player's own
+// pick), and hand the player a ready .m3u8 plus the ttl. The
+// player refreshes the token by simply re-resolving (a plain
+// GET to this API) and swapping the token through hls.js
+// xhrSetup, the way the embed's own player swaps tokens. If
+// the server mint ever fails, the signed renew URL still goes
+// along and the player tries the browser mint before falling
+// back to the embed. Players that are connection-gated
+// (ZT_RENEW.conn — the mint needs a per-browser session id)
+// or sit behind the Turnstile source gate (ZT_SRC_GATE set)
+// keep the embed, as does any page whose shape does not
+// parse.
 async function resolveZicotv(ref, iframeUrl) {
   const id = String(ref || "").trim();
   const embedUrl =
@@ -568,10 +572,48 @@ async function resolveZicotv(ref, iframeUrl) {
   const renew = cfg.url.startsWith("http")
     ? cfg.url
     : "https://bp.zicotv.cc" + (cfg.url.startsWith("/") ? "" : "/") + cfg.url;
+  const ttl = typeof cfg.ttl === "number" && cfg.ttl > 0 ? cfg.ttl : 1200;
+  // Server-side mint (see header note): POST the renew and
+  // take the first usable source URL.
+  let minted = null;
+  let mintedTtl = ttl;
+  try {
+    const rr = await fetchWithTimeout(renew, 4000, {
+      method: "POST",
+      headers: {
+        "User-Agent": UA,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({ native: false }),
+    });
+    if (rr.ok) {
+      const d = await rr.json();
+      if (d && Array.isArray(d.sources)) {
+        for (const s of d.sources) {
+          if (
+            s &&
+            typeof s.url === "string" &&
+            s.url.indexOf(".m3u8") >= 0 &&
+            !s.hidden &&
+            !s.locked &&
+            !s.off
+          ) {
+            minted = s.url;
+            break;
+          }
+        }
+        if (typeof d.ttl === "number" && d.ttl > 0) mintedTtl = d.ttl;
+      }
+    }
+  } catch (e) {
+    minted = null;
+  }
   return {
     kind: "zico",
+    url: minted,
     renew,
-    ttl: typeof cfg.ttl === "number" && cfg.ttl > 0 ? cfg.ttl : 1200,
+    ttl: mintedTtl,
     view: !!cfg.view,
     iframe: embedUrl,
   };
