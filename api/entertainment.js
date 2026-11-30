@@ -45,9 +45,10 @@
 //        "parts": [1,2,3], "part": 1 }   // parts = full list the source offers
 //   Fallback (30 Nov 2026): Desi Tashan episode pages are now behind a
 //   Cloudflare Turnstile gate, so step 1 fails with "no getlink.php" and
-//   the resolver falls back to YoDesi/MegaPlays (see resolveViaYoDesi):
-//   same episode, direct MP4, 720p, no subtitles, response carries
-//   "source": "yodesi", "quality": "720p".
+//   the resolver falls back to SerialHub/Bunny (see resolveViaSerialHub)
+//   first, then YoDesi/MegaPlays (see resolveViaYoDesi): same episode,
+//   direct video, 720p, no subtitles, response carries "source":
+//   "serialhub" or "yodesi", "quality": "720p".
 // GET /api/entertainment?sub=<encoded subtitle.php URL>
 //   -> the VTT body (text/vtt), proxied because subtitle.php sends no
 //      CORS header and a cross-origin <track> would be blocked.
@@ -213,6 +214,69 @@ async function resolveViaYoDesi(epUrl, part) {
     parts,
     part,
     source: "yodesi",
+    quality: "720p",
+  };
+}
+
+// --- SerialHub / Bunny Stream fallback (30 Nov 2026) ---
+// SerialHub (serialhub.live) lists the same daily episodes with NO gate,
+// embedding Bunny Stream (player.mediadelivery.net). The embed page
+// exposes a direct HLS playlist on b-cdn.net:
+//   https://vz-<pullzone>.b-cdn.net/<guid>/playlist.m3u8
+// Verified 30 Nov 2026: master playlist (240p/360p/480p/720p), 720p
+// segments are real TS, Access-Control-Allow-Origin: *, and the CDN
+// requires a Referer header (any value — the browser sends its own
+// page URL, balenshah.tech, which is accepted; no Referer -> 403).
+// One video per episode (no parts), 720p max, no subtitles. It is the
+// first fallback because Bunny is a plain CDN HLS (no token dance),
+// while MegaPlays needs the RT/qualities exchange.
+//   1. Show page https://serialhub.live/<show-slug>/ -> episode link
+//      for this date (slug matches Desi Tashan's for most shows;
+//      a 404 falls through to YoDesi).
+//   2. Episode page -> player.mediadelivery.net/embed/<lib>/<guid>.
+//   3. Embed page (Referer: episode URL) -> the playlist URL.
+// Apne TV was checked the same day: it embeds the SAME MegaPlays
+// player as YoDesi, so it adds no independent video source.
+const SERIALHUB = "https://serialhub.live";
+
+async function resolveViaSerialHub(epUrl, part) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
+  );
+  if (!m) throw new Error("SerialHub: cannot parse show/date from episode URL");
+  const showSlug = m[1];
+  // SerialHub dates carry no ordinal: "30-november-2026".
+  const dateSlug = m[2].toLowerCase().replace(/^(\d+)(st|nd|rd|th)-/, "$1-");
+  const escShow = showSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escDate = dateSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const linkRe = new RegExp(
+    'href="(https?://serialhub\\.live/' + escShow + '-episode-[^"]*' + escDate + '[^"]*)"'
+  );
+  const showHtml = await fetchText(SERIALHUB + "/" + showSlug + "/", {}, 5000);
+  const lm = showHtml.match(linkRe);
+  if (!lm) throw new Error("SerialHub: episode not found");
+  const epPageUrl = lm[1].replace(/&amp;/g, "&");
+  const epHtml = await fetchText(epPageUrl, {}, 5000);
+  const emb = epHtml.match(/player\.mediadelivery\.net\/embed\/(\d+)\/([a-f0-9-]+)/);
+  if (!emb) throw new Error("SerialHub: no Bunny player on episode page");
+  const embedUrl =
+    "https://player.mediadelivery.net/embed/" + emb[1] + "/" + emb[2];
+  const embHtml = await fetchText(embedUrl, { Referer: epPageUrl }, 5000);
+  const pl = embHtml.match(
+    /https:\/\/vz-[a-z0-9-]+\.b-cdn\.net\/[a-f0-9-]+\/playlist\.m3u8/
+  );
+  if (!pl) throw new Error("SerialHub: no playlist in embed page");
+  const title = ((epHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || "")
+    .replace(/\s*\|\s*SerialHub\s*$/i, "").trim();
+  // Single full-episode video: parts is [1] whatever part was asked.
+  return {
+    title,
+    video: pl[0],
+    playUrl: pl[0],
+    subtitles: [],
+    parts: [1],
+    part: 1,
+    source: "serialhub",
     quality: "720p",
   };
 }
@@ -554,17 +618,29 @@ module.exports = async (req, res) => {
     });
   } catch (e) {
     // Desi Tashan is gated (Turnstile) since 30 Nov 2026, so step 1
-    // fails for every episode — fall back to YoDesi/MegaPlays.
+    // fails for every episode — fall back to SerialHub/Bunny first
+    // (plain CDN HLS), then YoDesi/MegaPlays.
     try {
-      const alt = await resolveViaYoDesi(epUrl, part);
+      const alt = await resolveViaSerialHub(epUrl, part);
       return json(res, 200, alt);
     } catch (e2) {
-      if (e2.parts) {
-        return json(res, 404, { error: "part " + part + " not available", parts: e2.parts });
+      try {
+        const alt = await resolveViaYoDesi(epUrl, part);
+        return json(res, 200, alt);
+      } catch (e3) {
+        if (e3.parts) {
+          return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
+        }
+        return json(res, 502, {
+          error:
+            "resolve failed: " +
+            e.message +
+            "; serialhub failed: " +
+            e2.message +
+            "; yodesi failed: " +
+            e3.message,
+        });
       }
-      return json(res, 502, {
-        error: "resolve failed: " + e.message + "; fallback failed: " + e2.message,
-      });
     }
   }
 };
