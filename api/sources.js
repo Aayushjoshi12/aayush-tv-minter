@@ -511,17 +511,26 @@ async function resolveStreamfree(ref, iframeUrl) {
 
 // Pitsport: /programs/{id}/play gives the embed URL; the embed's
 // watch API mints a direct HLS URL — but only for the caller.
-// 29 Nov 2026 — the watch-minted URL is DEAD for browsers,
+// 29 Nov 2026 — a minter-minted URL is DEAD for browsers,
 // proven live: it 403s from this VM and from the user's Chrome
 // (MRET capture, 20:46 NPT, tab 339457449, prod-e2.tonzoidio.st)
-// with any Referer or Origin — the token is bound to the
-// minter's IP. And the browser cannot mint its own token:
-// /programs/{id}/play sends no Access-Control-Allow-Origin, so
-// the player cannot read it cross-origin. So the resolver
-// returns the embed: the embed's own player calls the CORS-open
-// watch API from the viewer's browser, minting a token for the
-// viewer's IP. The /play call is retried once — it dropped
-// transiently before.
+// with any Referer or Origin. 30 Nov 2026 — the reverse is also
+// proven: a BROWSER-minted URL 403s from this VM (variant +
+// master playlists, with and without Referer), so the token is
+// bound to the caller, not to a header — and the embed's own
+// player sets NO headers on the manifest fetch (read from its
+// JWPlayer chunk, DmYwhZM3.js), so there is no header to copy.
+// The /watch endpoint itself is CORS-open (ACAO:*, OPTIONS 204),
+// so the viewer's browser CAN call it directly. The resolver
+// therefore returns the embed slug and lets the player mint the
+// token itself (stream.html resolveSource, kind 'pit'): it POSTs
+// /watch from the browser, validates the returned playlist URL
+// with a plain GET, and plays it natively when readable —
+// otherwise it falls back to the embed (which plays after tap,
+// close ad, tap again). /play sends no ACAO, so the player
+// cannot read it cross-origin — that is why the resolver still
+// does the /play fetch (server-side) and hands over the slug.
+// The /play call is retried once — it dropped transiently before.
 async function resolvePitsport(ref) {
   const id = String(ref || "").trim();
   if (!id) return null;
@@ -541,7 +550,9 @@ async function resolvePitsport(ref) {
     embedUrl = String(play.data.videos[0].embedUrl || "");
   }
   if (!embedUrl) return null;
-  return { kind: "iframe", url: embedUrl };
+  const slugMatch = embedUrl.match(/\/embed\/([^\/?#]+)/);
+  if (!slugMatch) return { kind: "iframe", url: embedUrl };
+  return { kind: "pit", watchId: slugMatch[1], iframe: embedUrl };
 }
 
 // BINTV events: the embed page carries a STREAM object with a
