@@ -43,6 +43,11 @@
 //        "playUrl": "https://freezod.com/hls/play.php?...",
 //        "subtitles": [{ "label": "English", "url": "https://freezod.com/hls/subtitle.php?..." }],
 //        "parts": [1,2,3], "part": 1 }   // parts = full list the source offers
+//   Fallback (30 Nov 2026): Desi Tashan episode pages are now behind a
+//   Cloudflare Turnstile gate, so step 1 fails with "no getlink.php" and
+//   the resolver falls back to YoDesi/MegaPlays (see resolveViaYoDesi):
+//   same episode, direct MP4, 720p, no subtitles, response carries
+//   "source": "yodesi", "quality": "720p".
 // GET /api/entertainment?sub=<encoded subtitle.php URL>
 //   -> the VTT body (text/vtt), proxied because subtitle.php sends no
 //      CORS header and a cross-origin <track> would be blocked.
@@ -113,6 +118,103 @@ async function followRedirect(url, timeoutMs) {
   } finally {
     clearTimeout(t);
   }
+}
+
+// --- YoDesi / MegaPlays fallback (30 Nov 2026) ---
+// Desi Tashan put its episode pages behind a Cloudflare Turnstile gate
+// (stream-access.js v=20261130-1): the static page no longer carries any
+// getlink.php URL, so the Freezod chain above fails at step 1 with
+// "no getlink.php on episode page" for every episode. YoDesi
+// (yodesi.com.co) lists the same episodes (same shows, same dates) with
+// NO gate, embedding MegaPlays iframes:
+//   1. YoDesi episode page -> iframe(s)
+//      https://hindi.megaplays.se/embed.php?slug=<slug>&part=<N>&ap=1
+//      (one iframe per part; most episodes have 3).
+//   2. Embed page (Referer: YoDesi episode URL) -> `var RT = "<token>"`.
+//   3. GET https://proxy.megaplays.se/?action=qualities&rt=<RT>
+//      with Referer: <embed URL> (no Referer -> {"error":"forbidden"})
+//      -> { "status": "ok", "qualities": { "HD": "<token>" } }.
+//      Usually ~0.6s but once took ~6s on a cold start, so this step
+//      uses the full 8s timeout.
+//      Only one quality is offered ("HD") and it is 1280x720 (verified
+//      from the MP4 tkhd box, 30 Nov 2026) — there is no 1080p serial
+//      source on this site (SerialHub/Bunny Stream is 720p too).
+//   4. https://proxy.megaplays.se/?t=<token> 302-redirects to
+//      https://vod.megaplays.se/?t=<token>, a direct MP4 (206, Range OK,
+//      Access-Control-Allow-Origin: *, works with no Referer), so the
+//      browser follows the redirect itself and the <video> plays it
+//      directly. No subtitles on this source.
+const YODESI = "https://yodesi.com.co";
+const MEGAPLAYS_PROXY = "https://proxy.megaplays.se";
+
+async function findYoDesiEpisode(showSlug, dateSlug) {
+  const esc = dateSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const linkRe = new RegExp('href="(/[^"]*' + esc + '[^"]*)"');
+  // 1) Category page: /category/<show>/ lists the show's episodes.
+  try {
+    const html = await fetchText(YODESI + "/category/" + showSlug + "/", {}, 5000);
+    const m = html.match(linkRe);
+    if (m) return YODESI + m[1].replace(/&amp;/g, "&");
+  } catch (_) { /* fall through to search */ }
+  // 2) Search: /search/?s=<show> — newest episodes first.
+  const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+  const html = await fetchText(YODESI + "/search/?s=" + q, {}, 5000);
+  const m = html.match(linkRe);
+  if (m) return YODESI + m[1].replace(/&amp;/g, "&");
+  throw new Error("YoDesi: episode not found");
+}
+
+async function resolveViaYoDesi(epUrl, part) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
+  );
+  if (!m) throw new Error("YoDesi: cannot parse show/date from episode URL");
+  const showSlug = m[1];
+  const dateSlug = m[2].toLowerCase();
+  const yoUrl = await findYoDesiEpisode(showSlug, dateSlug);
+  const page = await fetchText(yoUrl, {}, 5000);
+  const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "")
+    .replace(/\s*\|\s*Yo Desi\s*$/i, "").trim();
+  const embeds = {};
+  for (const em of page.matchAll(
+    /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)&amp;part=(\d+)&amp;ap=1/g
+  )) {
+    embeds[Number(em[2])] =
+      "https://hindi.megaplays.se/embed.php?slug=" + em[1] +
+      "&part=" + em[2] + "&ap=1";
+  }
+  const parts = Object.keys(embeds).map(Number).sort((a, b) => a - b);
+  if (!parts.length) throw new Error("YoDesi: no MegaPlays player on episode page");
+  if (!embeds[part]) {
+    const e = new Error("part " + part + " not available");
+    e.parts = parts;
+    throw e;
+  }
+  const embedUrl = embeds[part];
+  const embPage = await fetchText(embedUrl, { Referer: yoUrl }, TIMEOUT_MS);
+  const rt = (embPage.match(/var RT = "([^"]+)"/) || [])[1];
+  if (!rt) throw new Error("YoDesi: no RT token in embed page");
+  const q = await fetchJson(
+    MEGAPLAYS_PROXY + "/?action=qualities&rt=" + encodeURIComponent(rt),
+    { Referer: embedUrl },
+    TIMEOUT_MS
+  );
+  if (!q || q.status !== "ok" || !q.qualities) {
+    throw new Error("YoDesi: qualities endpoint refused");
+  }
+  const token = q.qualities.HD || Object.values(q.qualities)[0];
+  if (!token) throw new Error("YoDesi: no quality token from proxy");
+  const video = MEGAPLAYS_PROXY + "/?t=" + encodeURIComponent(token);
+  return {
+    title,
+    video,
+    playUrl: video,
+    subtitles: [],
+    parts,
+    part,
+    source: "yodesi",
+    quality: "720p",
+  };
 }
 
 // Parse a category page into episode objects. The page carries the
@@ -451,6 +553,18 @@ module.exports = async (req, res) => {
       part,
     });
   } catch (e) {
-    return json(res, 502, { error: "resolve failed: " + e.message });
+    // Desi Tashan is gated (Turnstile) since 30 Nov 2026, so step 1
+    // fails for every episode — fall back to YoDesi/MegaPlays.
+    try {
+      const alt = await resolveViaYoDesi(epUrl, part);
+      return json(res, 200, alt);
+    } catch (e2) {
+      if (e2.parts) {
+        return json(res, 404, { error: "part " + part + " not available", parts: e2.parts });
+      }
+      return json(res, 502, {
+        error: "resolve failed: " + e.message + "; fallback failed: " + e2.message,
+      });
+    }
   }
 };
