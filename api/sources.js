@@ -52,6 +52,24 @@
 //             events only — the gowm page's own link, plus the
 //             links-page tvope alternatives; alieztv/youtube
 //             events stay iframes)
+//   cdnlivetv ref = CDN Live TV channel name + "||" + country code;
+//             resolved at click time to a native 720p .m3u8: the
+//             channel player page splits the manifest URL into
+//             base64 fragments joined by a decode function
+//             (names randomized per load — parsed generically,
+//             never hardcoded). The manifest is CORS * and
+//             replays from any IP (proven in the user's Chrome
+//             30 Nov 2026). Attached ONLY when the events
+//             endpoint maps the match to the channel — channels
+//             are 24/7, and attaching one to a match it does
+//             not carry shows the wrong match (the FlyEmbed
+//             lesson, round 7). `iframe` = the channel player
+//             page, the fallback when the resolve fails.
+//   zicotv    (kind "iframe") ref = ZicoTV embed URL. The events
+//             API fans out to many embed hosts; hosts already
+//             covered by other upstreams (taifood-blog.asia,
+//             dlhd.pk / thedaddy.li) and placeholder hosts
+//             (google.com) are filtered out in the collector.
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
@@ -59,9 +77,10 @@
 //
 // Ranking (best first): TVApp native 1080p, StreamFree 1080p,
 // Footybite native 720p, BINTV direct DASH, LiveTV direct HLS,
-// Pitsport HD/UHD, ppv HD iframe, FlyEmbed iframe,
-// DaddyLive iframe. Direct native playback outranks iframes at the
-// same quality because it carries no ad-wrapped embed page.
+// CDN Live TV native 720p, Pitsport HD/UHD, ppv HD iframe,
+// FlyEmbed iframe, ZicoTV / DaddyLive iframe. Direct native
+// playback outranks iframes at the same quality because it
+// carries no ad-wrapped embed page.
 // (StreamFree/Pitsport rank as embeds now: their minter-minted
 // direct links are IP-bound and 403 in browsers — see the
 // resolvers. The embed is their working route.)
@@ -96,6 +115,23 @@
 //   direct link exists for it (video arrives over WebRTC P2P — zero
 //   manifest/segment requests), so hideAdServer drops it whenever
 //   a direct source plays for the same match.
+// - CDN Live TV (round 12, 30 Nov 2026): the channels + events
+//   APIs answer with ?user=cdnlivetv&plan=free (no key; bare
+//   paths 401). The player page needs a browser User-Agent
+//   (bare curl 401s) and splits the manifest URL into base64
+//   fragments — parsed generically, never hardcoded. The
+//   manifest is CORS * and replays from any IP (proven in the
+//   user's Chrome 30 Nov 2026, Sky Sports Main Event).
+//   Measured 720p on two "FHD" channels — the label lies.
+//   ToS grey area: the free plan's terms say multi-domain use
+//   is "No" (Premium €500/mo allows authorized domains); the
+//   manifest route bypasses their player/ads. Events coverage
+//   is thin for soccer (1 event at check) and heavy on NFL /
+//   Basketball — CDN attaches to few football matches.
+// - ZicoTV (round 12): one clean events API (475 events, no
+//   auth, ACAO *), iframe-only, quality labels unverified;
+//   its "direct" entries are fake (viloud wrapper around an
+//   unreachable host) and are skipped.
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -121,6 +157,13 @@ const LIVETV_WIDGET =
 // fetch tries 910 first, then 902.
 const LIVETV_WIDGET_MIRROR =
   "https://livetv902.me/export/webmasters.php?s=0&lang=en";
+const CDNLIVE_CHANNELS =
+  "https://api.cdnlivetv.is/api/v1/channels/?user=cdnlivetv&plan=free";
+const CDNLIVE_EVENTS =
+  "https://api.cdnlivetv.is/api/v1/events/sports/?user=cdnlivetv&plan=free";
+const CDNLIVE_PLAYER =
+  "https://cdnlivetv.tv/api/v1/channels/player/?name=";
+const ZICO_API = "https://bp.zicotv.cc/api/v1/events";
 // Memoized widget HTML: the widget lists the whole day's
 // schedule, so one fetch serves every request for a few minutes
 // (parsed fresh each time — startTs/status are recomputed from
@@ -729,8 +772,96 @@ async function resolveLivetv(ref) {
   return { kind: "iframe", url: gowmUrl };
 }
 
+// CDN Live TV: the channel player page carries no manifest
+// URL in plain text — it splits it into base64 fragments
+// joined by a decode function whose name is randomized per
+// load. The parse below is generic: find the decode function
+// (a function whose body calls atob), find the var assignment
+// that joins its calls with +, decode each fragment, join.
+// Nothing from the page is executed and no fragment name is
+// hardcoded, so a rename of the variables changes nothing.
+// The player page needs a browser User-Agent (bare requests
+// 401); fetchWithTimeout sends one. The minted manifest is
+// CORS * and replays from any IP (proven in the user's Chrome
+// 30 Nov 2026) — unlike the StreamFree/Pitsport tokens — so
+// a server-side mint genuinely plays natively. Token expiry
+// beyond ~15 min is unknown, so the link is minted fresh per
+// click and never stored. Returns null when the page cannot
+// be fetched or the shape does not validate.
+async function resolveCdnlivetv(ref) {
+  const parts = String(ref || "").split("||");
+  const name = (parts[0] || "").trim();
+  const code = (parts[1] || "").trim();
+  if (!name) return null;
+  const pageUrl =
+    CDNLIVE_PLAYER +
+    encodeURIComponent(name) +
+    "&code=" +
+    encodeURIComponent(code) +
+    "&user=cdnlivetv&plan=free";
+  let html = "";
+  try {
+    const r = await fetchWithTimeout(pageUrl, 4000);
+    if (!r.ok) return null;
+    html = await r.text();
+  } catch (e) {
+    return null;
+  }
+  const fnM = html.match(
+    /function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[\s\S]{0,400}?atob\s*\(/
+  );
+  if (!fnM) return null;
+  const fn = fnM[1];
+  const esc = fn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const joinRe = new RegExp(
+    "var\\s+[A-Za-z_$][\\w$]*\\s*=\\s*((?:" +
+      esc +
+      "\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)\\s*\\+\\s*){1,}" +
+      esc +
+      "\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\))"
+  );
+  const jm = html.match(joinRe);
+  if (!jm) return null;
+  const varRe = new RegExp(
+    esc + "\\s*\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)",
+    "g"
+  );
+  const vars = [...jm[1].matchAll(varRe)].map((m) => m[1]);
+  if (vars.length < 2) return null;
+  const vals = {};
+  for (const m of html.matchAll(
+    /var\s+([A-Za-z_$][\w$]*)\s*=\s*'([^']*)'/g
+  )) {
+    vals[m[1]] = m[2];
+  }
+  if (vars.some((v) => !(v in vals))) return null;
+  let joined = "";
+  try {
+    joined = vars
+      .map((v) =>
+        Buffer.from(
+          vals[v].replace(/-/g, "+").replace(/_/g, "/"),
+          "base64"
+        ).toString("utf8")
+      )
+      .join("");
+  } catch (e) {
+    return null;
+  }
+  if (
+    !/^https:\/\/cdnlivetv\.tv\/secure\/api\/v1\/[0-9a-f]+\/playlist\.m3u8\?token=/.test(
+      joined
+    )
+  ) {
+    return null;
+  }
+  return { kind: "hls", url: joined };
+}
+
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
+    case "cdnlivetv":
+      return resolveCdnlivetv(ref);
     case "sf":
       return resolveStreamfree(ref, iframeUrl);
     case "pit":
@@ -1224,6 +1355,159 @@ async function collectLivetv() {
   return out;
 }
 
+async function collectCdnlivetv() {
+  // Events endpoint only — it is the one match -> channel
+  // mapping that exists. The channels endpoint lists 24/7
+  // channels with no program info, so a channel is attached
+  // ONLY when an event maps it: attaching a 24/7 channel to a
+  // match it does not carry shows the wrong match (FlyEmbed,
+  // round 7). Events with no mapped channels contribute
+  // nothing. Coverage is thin for soccer (1 event at check)
+  // and heavy on NFL / Basketball — CDN attaches to few
+  // football matches, and that is the honest outcome.
+  // Event times are "YYYY-MM-DD HH:MM", read as UTC (an NFL
+  // 01:15 start is the Sunday 20:15 US game).
+  const data = await fetchJson(CDNLIVE_EVENTS);
+  const out = [];
+  const roots = [];
+  if (data && typeof data === "object") {
+    if (Array.isArray(data)) roots.push(data);
+    else for (const v of Object.values(data)) roots.push(v);
+  }
+  for (const root of roots) {
+    if (!root || typeof root !== "object") continue;
+    for (const [cat, evs] of Object.entries(root)) {
+      if (!Array.isArray(evs)) continue;
+      for (const ev of evs) {
+        if (!ev || typeof ev !== "object") continue;
+        const home = String(ev.homeTeam || "").trim();
+        const away = String(ev.awayTeam || "").trim();
+        if (!home || !away) continue;
+        const channels = Array.isArray(ev.channels) ? ev.channels : [];
+        if (!channels.length) continue;
+        const sp = String(ev.start || "").split(" ");
+        const ep = String(ev.end || "").split(" ");
+        const startTs =
+          sp.length === 2 ? parseUtcDateTime(sp[0], sp[1]) : null;
+        const endsAt =
+          ep.length === 2 ? parseUtcDateTime(ep[0], ep[1]) : null;
+        const status = startTs ? statusFor(startTs, endsAt) : "live";
+        if (startTs && !status) continue;
+        // Cap at 3 channels per event: an NFL game maps 15+
+        // channels (every broadcaster carrying it), and each
+        // becomes a Server — 16 parallel feeds of the same
+        // match flood the Server list. The first 3 in the
+        // event's own order are the main broadcasts.
+        for (const ch of channels.slice(0, 3)) {
+          if (!ch || typeof ch !== "object") continue;
+          const cname = String(ch.channel_name || "").trim();
+          if (!cname) continue;
+          const ccode = String(ch.channel_code || "").trim();
+          const playerUrl =
+            typeof ch.url === "string" && ch.url.startsWith("http")
+              ? ch.url
+              : CDNLIVE_PLAYER +
+                encodeURIComponent(cname) +
+                "&code=" +
+                encodeURIComponent(ccode) +
+                "&user=cdnlivetv&plan=free";
+          out.push({
+            home,
+            away,
+            league: ev.tournament || "",
+            sport: cat,
+            startTs,
+            status,
+            // kind cdnlivetv: the native 720p .m3u8 is minted
+            // at click time (?resolve=1) from the channel
+            // player page; `iframe` is that same player page,
+            // the fallback when the resolve fails.
+            src: {
+              kind: "cdnlivetv",
+              ref: cname + "||" + ccode,
+              quality: "720p",
+              iframe: playerUrl,
+            },
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+async function collectZicotv() {
+  // One clean events API (no auth, ACAO *). Iframe-only: the
+  // 4 "direct" entries are fake (a viloud wrapper around an
+  // unreachable host) and are skipped. Hosts already covered
+  // by other upstreams (taifood-blog.asia = ppv, dlhd.pk /
+  // thedaddy.li = DaddyLive) and placeholder hosts
+  // (google.com) are filtered out so the same embed never
+  // appears twice as two different Servers. FHD/UHD names
+  // first; capped at 4 servers per match.
+  const data = await fetchJson(ZICO_API);
+  const arr = Array.isArray(data && data.data) ? data.data : [];
+  const out = [];
+  const BLOCKED = [
+    "google.com",
+    "taifood-blog.asia",
+    "dlhd.pk",
+    "thedaddy.li",
+  ];
+  for (const e of arr) {
+    if (!e || typeof e !== "object") continue;
+    const home = String(e.home_team || "").trim();
+    const away = String(e.away_team || "").trim();
+    if (!home || !away) continue;
+    const st = String(e.status || "").toLowerCase();
+    if (st === "finished" || st === "postponed" || st === "cancelled")
+      continue;
+    const startTs =
+      typeof e.start_time === "string"
+        ? Math.floor(Date.parse(e.start_time) / 1000)
+        : null;
+    const status = startTs ? statusFor(startTs, null) : "live";
+    if (startTs && !status) continue;
+    const kept = [];
+    for (const s of Array.isArray(e.sources) ? e.sources : []) {
+      if (!s || s.type !== "iframe") continue;
+      const url = String(s.url || "").trim();
+      if (!url.startsWith("http")) continue;
+      const hm = url.match(/^https?:\/\/([^/:?#]+)/);
+      const host = hm ? hm[1].toLowerCase() : "";
+      if (!host) continue;
+      if (BLOCKED.some((b) => host === b || host.endsWith("." + b)))
+        continue;
+      const nm = String(s.name || "");
+      const q = /UHD/i.test(nm)
+        ? "UHD"
+        : /FHD/i.test(nm)
+          ? "FHD"
+          : /\bHD\b/i.test(nm)
+            ? "HD"
+            : /SD/i.test(nm)
+              ? "SD"
+              : "";
+      kept.push({ url, q });
+    }
+    const rankQ = (q) =>
+      q === "UHD" ? 0 : q === "FHD" ? 1 : q === "HD" ? 2 : 3;
+    kept.sort((a, b) => rankQ(a.q) - rankQ(b.q));
+    for (const k of kept.slice(0, 4)) {
+      out.push({
+        home,
+        away,
+        league: e.league || "",
+        sport: e.sport_category || "",
+        startTs,
+        status,
+        src: { kind: "iframe", ref: k.url, quality: k.q },
+      });
+    }
+  }
+  return out;
+}
+
 // Rank order (best first): native 1080p, direct 1080p, native
 // 720p, direct DASH, direct HLS, direct HD/UHD, HD iframe,
 // unknown iframe, gated last-resort iframe. Direct native
@@ -1236,16 +1520,17 @@ const RANK = {
   footybite: 2,
   bintv: 3,
   livetv: 4,
-  pit: 5, // UHD; HD pitsport is 6 (see rankKey)
-  ppv: 7,
-  fly: 8,
-  iframe: 9,
+  cdnlivetv: 5, // native 720p
+  pit: 6, // UHD; HD pitsport is 7 (see rankKey)
+  ppv: 8,
+  fly: 9,
+  iframe: 10,
 };
 
 function rankKey(src) {
-  if (!src) return 9;
-  if (src.kind === "pit") return src.quality === "UHD" ? 5 : 6;
-  return RANK[src.kind] != null ? RANK[src.kind] : 9;
+  if (!src) return 10;
+  if (src.kind === "pit") return src.quality === "UHD" ? 6 : 7;
+  return RANK[src.kind] != null ? RANK[src.kind] : 10;
 }
 
 function dedupeSources(list) {
@@ -1277,6 +1562,7 @@ const DIRECT_KINDS = {
   pit: true, // resolves to a direct HLS URL at click time
   bintv: true, // resolves to direct DASH/HLS at click time
   livetv: true, // resolves to a direct .m3u8 at click time (tvope)
+  cdnlivetv: true, // resolves to a native 720p .m3u8 at click time
 };
 
 function isDaddy(src) {
@@ -1388,6 +1674,8 @@ module.exports = async (req, res) => {
   add("bintv", collectBintv);
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
+  add("cdnlivetv", collectCdnlivetv);
+  add("zicotv", collectZicotv);
 
   const results = await Promise.all(jobs);
   const dbg = {};
