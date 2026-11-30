@@ -1479,6 +1479,14 @@ async function collectZicotv() {
       if (BLOCKED.some((b) => host === b || host.endsWith("." + b)))
         continue;
       const nm = String(s.name || "");
+      // Generic catch-all channels (ZicoTV "own" assignments like
+      // "[RAVEN] Eventos MAX 2" / "[RAVEN] DAZN EVENTOS 16") are
+      // not real match feeds: playback of one showed a moving
+      // NO SIGNAL / PREVIEW test pattern 3h into the match, and
+      // the names are auto-numbered slots (EVENTOS 10..20) shared
+      // across unrelated events. Drop them — a wrong feed is
+      // worse than no server.
+      if (/raven/i.test(nm) || /eventos/i.test(nm)) continue;
       const q = /UHD/i.test(nm)
         ? "UHD"
         : /FHD/i.test(nm)
