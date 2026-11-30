@@ -46,9 +46,10 @@
 //   Fallback (30 Nov 2026): Desi Tashan episode pages are now behind a
 //   Cloudflare Turnstile gate, so step 1 fails with "no getlink.php" and
 //   the resolver falls back to SerialHub/Bunny (see resolveViaSerialHub)
-//   first, then YoDesi/MegaPlays (see resolveViaYoDesi): same episode,
-//   direct video, 720p, no subtitles, response carries "source":
-//   "serialhub" or "yodesi", "quality": "720p".
+//   first, then YoDesi/MegaPlays (see resolveViaYoDesi), then
+//   Vkspeed via desiserials.watch (see resolveViaVkspeed, 360p only):
+//   same episode, direct video, response carries "source":
+//   "serialhub", "yodesi" or "vkspeed", "quality": "720p" or "360p".
 // GET /api/entertainment?sub=<encoded subtitle.php URL>
 //   -> the VTT body (text/vtt), proxied because subtitle.php sends no
 //      CORS header and a cross-origin <track> would be blocked.
@@ -278,6 +279,97 @@ async function resolveViaSerialHub(epUrl, part) {
     part: 1,
     source: "serialhub",
     quality: "720p",
+  };
+}
+
+// --- Vkspeed fallback via desiserials.watch (30 Nov 2026) ---
+// desiserials.watch lists the same daily episodes (WordPress search,
+// no gate) and embeds Vkspeed (vkspeed.com) + UpBolt players. Vkspeed
+// is the last fallback because it is only 360p (192p also offered),
+// but it covers shows the 720p sources miss — e.g. Taarak Mehta Ka
+// Ooltah Chashmah 30 Nov 2026, which SerialHub does not carry at all
+// and YoDesi only lists up to 25 Nov. Verified 30 Nov 2026: the
+// Vkspeed 360p MP4 is a direct file on vkcdn5.com (206, ftypisom,
+// plays in a plain <video> — no CORS header needed for that).
+//   1. Search https://desiserials.watch/?s=<show name> -> episode link
+//      for this date (URL carries the ordinal date, same as Desi Tashan).
+//   2. Episode page -> vkspeed.com/embed-<id>.html iframe.
+//   3. Embed page -> Dean Edwards packed JW Player setup; unpack it
+//      (standard base-36 token substitution) -> sources[] with direct
+//      MP4 file URLs on vkcdn5.com; take the highest label (360p).
+// Mann Sundar is on NONE of SerialHub, YoDesi or desiserials.watch
+// (checked 30 Nov 2026) — if it appears on one later, this chain
+// picks it up automatically. deewangiserial.com is another Vkspeed
+// index, not yet wired (kept in reserve).
+const DESISERIALS_WATCH = "https://desiserials.watch";
+
+function unpackPackedJs(html) {
+  const m = html.match(
+    /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\)\)/
+  );
+  if (!m) return null;
+  let p = m[1];
+  const a = parseInt(m[2], 10);
+  const c = parseInt(m[3], 10);
+  const k = m[4].split("|");
+  const enc = (n) =>
+    (n < a ? "" : enc(Math.floor(n / a))) +
+    ((n = n % a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
+  for (let i = c - 1; i >= 0; i--) {
+    if (k[i]) p = p.replace(new RegExp("\\b" + enc(i) + "\\b", "g"), k[i]);
+  }
+  return p;
+}
+
+async function resolveViaVkspeed(epUrl, part) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
+  );
+  if (!m) throw new Error("Vkspeed: cannot parse show/date from episode URL");
+  const showSlug = m[1];
+  const dateSlug = m[2].toLowerCase();
+  // 1) WordPress search for the show; find this date's episode link.
+  const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+  const searchHtml = await fetchText(DESISERIALS_WATCH + "/?s=" + q, {}, 4000);
+  const escShow = showSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escDate = dateSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const linkRe = new RegExp(
+    'href="(https?://desiserials\\.watch/' + escShow + "-" + escDate + '-full-episode-[^"#]*)"'
+  );
+  const lm = searchHtml.match(linkRe);
+  if (!lm) throw new Error("Vkspeed: episode not found");
+  const epPageUrl = lm[1].replace(/&amp;/g, "&");
+  // 2) Episode page -> Vkspeed embed id.
+  const epHtml = await fetchText(epPageUrl, {}, 4000);
+  const emb = epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
+  if (!emb) throw new Error("Vkspeed: no Vkspeed player on episode page");
+  const embedUrl = "https://vkspeed.com/embed-" + emb[1] + ".html";
+  // 3) Embed page -> unpack packed JW Player setup -> direct MP4s.
+  const embHtml = await fetchText(embedUrl, {}, 4000);
+  const unpacked = unpackPackedJs(embHtml);
+  if (!unpacked) throw new Error("Vkspeed: unpack failed");
+  const files = [...unpacked.matchAll(
+    /file\s*:\s*"([^"]+)"\s*,\s*label\s*:\s*"([^"]+)"/g
+  )].map((x) => ({ file: x[1], label: x[2] }));
+  if (!files.length) throw new Error("Vkspeed: no video file in player setup");
+  files.sort((a, b) => {
+    const na = parseInt(a.label, 10) || 0;
+    const nb = parseInt(b.label, 10) || 0;
+    return nb - na;
+  });
+  const best = files[0];
+  const title = ((epHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || "")
+    .replace(/\s*\|\s*Desi Serials\s*$/i, "").trim();
+  // Single full-episode video: parts is [1] whatever part was asked.
+  return {
+    title,
+    video: best.file,
+    playUrl: best.file,
+    subtitles: [],
+    parts: [1],
+    part: 1,
+    source: "vkspeed",
+    quality: best.label || "360p",
   };
 }
 
@@ -618,8 +710,9 @@ module.exports = async (req, res) => {
     });
   } catch (e) {
     // Desi Tashan is gated (Turnstile) since 30 Nov 2026, so step 1
-    // fails for every episode — fall back to SerialHub/Bunny first
-    // (plain CDN HLS), then YoDesi/MegaPlays.
+    // fails for every episode — fall back through SerialHub/Bunny
+    // (plain CDN HLS, 720p), then YoDesi/MegaPlays (720p), then
+    // Vkspeed via desiserials.watch (360p, widest show coverage).
     try {
       const alt = await resolveViaSerialHub(epUrl, part);
       return json(res, 200, alt);
@@ -628,18 +721,25 @@ module.exports = async (req, res) => {
         const alt = await resolveViaYoDesi(epUrl, part);
         return json(res, 200, alt);
       } catch (e3) {
-        if (e3.parts) {
-          return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
+        try {
+          const alt = await resolveViaVkspeed(epUrl, part);
+          return json(res, 200, alt);
+        } catch (e4) {
+          if (e3.parts) {
+            return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
+          }
+          return json(res, 502, {
+            error:
+              "resolve failed: " +
+              e.message +
+              "; serialhub failed: " +
+              e2.message +
+              "; yodesi failed: " +
+              e3.message +
+              "; vkspeed failed: " +
+              e4.message,
+          });
         }
-        return json(res, 502, {
-          error:
-            "resolve failed: " +
-            e.message +
-            "; serialhub failed: " +
-            e2.message +
-            "; yodesi failed: " +
-            e3.message,
-        });
       }
     }
   }
