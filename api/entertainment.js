@@ -373,6 +373,64 @@ async function resolveViaVkspeed(epUrl, part) {
   };
 }
 
+// --- Playability check (30 Nov 2026) ---
+// "If a serial can't play, it should not be there" (user, 30 Nov).
+// Same link-finding as the resolvers, but stops at "the episode link
+// exists" — no video URL is extracted, so this is 1–4 quick fetches
+// and fast enough for the page to verify a whole list in parallel.
+// Returns the source name ("serialhub" | "yodesi" | "vkspeed").
+// Throws when the episode is on NONE of the three fallbacks.
+// IMPORTANT — false negatives hide playable episodes, so a fetch that
+// errors or times out does NOT count as "not found": it sets
+// `inconclusive`, and the caller then keeps the episode (assumes
+// playable) instead of hiding it. Only a clean "link absent on all
+// three, every fetch succeeded" is a definitive not-playable.
+async function checkPlayable(epUrl) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
+  );
+  if (!m) throw new Error("cannot parse show/date from episode URL");
+  const showSlug = m[1];
+  const dateSlug = m[2].toLowerCase();
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let inconclusive = false;
+  // SerialHub: show page -> episode link for this date (no ordinal).
+  try {
+    const shDate = dateSlug.replace(/^(\d+)(st|nd|rd|th)-/, "$1-");
+    const linkRe = new RegExp(
+      'href="(https?://serialhub\\.live/' + esc(showSlug) + '-episode-[^"]*' + esc(shDate) + '[^"]*)"'
+    );
+    const showHtml = await fetchText(SERIALHUB + "/" + showSlug + "/", {}, 2500);
+    if (linkRe.test(showHtml)) return "serialhub";
+  } catch (_) { inconclusive = true; }
+  // YoDesi: category page, then search, for this date's link.
+  try {
+    const linkRe = new RegExp('href="(/[^"]*' + esc(dateSlug) + '[^"]*)"');
+    let found = false;
+    try {
+      const html = await fetchText(YODESI + "/category/" + showSlug + "/", {}, 2500);
+      if (linkRe.test(html)) found = true;
+    } catch (_) { inconclusive = true; }
+    if (!found) {
+      const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+      const html = await fetchText(YODESI + "/search/?s=" + q, {}, 2500);
+      if (linkRe.test(html)) found = true;
+    }
+    if (found) return "yodesi";
+  } catch (_) { inconclusive = true; }
+  // Vkspeed (desiserials.watch): search for this date's link.
+  try {
+    const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+    const searchHtml = await fetchText(DESISERIALS_WATCH + "/?s=" + q, {}, 2500);
+    const linkRe = new RegExp(
+      'href="(https?://desiserials\\.watch/' + esc(showSlug) + "-" + esc(dateSlug) + '-full-episode-[^"#]*)"'
+    );
+    if (linkRe.test(searchHtml)) return "vkspeed";
+  } catch (_) { inconclusive = true; }
+  if (inconclusive) return "unknown";
+  throw new Error("not on any fallback");
+}
+
 // Parse a category page into episode objects. The page carries the
 // episode list twice: 10 featured "spotlight-item" cards (latest 10)
 // and the paginated "card has-date" list (20 per page). We parse both,
@@ -619,6 +677,25 @@ module.exports = async (req, res) => {
       return json(res, 200, { show: slug, page: pageNum, episodes, hasMore });
     } catch (e) {
       return json(res, 502, { error: "show fetch failed: " + e.message });
+    }
+  }
+
+  // --- Playability check: ?check=1&url=<episode URL> ---
+  // Fast "does this episode exist on any fallback?" check (30 Nov
+  // 2026), so the page only lists episodes that can actually play.
+  // Returns { playable: true, source } or { playable: false }.
+  // "unknown" means the check was inconclusive (a source fetch
+  // errored/timed out) — the page keeps the episode in that case.
+  if (req.query.check) {
+    const checkUrl = req.query.url;
+    if (!checkUrl || !/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//.test(checkUrl)) {
+      return json(res, 400, { error: "url must be a Desi Tashan episode page" });
+    }
+    try {
+      const src = await checkPlayable(checkUrl);
+      return json(res, 200, { playable: true, source: src });
+    } catch (e) {
+      return json(res, 200, { playable: false });
     }
   }
 
