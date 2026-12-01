@@ -17,7 +17,7 @@ const http = require('http');
 const { spawn } = require('child_process');
 const path = require('path');
 
-const PORT = process.env.PORT || process.env.SERVER_PORT || 8806;
+const PORT = process.env.PORT || process.env.SERVER_PORT || 8810;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const CDN_SUFFIX = '.indianservers.st';
 // When the service sits behind the VM's Caddy under /taifood-api/,
