@@ -1833,6 +1833,14 @@ async function collectZicotv() {
   // (google.com) are filtered out so the same embed never
   // appears twice as two different Servers. FHD/UHD names
   // first; capped at 4 servers per match.
+  // vcdn-4758.website (2 Dec 2026, round 16): PROVEN DEAD in
+  // the user's Chrome on two matches (Kiel vs Köln: 4 servers
+  // — error 233011 / black loading screens; Stuttgart vs
+  // Dresden: same error) — the embed page loads and its
+  // manifest request returns 200, but the video never plays.
+  // The direct manifest is IP-bound (403 from any server), so
+  // it cannot be minted either. Dropped outright, same call
+  // as the RAVEN/Eventos filter.
   const data = await fetchJson(ZICO_API);
   const arr = Array.isArray(data && data.data) ? data.data : [];
   const out = [];
@@ -1841,6 +1849,7 @@ async function collectZicotv() {
     "taifood-blog.asia",
     "dlhd.pk",
     "thedaddy.li",
+    "vcdn-4758.website",
   ];
   for (const e of arr) {
     if (!e || typeof e !== "object") continue;
