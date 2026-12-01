@@ -1,0 +1,11 @@
+{
+  "name": "browser-mint",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stealth Playwright minter experiment (DaddyLive/Turnstile) — mint.js <stream-page-url> [waitSeconds]",
+  "dependencies": {
+    "playwright": "*",
+    "playwright-extra": "*",
+    "puppeteer-extra-plugin-stealth": "*"
+  }
+}
