@@ -180,6 +180,7 @@ function rewritePlaylist(text, baseUrl) {
 
 async function servePlaylist(res, url) {
   const r = await upfetch(url);
+  console.log('[tf-playlist]', url, '->', r.status);
   if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
   const text = await r.text();
   if (!text.startsWith('#EXTM3U')) return send(res, 502, 'text/plain', 'bad playlist');
@@ -200,6 +201,7 @@ function send(res, code, type, body) {
 function serveSegment(res, url) {
   upfetchStream(url)
     .then(async (r) => {
+      console.log('[tf-segment]', url, '->', r.status);
       if (!r.ok) { r.kill(); return send(res, r.status, 'text/plain', 'upstream ' + r.status); }
       res.on('close', () => r.kill());
       const it = r.stream[Symbol.asyncIterator]();
