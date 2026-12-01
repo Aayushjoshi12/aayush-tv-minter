@@ -1,0 +1,10 @@
+{
+  "name": "taifood-hls",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server-side minter + HLS proxy for PPV/taifood streams",
+  "main": "server.js",
+  "dependencies": {
+    "jsdom": "31.0.1"
+  }
+}

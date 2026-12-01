@@ -1,0 +1,185 @@
+// taifood-hls service: mints PPV/taifood (taifood-blog.asia) streams
+// server-side and proxies them so they play in any browser player.
+//
+// Why a proxy: the stream CDN (vishnu.indianservers.st) refuses any
+// request whose Origin/Referer is not taifood-blog.asia itself (403),
+// and every segment is prefixed with a 33-byte fake WebP header that
+// must be stripped. The mint itself is open HTTP + a public WASM
+// decrypt step, run by mint-once.js (jsdom harness) — no captcha,
+// no proof-of-work, no account.
+//
+// Routes:
+//   GET /health          -> {ok, service, cached}
+//   GET /hls?slug=<slug> -> master playlist (rewritten to /tf URLs)
+//   GET /tf?u=<url>      -> proxied playlist (rewritten) or segment
+//                           (fake-header stripped), ACAO *
+const http = require('http');
+const { spawn } = require('child_process');
+const path = require('path');
+
+const PORT = process.env.PORT || process.env.SERVER_PORT || 8806;
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CDN_SUFFIX = '.indianservers.st';
+// When the service sits behind the VM's Caddy under /taifood-api/,
+// rewritten playlist URLs must carry that prefix (they resolve
+// against the origin root in the player).
+const BASE = process.env.BASE_PATH || '';
+
+const cache = new Map(); // slug -> {url, end}
+let minting = Promise.resolve();
+
+function signedUrlEnd(u) {
+  // /secure/<tok>/<a>/<b>/<feed>/index.m3u8 — channels: a=0, b=expiry;
+  // events: a=window start, b=window end. Either way b is the end.
+  const m = String(u).match(/\/secure\/[^/]+\/\d+\/(\d+)\//);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function mint(slug) {
+  const hit = cache.get(slug);
+  const now = Math.floor(Date.now() / 1000);
+  if (hit && hit.end - now > 600) return Promise.resolve(hit.url);
+  const job = minting.then(
+    () =>
+      new Promise((resolve, reject) => {
+        const child = spawn('node', [path.join(__dirname, 'mint-once.js'), slug], {
+          cwd: __dirname,
+        });
+        let out = '';
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+          reject(new Error('mint timeout'));
+        }, 70000);
+        child.stdout.on('data', (d) => (out += d.toString()));
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('exit', (code) => {
+          clearTimeout(timer);
+          const url = (out.match(/https:\/\/[^\s]+\.m3u8/) || [])[0];
+          if (code === 0 && url) {
+            cache.set(slug, { url, end: signedUrlEnd(url) });
+            resolve(url);
+          } else reject(new Error('mint failed'));
+        });
+      })
+  );
+  minting = job.catch(() => {});
+  return job;
+}
+
+function upfetch(u) {
+  // Server-side fetch: browser UA, deliberately NO Origin/Referer.
+  return fetch(u, { headers: { 'User-Agent': UA, Accept: '*/*' } });
+}
+
+function tfUrl(abs) {
+  return BASE + '/tf?u=' + encodeURIComponent(abs);
+}
+
+function rewritePlaylist(text, baseUrl) {
+  const abs = (l) => {
+    try { return new URL(l, baseUrl).toString(); } catch { return l; }
+  };
+  return text
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      if (t.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (m, uri) =>
+          uri.includes('/tf?u=') ? m : 'URI="' + tfUrl(abs(uri)) + '"'
+        );
+      }
+      if (t.includes('/tf?u=')) return line;
+      return tfUrl(abs(t));
+    })
+    .join('\n');
+}
+
+async function servePlaylist(res, url) {
+  const r = await upfetch(url);
+  if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
+  const text = await r.text();
+  if (!text.startsWith('#EXTM3U')) return send(res, 502, 'text/plain', 'bad playlist');
+  send(res, 200, 'application/vnd.apple.mpegurl', rewritePlaylist(text, url));
+}
+
+function send(res, code, type, body) {
+  res.writeHead(code, {
+    'Content-Type': type,
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+// Stream a segment through, stripping the fake WebP prefix if present:
+// the real MPEG-TS starts where 0x47 sync bytes align every 188 bytes.
+function serveSegment(res, url) {
+  upfetch(url)
+    .then(async (r) => {
+      if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
+      const reader = r.body.getReader();
+      const first = await reader.read();
+      if (first.done) return send(res, 200, 'video/MP2T', Buffer.alloc(0));
+      let chunk = Buffer.from(first.value);
+      let strip = 0;
+      if (chunk.length > 400 && chunk.toString('latin1', 0, 4) === 'RIFF' && chunk.toString('latin1', 8, 12) === 'WEBP') {
+        for (let p = 1; p + 376 < chunk.length; p++) {
+          if (chunk[p] === 0x47 && chunk[p + 188] === 0x47 && chunk[p + 376] === 0x47) { strip = p; break; }
+        }
+      }
+      const len = r.headers.get('content-length');
+      const headers = {
+        'Content-Type': 'video/MP2T',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store',
+      };
+      if (len) headers['Content-Length'] = String(parseInt(len, 10) - strip);
+      res.writeHead(200, headers);
+      if (strip) chunk = chunk.subarray(strip);
+      res.write(chunk);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(Buffer.from(value));
+      }
+      res.end();
+    })
+    .catch(() => { try { send(res, 502, 'text/plain', 'proxy failed'); } catch {} });
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://x');
+    if (u.pathname === '/health') {
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, service: 'taifood-hls', cached: cache.size }));
+    }
+    if (u.pathname === '/hls') {
+      const slug = (u.searchParams.get('slug') || '').replace(/[^a-zA-Z0-9/_-]/g, '');
+      if (!slug) return send(res, 400, 'text/plain', 'pass ?slug=');
+      let signed = await mint(slug);
+      const probe = await upfetch(signed);
+      if (probe.status === 403) {
+        cache.delete(slug);
+        signed = await mint(slug);
+      } else if (!probe.ok) {
+        return send(res, 502, 'text/plain', 'upstream ' + probe.status);
+      }
+      const text = await probe.text();
+      if (!text.startsWith('#EXTM3U')) return send(res, 502, 'text/plain', 'bad playlist');
+      return send(res, 200, 'application/vnd.apple.mpegurl', rewritePlaylist(text, signed));
+    }
+    if (u.pathname === '/tf') {
+      const target = u.searchParams.get('u') || '';
+      let host = '';
+      try { host = new URL(target).hostname; } catch {}
+      if (!(host === 'indianservers.st' || host.endsWith(CDN_SUFFIX))) return send(res, 400, 'text/plain', 'bad u');
+      if (/\.m3u8($|\?)/.test(target)) return servePlaylist(res, target);
+      return serveSegment(res, target);
+    }
+    return send(res, 404, 'application/json', JSON.stringify({ error: 'unknown route' }));
+  } catch (e) {
+    return send(res, 502, 'text/plain', 'error: ' + (e && e.message || 'failed'));
+  }
+});
+server.listen(PORT, () => console.log('[taifood-hls] listening on ' + PORT));
