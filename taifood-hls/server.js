@@ -21,6 +21,14 @@ const os = require('os');
 
 const PORT = process.env.PORT || process.env.SERVER_PORT || 8810;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// The stream CDN fingerprints the TLS stack: the pixi/conda curl passes,
+// the system curl and Node's fetch get 403 (verified on Uppcoder 2026-12-02).
+const CURL = (() => {
+  if (process.env.CURL_BIN) return process.env.CURL_BIN;
+  const candidates = ['/opt/pixi/.pixi/envs/default/bin/curl', '/home/uppcoder/.local/bin/curl'];
+  for (const c of candidates) { try { if (fs.existsSync(c)) return c; } catch {} }
+  return 'curl';
+})();
 const CDN_SUFFIX = '.indianservers.st';
 // When the service sits behind the VM's Caddy under /taifood-api/,
 // rewritten playlist URLs must carry that prefix (they resolve
@@ -77,7 +85,7 @@ function upfetch(u) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-'));
     const hdrFile = path.join(dir, 'h');
     const bodyFile = path.join(dir, 'b');
-    const p = spawn('curl', ['-sS', '--max-time', '60', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, '-o', bodyFile, '-w', '%{http_code}', u]);
+    const p = spawn(CURL, ['-sS', '--max-time', '60', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, '-o', bodyFile, '-w', '%{http_code}', u]);
     let wout = '';
     let werr = '';
     p.stdout.on('data', (d) => (wout += d.toString()));
@@ -113,7 +121,7 @@ function upfetchStream(u) {
   return new Promise((resolve, reject) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-'));
     const hdrFile = path.join(dir, 'h');
-    const p = spawn('curl', ['-sS', '--max-time', '300', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, u]);
+    const p = spawn(CURL, ['-sS', '--max-time', '300', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, u]);
     let settled = false;
     const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} };
     p.on('error', (e) => { if (!settled) { settled = true; cleanup(); reject(e); } });
@@ -233,14 +241,10 @@ const server = http.createServer(async (req, res) => {
       if (!slug) return send(res, 400, 'text/plain', 'pass ?slug=');
       let signed = await mint(slug);
       let probe = await upfetch(signed);
-      console.log('[hls]', slug, 'minted:', signed, 'probe:', probe.status);
       if (probe.status === 403 || probe.status === 404) {
-        const badBody = await probe.text().catch(() => '');
-        console.log('[hls] bad probe body head:', JSON.stringify(badBody.slice(0, 120)));
         cache.delete(slug);
         signed = await mint(slug);
         probe = await upfetch(signed);
-        console.log('[hls]', slug, 're-minted:', signed, 'probe:', probe.status);
       }
       if (!probe.ok) {
         return send(res, 502, 'text/plain', 'upstream ' + probe.status);
