@@ -233,10 +233,14 @@ const server = http.createServer(async (req, res) => {
       if (!slug) return send(res, 400, 'text/plain', 'pass ?slug=');
       let signed = await mint(slug);
       let probe = await upfetch(signed);
+      console.log('[hls]', slug, 'minted:', signed, 'probe:', probe.status);
       if (probe.status === 403 || probe.status === 404) {
+        const badBody = await probe.text().catch(() => '');
+        console.log('[hls] bad probe body head:', JSON.stringify(badBody.slice(0, 120)));
         cache.delete(slug);
         signed = await mint(slug);
         probe = await upfetch(signed);
+        console.log('[hls]', slug, 're-minted:', signed, 'probe:', probe.status);
       }
       if (!probe.ok) {
         return send(res, 502, 'text/plain', 'upstream ' + probe.status);
