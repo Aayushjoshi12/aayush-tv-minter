@@ -101,6 +101,27 @@ async function fetchJson(url, headers, timeoutMs) {
   return JSON.parse(await fetchText(url, headers, timeoutMs));
 }
 
+// Like fetchText, but an HTTP 404 returns null instead of throwing.
+// A 404 is a clean "this show/episode is not carried here" — the
+// definitive negative checkPlayable needs — while a timeout, 5xx or
+// network error still throws and counts as inconclusive there.
+// (1 Dec 2026: SerialHub 404s whole shows it doesn't carry, e.g.
+// /apsara/; the old code treated that 404 as inconclusive, so
+// checkPlayable returned "unknown" and the page kept episodes that
+// no source can play.)
+async function fetchTextOr404(url, headers, timeoutMs) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs || TIMEOUT_MS);
+  try {
+    const r = await fetch(url, { headers: { "User-Agent": UA, ...headers }, signal: ctrl.signal });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error("HTTP " + r.status + " from " + url);
+    return await r.text();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 // Follow one redirect manually and return the Location URL (or the
 // original URL if there is no redirect). Used for play.php -> Yandex:
 // the browser must not follow that redirect itself (see step 5 note).
@@ -395,37 +416,39 @@ async function checkPlayable(epUrl) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   let inconclusive = false;
   // SerialHub: show page -> episode link for this date (no ordinal).
+  // A 404 here means SerialHub doesn't carry this show at all — a
+  // clean miss, not inconclusive (fetchTextOr404 returns null).
   try {
     const shDate = dateSlug.replace(/^(\d+)(st|nd|rd|th)-/, "$1-");
     const linkRe = new RegExp(
       'href="(https?://serialhub\\.live/' + esc(showSlug) + '-episode-[^"]*' + esc(shDate) + '[^"]*)"'
     );
-    const showHtml = await fetchText(SERIALHUB + "/" + showSlug + "/", {}, 2500);
-    if (linkRe.test(showHtml)) return "serialhub";
+    const showHtml = await fetchTextOr404(SERIALHUB + "/" + showSlug + "/", {}, 2500);
+    if (showHtml && linkRe.test(showHtml)) return "serialhub";
   } catch (_) { inconclusive = true; }
   // YoDesi: category page, then search, for this date's link.
   try {
     const linkRe = new RegExp('href="(/[^"]*' + esc(dateSlug) + '[^"]*)"');
     let found = false;
     try {
-      const html = await fetchText(YODESI + "/category/" + showSlug + "/", {}, 2500);
-      if (linkRe.test(html)) found = true;
+      const html = await fetchTextOr404(YODESI + "/category/" + showSlug + "/", {}, 2500);
+      if (html && linkRe.test(html)) found = true;
     } catch (_) { inconclusive = true; }
     if (!found) {
       const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-      const html = await fetchText(YODESI + "/search/?s=" + q, {}, 2500);
-      if (linkRe.test(html)) found = true;
+      const html = await fetchTextOr404(YODESI + "/search/?s=" + q, {}, 2500);
+      if (html && linkRe.test(html)) found = true;
     }
     if (found) return "yodesi";
   } catch (_) { inconclusive = true; }
   // Vkspeed (desiserials.watch): search for this date's link.
   try {
     const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-    const searchHtml = await fetchText(DESISERIALS_WATCH + "/?s=" + q, {}, 2500);
+    const searchHtml = await fetchTextOr404(DESISERIALS_WATCH + "/?s=" + q, {}, 2500);
     const linkRe = new RegExp(
       'href="(https?://desiserials\\.watch/' + esc(showSlug) + "-" + esc(dateSlug) + '-full-episode-[^"#]*)"'
     );
-    if (linkRe.test(searchHtml)) return "vkspeed";
+    if (searchHtml && linkRe.test(searchHtml)) return "vkspeed";
   } catch (_) { inconclusive = true; }
   if (inconclusive) return "unknown";
   throw new Error("not on any fallback");
