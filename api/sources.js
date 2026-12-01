@@ -207,6 +207,145 @@ async function fetchLivetvWidget() {
 }
 const SF_EMBED = "https://strmfree.st/embed";
 const SF_KEY_API = "https://strmfree.st/get-stream-key";
+
+// --- dead embed-host guard (round 14) ---------------------------
+// Standing rule (30 Nov 2026): "if a server is not working,
+// REMOVE it from the playable link — do not offer it."
+// embdlol.st was DNS-dead (REFUSED) on 30 Nov ~23:04 NPT while
+// its Pitsport sources were still listed, so the player kept
+// offering a server that could never load. This guard drops
+// sources whose host is currently unreachable, in both the
+// list and single-match responses, and lets the click-time
+// resolver answer 410 for them so the player removes the
+// server at once instead of waiting out an iframe.
+// Design:
+// - Only hosts that actually serve embeds/streams are probed
+//   (the minter/API hosts are NOT: a dead catalog API already
+//   drops its own leg, and TVApp/Footybite must never be
+//   dropped by this guard).
+// - Probe = one HEAD to https://<host>/ . Any HTTP answer
+//   (even 403/404/405) proves the host resolves and serves.
+//   ONLY a DNS/connection error counts as dead; a timeout or
+//   any other failure is "unknown" and fails OPEN (listed).
+// - Module-level memo, 5 min TTL — never a probe per request.
+//   Probes run in parallel with the collectors, so they add
+//   no latency (probe cap 2.5s < collector 5s caps).
+// - If EVERY probed host reads dead at once, the probe itself
+//   is broken (Vercel DNS outage), not seven simultaneous
+//   deaths — trust nothing and drop nothing.
+// - Dropping is unconditional, even when it is a match's only
+//   source: a match with only a dead server is not offered
+//   (same call as the RAVEN/Eventos ZicoTV filter, round 12).
+const EMBED_HOSTS = [
+  "strmfree.st", // StreamFree embed
+  "taifood-blog.asia", // ppv.st embed
+  "embdlol.st", // Pitsport embed (api.embdlol.st is only the watch API — its death kills the native path, not the embed, so it is not probed)
+  "thedaddy.li", // DaddyLive embed
+  "bp.zicotv.cc", // ZicoTV player page
+  "cdnlivetv.tv", // CDN Live TV manifest host
+  "flyembed.sbs", // FlyEmbed embed
+];
+const HOST_HEALTH_TTL_MS = 5 * 60 * 1000;
+const HOST_PROBE_MS = 2500;
+let hostHealth = {}; // host -> {dead: bool, at: ms}
+const DNS_DEAD_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EAI_NONAME",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+function isDnsDeadError(e) {
+  // undici wraps the system error as `cause`; the message
+  // carries the code too ("getaddrinfo ENOTFOUND ...").
+  let cur = e;
+  for (let i = 0; i < 3 && cur; i++) {
+    const code = cur.code || cur.errno;
+    if (typeof code === "string" && DNS_DEAD_CODES.has(code)) return true;
+    if (/ENOTFOUND|EAI_AGAIN|EAI_NONAME|getaddrinfo/.test(String((cur && cur.message) || ""))) return true;
+    cur = cur.cause;
+  }
+  return false;
+}
+async function probeOneHost(host) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
+  try {
+    await fetch("https://" + host + "/", {
+      method: "HEAD",
+      headers: { "User-Agent": UA },
+      signal: ctrl.signal,
+    });
+    return false; // any HTTP answer -> alive
+  } catch (e) {
+    if (e && e.name === "AbortError") return false; // timeout -> unknown -> alive
+    return isDnsDeadError(e);
+  } finally {
+    clearTimeout(t);
+  }
+}
+async function probeEmbedHosts() {
+  const now = Date.now();
+  const stale = EMBED_HOSTS.filter(
+    (h) => !hostHealth[h] || now - hostHealth[h].at > HOST_HEALTH_TTL_MS
+  );
+  if (stale.length) {
+    const found = await Promise.all(
+      stale.map(async (h) => [h, await probeOneHost(h)])
+    );
+    for (const [h, dead] of found) hostHealth[h] = { dead, at: Date.now() };
+  }
+  const dead = new Set();
+  for (const h of EMBED_HOSTS) {
+    if (hostHealth[h] && hostHealth[h].dead) dead.add(h);
+  }
+  if (dead.size >= EMBED_HOSTS.length) return new Set();
+  return dead;
+}
+// The host that serves one source entry: its embed URL when the
+// ref (or the iframe fallback) is a URL, else a kind map for
+// non-URL refs (program ids, stream keys, channel names).
+// Returns null for kinds with no embed host (tvapp/footybite —
+// never dropped by this guard) and for hosts outside the probe
+// list (bintv/livetv — their own fetches are the probe).
+function entryHost(src) {
+  if (!src) return null;
+  for (const u of [src.ref, src.iframe]) {
+    if (typeof u === "string" && /^https?:\/\//i.test(u)) {
+      try {
+        return new URL(u).hostname.toLowerCase();
+      } catch (e) {}
+    }
+  }
+  const KIND_HOST = {
+    sf: "strmfree.st",
+    pit: "embdlol.st",
+    zico: "bp.zicotv.cc",
+    cdnlivetv: "cdnlivetv.tv",
+  };
+  return KIND_HOST[src.kind] || null;
+}
+function dropDeadHosts(sources, deadHosts) {
+  if (!deadHosts || !deadHosts.size) return sources;
+  return sources.filter((s) => {
+    const h = entryHost(s);
+    return !h || !deadHosts.has(h);
+  });
+}
+// Resolver fast path: only the memo is consulted, never a fresh
+// probe — a resolve must not pay for a probe round-trip. A cold
+// memo means "unknown": the resolve proceeds as today and the
+// player's own iframe probe is the backstop.
+function resolveHostDead(kind, ref, iframeUrl) {
+  const h = entryHost({ kind, ref, iframe: iframeUrl });
+  return (
+    !!h &&
+    !!hostHealth[h] &&
+    !!hostHealth[h].dead &&
+    Date.now() - hostHealth[h].at <= HOST_HEALTH_TTL_MS
+  );
+}
 const PIT_WATCH_API = "https://api.embdlol.st/watch";
 
 // --- Footybite staleness guard (ESPN cross-check) -------------------
@@ -1897,6 +2036,15 @@ module.exports = async (req, res) => {
       return;
     }
     try {
+      // Dead-host fast path (round 14): the memo already proved
+      // this entry's host DNS-dead — answer 410 so the player
+      // removes the server at once instead of waiting out an
+      // iframe that can never load. A cold memo ("unknown")
+      // proceeds as today.
+      if (resolveHostDead(kind, ref, iframeUrl)) {
+        jsonNoStore(res, 410, { error: "Source host unreachable." });
+        return;
+      }
       const r = await resolveSource(kind, ref, iframeUrl);
       if (!r) {
         jsonNoStore(res, 502, { error: "Could not resolve this source." });
@@ -1926,6 +2074,9 @@ module.exports = async (req, res) => {
   }
 
   const jobs = [];
+  // Dead-host probes start here and run alongside the
+  // collectors (Promise.all below) — no added latency.
+  const healthP = probeEmbedHosts();
   const add = (tag, fn) => jobs.push(timed(fn()).then((r) => ({ tag, ...r })));
   if (listMode) {
     add("tvapp", () => collectTvapp("", "", true));
@@ -1945,6 +2096,7 @@ module.exports = async (req, res) => {
   add("zicotv", collectZicotv);
 
   const results = await Promise.all(jobs);
+  const deadHosts = await healthP;
   const dbg = {};
   const all = [];
   for (const r of results) {
@@ -2005,7 +2157,10 @@ module.exports = async (req, res) => {
           .map((s, i) => ({ s, r: m._rank[i] }))
           .sort((a, b) => a.r - b.r)
           .map((x) => x.s);
-        const sources = hideAdServer(dedupeSources(order));
+        // Dead hosts are dropped BEFORE hideAdServer: if the
+        // only direct source was dead, DaddyLive must be kept
+        // (it is the only stream left), not hidden.
+        const sources = hideAdServer(dropDeadHosts(dedupeSources(order), deadHosts));
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -2035,7 +2190,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: hideAdServer(dedupeSources(ordered)),
+      sources: hideAdServer(dropDeadHosts(dedupeSources(ordered), deadHosts)),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
@@ -2045,7 +2200,10 @@ module.exports = async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
   }
-  if (debug) out.debug = dbg;
+  if (debug) {
+    out.debug = dbg;
+    out.debug.deadHosts = [...deadHosts];
+  }
   cache = { key: cacheKey, ts: now, data: out };
   json(res, 200, out);
 };
