@@ -4,7 +4,7 @@ const { spawn } = require('child_process');
 const slug = process.argv[2];
 if (!slug) { console.error('usage: node mint-once.js <slug>'); process.exit(2); }
 const page = 'https://taifood-blog.asia/embed/' + slug;
-const child = spawn('node', ['run.js', page, '30'], { cwd: __dirname });
+const child = spawn(process.execPath, ['run.js', page, '30'], { cwd: __dirname });
 let buf = '', done = false;
 const kill = () => { try { child.kill('SIGKILL'); } catch {} };
 const timer = setTimeout(() => { if (!done) { done = true; kill(); console.error('TIMEOUT'); process.exit(1); } }, 60000);

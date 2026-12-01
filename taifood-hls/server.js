@@ -42,7 +42,7 @@ function mint(slug) {
   const job = minting.then(
     () =>
       new Promise((resolve, reject) => {
-        const child = spawn('node', [path.join(__dirname, 'mint-once.js'), slug], {
+        const child = spawn(process.execPath, [path.join(__dirname, 'mint-once.js'), slug], {
           cwd: __dirname,
         });
         let out = '';
