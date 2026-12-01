@@ -226,7 +226,7 @@ const PIT_WATCH_API = "https://api.embdlol.st/watch";
 // on yesterday/today/tomorrow is dropped too (no evidence it is
 // live). When ESPN itself cannot be reached, the entry is kept
 // (fail-open) so an ESPN outage never empties the list.
-const ESPN_API = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+const ESPN_API = "https://site.api.espn.com/apis/site/v2/sports";
 // Footybite league name (from the raw title) -> ESPN league slug.
 // Every slug below was verified live 29 Nov 2026 (200 + events).
 // Coppa Italia / Copa del Rey have no working slug (400) and stay
@@ -1021,10 +1021,25 @@ async function collectTvapp(home, away, listMode) {
     for (const m of arr) {
       const teams = splitVs(m.title || "");
       if (!teams) continue;
-      const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
+      let startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
       const endsAt = typeof m.endsAt === "number" ? Math.floor(m.endsAt / 1000) : null;
-      const status = startTs ? statusFor(startTs, endsAt) : "live";
+      let status = startTs ? statusFor(startTs, endsAt) : "live";
       if (startTs && !status) continue; // too far out or finished
+      if (status === "live") {
+        // TVApp's endsAt is a padded window (NFL +4h), so a
+        // finished match can still read "live" — verify it.
+        const v = await verifyTvapp(
+          teams.home,
+          teams.away,
+          m.category || "",
+          m.tagLeague || ""
+        );
+        if (v === null) continue; // full time on ESPN — drop
+        if (v !== "keep") {
+          status = v.status;
+          if (v.startTs) startTs = v.startTs;
+        }
+      }
       out.push({
         home: teams.home,
         away: teams.away,
@@ -1041,10 +1056,24 @@ async function collectTvapp(home, away, listMode) {
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
   const data = await fetchJson(TVAPP_API + "/find" + q);
   if (!data || !data.id) return [];
-  const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
+  let startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
   const endsAt = typeof data.endsAt === "number" ? Math.floor(data.endsAt / 1000) : null;
-  const status = startTs ? statusFor(startTs, endsAt) : "live";
+  let status = startTs ? statusFor(startTs, endsAt) : "live";
   if (startTs && !status) return [];
+  if (status === "live") {
+    // Same ESPN guard as list mode (TVApp's endsAt is padded).
+    const v = await verifyTvapp(
+      home,
+      away,
+      data.category || "",
+      data.tagLeague || ""
+    );
+    if (v === null) return []; // full time on ESPN — drop
+    if (v !== "keep") {
+      status = v.status;
+      if (v.startTs) startTs = v.startTs;
+    }
+  }
   return [
     {
       home,
@@ -1085,23 +1114,24 @@ function espnDates() {
   return out;
 }
 
-// ESPN scoreboards for one league, memoized 60s per slug so
-// several entries in the same league share one fetch round.
+// ESPN scoreboards for one scoreboard path ("soccer/eng.1",
+// "football/nfl", "basketball/nba", ...), memoized 60s per path
+// so several entries sharing a board share one fetch round.
 // Returns only boards that actually loaded (events array).
 const espnCache = {};
-async function espnBoards(slug) {
+async function espnBoards(path) {
   const now = Date.now();
-  const hit = espnCache[slug];
+  const hit = espnCache[path];
   if (hit && now - hit.at < 60000) return hit.boards;
   const boards = await Promise.all(
     espnDates().map((dt) =>
-      fetchJson(`${ESPN_API}/${slug}/scoreboard?dates=${dt}`, 3000).catch(
+      fetchJson(`${ESPN_API}/${path}/scoreboard?dates=${dt}`, 3000).catch(
         () => null
       )
     )
   );
   const ok = boards.filter((b) => b && Array.isArray(b.events));
-  espnCache[slug] = { at: now, boards: ok };
+  espnCache[path] = { at: now, boards: ok };
   return ok;
 }
 
@@ -1125,7 +1155,7 @@ async function verifyFootybite(home, away, rawTitle) {
   if (!league) return "keep";
   const slug = FB_LEAGUE_TO_ESPN[league];
   if (!slug) return "keep";
-  const boards = await espnBoards(slug);
+  const boards = await espnBoards("soccer/" + slug);
   if (!boards.length) return "keep"; // ESPN unreachable: fail open
   const ev = espnFindEvent(boards, home, away);
   if (!ev) {
@@ -1147,6 +1177,102 @@ async function verifyFootybite(home, away, rawTitle) {
     return { status: s, startTs: ts };
   }
   return "keep"; // unknown state — fail open
+}
+
+// --- TVApp staleness guard (ESPN cross-check) -----------------------
+// Same class as the Footybite freeze (round 3), different cause:
+// TVApp's own endsAt is a fixed padded window per category (NFL
+// +4h, NBA/NHL +3h, soccer +2.5h/3h — verified 1 Dec 2026 from
+// the live /matches feed), while real games end sooner (an NFL
+// game runs ~3h05m). statusFor trusts endsAt, so a finished
+// match stays listed LIVE until the window runs out: Panthers
+// vs Buccaneers finished 38-20 at ~10:05 NPT on 1 Dec 2026, yet
+// the aggregator still returned status "live" at 10:55 NPT,
+// because TVApp's endsAt is kickoff + 4h (11:00 NPT). The
+// round-3 guard never sees TVApp entries — they carry a startTs.
+// So a TVApp entry that statusFor calls "live" is verified
+// against ESPN's scoreboard for its sport before it is listed:
+// a full-time fixture is dropped, an in-progress one is kept,
+// a scheduled one becomes upcoming with ESPN's kickoff. A
+// fixture ESPN cannot find is KEPT (fail-open): the entry may
+// be a college game under the same category, or a league ESPN
+// does not cover — dropping a genuinely live match is worse
+// than a stale card. ESPN unreachable is also fail-open.
+// TVApp categories map to one pro board each; when the pro
+// board has no such fixture, the college board is tried next
+// (NCAA games share the category). Soccer maps via tagLeague
+// ("Premier League Streams" -> eng.1); entries with no
+// tagLeague stay unverified.
+const TVAPP_CATEGORY_TO_ESPN = {
+  "american-football": "football/nfl",
+  basketball: "basketball/nba",
+  hockey: "hockey/nhl",
+};
+const TVAPP_SOCCER_LEAGUE_TO_ESPN = {
+  "premier league": "soccer/eng.1",
+  laliga: "soccer/esp.1",
+  "la liga": "soccer/esp.1",
+  "serie a": "soccer/ita.1",
+  bundesliga: "soccer/ger.1",
+  "ligue 1": "soccer/fra.1",
+  mls: "soccer/usa.1",
+};
+// Pro board -> college board, tried when the pro board has no
+// such fixture. Both slugs verified live 1 Dec 2026 (200 +
+// events array).
+const TVAPP_COLLEGE_FALLBACK = {
+  "football/nfl": "football/college-football",
+  "basketball/nba": "basketball/mens-college-basketball",
+};
+
+// ESPN scoreboard paths to try for a TVApp entry, pro first
+// then college. Empty when the entry cannot be mapped.
+function tvappEspnPaths(category, tagLeague) {
+  const cat = String(category || "")
+    .toLowerCase()
+    .trim();
+  if (TVAPP_CATEGORY_TO_ESPN[cat]) {
+    const pro = TVAPP_CATEGORY_TO_ESPN[cat];
+    const fb = TVAPP_COLLEGE_FALLBACK[pro];
+    return fb ? [pro, fb] : [pro];
+  }
+  if (cat === "football") {
+    const tag = String(tagLeague || "").toLowerCase();
+    const names = Object.keys(TVAPP_SOCCER_LEAGUE_TO_ESPN).sort(
+      (a, b) => b.length - a.length
+    );
+    for (const n of names) {
+      if (tag.includes(n)) return [TVAPP_SOCCER_LEAGUE_TO_ESPN[n]];
+    }
+  }
+  return [];
+}
+
+// Verify one TVApp entry that statusFor calls "live" against
+// ESPN. Returns {status, startTs} to use, null to drop the
+// entry, or "keep" to leave it as-is (unmapped, not found on
+// any tried board, or ESPN unreachable).
+async function verifyTvapp(home, away, category, tagLeague) {
+  const paths = tvappEspnPaths(category, tagLeague);
+  if (!paths.length) return "keep";
+  for (const path of paths) {
+    const boards = await espnBoards(path);
+    if (!boards.length) continue; // this board unreachable: try next
+    const ev = espnFindEvent(boards, home, away);
+    if (!ev) continue; // not on this board: try the next path
+    const state = ((ev.status || {}).type || {}).state || "";
+    if (state === "post") return null; // full time — drop
+    if (state === "in") return { status: "live", startTs: null };
+    if (state === "pre") {
+      const ts = ev.date ? Math.floor(Date.parse(ev.date) / 1000) : null;
+      if (!ts) return "keep";
+      const s = statusFor(ts, null);
+      if (!s) return null; // too far out — same skip rule as elsewhere
+      return { status: s, startTs: ts };
+    }
+    return "keep"; // unknown state — fail open
+  }
+  return "keep"; // not found on any tried board — fail open
 }
 
 function fbEntry(home, away, startTs, status, id) {
