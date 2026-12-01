@@ -16,6 +16,8 @@
 const http = require('http');
 const { spawn } = require('child_process');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 
 const PORT = process.env.PORT || process.env.SERVER_PORT || 8810;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -67,8 +69,81 @@ function mint(slug) {
 }
 
 function upfetch(u) {
-  // Server-side fetch: browser UA, deliberately NO Origin/Referer.
-  return fetch(u, { headers: { 'User-Agent': UA, Accept: '*/*' } });
+  // Server-side fetch via a curl subprocess. The stream CDN's nginx refuses
+  // Node's fetch (undici TLS fingerprint -> 403) but accepts curl with the
+  // same headers — verified on the Uppcoder host 2026-12-02. Buffered: for
+  // playlists and probes (small bodies).
+  return new Promise((resolve, reject) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-'));
+    const hdrFile = path.join(dir, 'h');
+    const bodyFile = path.join(dir, 'b');
+    const p = spawn('curl', ['-sS', '--max-time', '60', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, '-o', bodyFile, '-w', '%{http_code}', u]);
+    let wout = '';
+    let werr = '';
+    p.stdout.on('data', (d) => (wout += d.toString()));
+    p.stderr.on('data', (d) => (werr += d.toString()));
+    p.on('error', (e) => { cleanup(); reject(e); });
+    p.on('exit', () => {
+      try {
+        const status = parseInt(wout.trim(), 10) || 0;
+        const hdrText = fs.existsSync(hdrFile) ? fs.readFileSync(hdrFile, 'utf8') : '';
+        const headers = {
+          get: (name) => {
+            const m = hdrText.match(new RegExp('^' + name + ':\\s*(.+)$', 'im'));
+            return m ? m[1].trim() : null;
+          },
+        };
+        const body = fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile) : Buffer.alloc(0);
+        cleanup();
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          headers,
+          text: async () => body.toString('utf8'),
+        });
+      } catch (e) { cleanup(); reject(e); }
+    });
+    function cleanup() { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
+  });
+}
+
+function upfetchStream(u) {
+  // Streaming variant for segments: resolves once the response headers are
+  // known; body flows from the curl process stdout.
+  return new Promise((resolve, reject) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-'));
+    const hdrFile = path.join(dir, 'h');
+    const p = spawn('curl', ['-sS', '--max-time', '300', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, u]);
+    let settled = false;
+    const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} };
+    p.on('error', (e) => { if (!settled) { settled = true; cleanup(); reject(e); } });
+    p.stdout.on('close', cleanup);
+    const iv = setInterval(() => {
+      try {
+        const hdrText = fs.existsSync(hdrFile) ? fs.readFileSync(hdrFile, 'utf8') : '';
+        const m = hdrText.match(/^HTTP\/\S+\s+(\d+)/);
+        if (m && hdrText.includes('\r\n\r\n')) {
+          clearInterval(iv);
+          if (settled) return;
+          settled = true;
+          const status = parseInt(m[1], 10);
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            headers: {
+              get: (name) => {
+                const mm = hdrText.match(new RegExp('^' + name + ':\\s*(.+)$', 'im'));
+                return mm ? mm[1].trim() : null;
+              },
+            },
+            stream: p.stdout,
+            kill: () => { try { p.kill('SIGKILL'); } catch {} },
+          });
+        }
+      } catch {}
+    }, 25);
+    setTimeout(() => { if (!settled) { settled = true; clearInterval(iv); try { p.kill('SIGKILL'); } catch {} cleanup(); reject(new Error('upstream headers timeout')); } }, 30000);
+  });
 }
 
 function tfUrl(abs) {
@@ -115,11 +190,12 @@ function send(res, code, type, body) {
 // Stream a segment through, stripping the fake WebP prefix if present:
 // the real MPEG-TS starts where 0x47 sync bytes align every 188 bytes.
 function serveSegment(res, url) {
-  upfetch(url)
+  upfetchStream(url)
     .then(async (r) => {
-      if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
-      const reader = r.body.getReader();
-      const first = await reader.read();
+      if (!r.ok) { r.kill(); return send(res, r.status, 'text/plain', 'upstream ' + r.status); }
+      res.on('close', () => r.kill());
+      const it = r.stream[Symbol.asyncIterator]();
+      const first = await it.next();
       if (first.done) return send(res, 200, 'video/MP2T', Buffer.alloc(0));
       let chunk = Buffer.from(first.value);
       let strip = 0;
@@ -138,9 +214,7 @@ function serveSegment(res, url) {
       res.writeHead(200, headers);
       if (strip) chunk = chunk.subarray(strip);
       res.write(chunk);
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      for await (const value of it) {
         res.write(Buffer.from(value));
       }
       res.end();
@@ -158,11 +232,13 @@ const server = http.createServer(async (req, res) => {
       const slug = (u.searchParams.get('slug') || '').replace(/[^a-zA-Z0-9/_-]/g, '');
       if (!slug) return send(res, 400, 'text/plain', 'pass ?slug=');
       let signed = await mint(slug);
-      const probe = await upfetch(signed);
-      if (probe.status === 403) {
+      let probe = await upfetch(signed);
+      if (probe.status === 403 || probe.status === 404) {
         cache.delete(slug);
         signed = await mint(slug);
-      } else if (!probe.ok) {
+        probe = await upfetch(signed);
+      }
+      if (!probe.ok) {
         return send(res, 502, 'text/plain', 'upstream ' + probe.status);
       }
       const text = await probe.text();
