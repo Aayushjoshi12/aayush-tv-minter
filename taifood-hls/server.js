@@ -203,7 +203,6 @@ async function servePlaylist(res, url) {
   let text = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
     r = await upfetch(url);
-    console.log('[tf-playlist]', url, '->', r.status, '(attempt ' + attempt + '/3)');
     if (r.ok) {
       text = await r.text();
       if (text.startsWith('#EXTM3U')) {
@@ -234,7 +233,6 @@ function send(res, code, type, body) {
 async function serveSegment(res, url) {
   try {
     const r = await upfetch(url);
-    console.log('[tf-segment]', url, '->', r.status);
     if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
     const body = await r.buffer();
     let strip = 0;
