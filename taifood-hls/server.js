@@ -95,9 +95,11 @@ function upfetch(u) {
       try {
         const status = parseInt(wout.trim(), 10) || 0;
         const hdrText = fs.existsSync(hdrFile) ? fs.readFileSync(hdrFile, 'utf8') : '';
+        const blocks = hdrText.split('\r\n\r\n').filter((b) => b.trim());
+        const lastBlock = blocks.length ? blocks[blocks.length - 1] : '';
         const headers = {
           get: (name) => {
-            const m = hdrText.match(new RegExp('^' + name + ':\\s*(.+)$', 'im'));
+            const m = lastBlock.match(new RegExp('^' + name + ':\\s*(.+)$', 'im'));
             return m ? m[1].trim() : null;
           },
         };
@@ -108,6 +110,7 @@ function upfetch(u) {
           status,
           headers,
           text: async () => body.toString('utf8'),
+          buffer: async () => body,
         });
       } catch (e) { cleanup(); reject(e); }
     });
@@ -223,40 +226,36 @@ function send(res, code, type, body) {
   res.end(body);
 }
 
-// Stream a segment through, stripping the fake WebP prefix if present:
-// the real MPEG-TS starts where 0x47 sync bytes align every 188 bytes.
-function serveSegment(res, url) {
-  upfetchStream(url)
-    .then(async (r) => {
-      console.log('[tf-segment]', url, '->', r.status);
-      if (!r.ok) { r.kill(); return send(res, r.status, 'text/plain', 'upstream ' + r.status); }
-      res.on('close', () => r.kill());
-      const it = r.stream[Symbol.asyncIterator]();
-      const first = await it.next();
-      if (first.done) return send(res, 200, 'video/MP2T', Buffer.alloc(0));
-      let chunk = Buffer.from(first.value);
-      let strip = 0;
-      if (chunk.length > 400 && chunk.toString('latin1', 0, 4) === 'RIFF' && chunk.toString('latin1', 8, 12) === 'WEBP') {
-        for (let p = 1; p + 376 < chunk.length; p++) {
-          if (chunk[p] === 0x47 && chunk[p + 188] === 0x47 && chunk[p + 376] === 0x47) { strip = p; break; }
-        }
+// Fetch a segment (buffered, redirects followed inside curl via -L —
+// the /m/ segment URLs 302 to a TikTok image-CDN URL that carries the
+// segment disguised as a WebP), then strip the fake WebP prefix: the
+// real MPEG-TS starts where 0x47 sync bytes align every 188 bytes
+// (observed offset 33 on live segments, 2 Dec 2026).
+async function serveSegment(res, url) {
+  try {
+    const r = await upfetch(url);
+    console.log('[tf-segment]', url, '->', r.status);
+    if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
+    const body = await r.buffer();
+    let strip = 0;
+    if (body.length > 400 && body.toString('latin1', 0, 4) === 'RIFF' && body.toString('latin1', 8, 12) === 'WEBP') {
+      const limit = Math.min(body.length - 377, 4096);
+      for (let p = 1; p < limit; p++) {
+        if (body[p] === 0x47 && body[p + 188] === 0x47 && body[p + 376] === 0x47) { strip = p; break; }
       }
-      const len = r.headers.get('content-length');
-      const headers = {
-        'Content-Type': 'video/MP2T',
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'no-store',
-      };
-      if (len) headers['Content-Length'] = String(parseInt(len, 10) - strip);
-      res.writeHead(200, headers);
-      if (strip) chunk = chunk.subarray(strip);
-      res.write(chunk);
-      for await (const value of it) {
-        res.write(Buffer.from(value));
-      }
-      res.end();
-    })
-    .catch(() => { try { send(res, 502, 'text/plain', 'proxy failed'); } catch {} });
+    }
+    const out = strip ? body.subarray(strip) : body;
+    res.writeHead(200, {
+      'Content-Type': 'video/MP2T',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      'Content-Length': String(out.length),
+    });
+    res.end(out);
+  } catch (e) {
+    console.log('[tf-segment-error]', url, e && e.message);
+    try { send(res, 502, 'text/plain', 'proxy failed'); } catch {}
+  }
 }
 
 const server = http.createServer(async (req, res) => {
