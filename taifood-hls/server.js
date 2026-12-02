@@ -85,7 +85,7 @@ function upfetch(u) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-'));
     const hdrFile = path.join(dir, 'h');
     const bodyFile = path.join(dir, 'b');
-    const p = spawn(CURL, ['-sS', '--max-time', '60', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, '-o', bodyFile, '-w', '%{http_code}', u]);
+    const p = spawn(CURL, ['-sS', '-L', '--max-time', '60', '-A', UA, '-H', 'Accept: */*', '-D', hdrFile, '-o', bodyFile, '-w', '%{http_code}', u]);
     let wout = '';
     let werr = '';
     p.stdout.on('data', (d) => (wout += d.toString()));
@@ -115,9 +115,13 @@ function upfetch(u) {
   });
 }
 
-function upfetchStream(u) {
+function upfetchStream(u, redirs = 0) {
   // Streaming variant for segments: resolves once the response headers are
   // known; body flows from the curl process stdout.
+  // No -L here (it would race the header parse): redirects are followed
+  // manually, max 5 hops. The CDN answers segment URLs with a 302 to the
+  // real file (observed 2026-12-02 on a live NFL Network segment), and
+  // the old code returned "upstream 302" instead of the video.
   return new Promise((resolve, reject) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tfs-'));
     const hdrFile = path.join(dir, 'h');
@@ -135,6 +139,14 @@ function upfetchStream(u) {
           if (settled) return;
           settled = true;
           const status = parseInt(m[1], 10);
+          const locMatch = hdrText.match(/^location:\s*(.+)$/im);
+          if (status >= 300 && status < 400 && locMatch && redirs < 5) {
+            try { p.kill('SIGKILL'); } catch {}
+            cleanup();
+            let next;
+            try { next = new URL(locMatch[1].trim(), u).toString(); } catch { return reject(new Error('bad redirect')); }
+            return upfetchStream(next, redirs + 1).then(resolve, reject);
+          }
           resolve({
             ok: status >= 200 && status < 300,
             status,
@@ -179,12 +191,27 @@ function rewritePlaylist(text, baseUrl) {
 }
 
 async function servePlaylist(res, url) {
-  const r = await upfetch(url);
-  console.log('[tf-playlist]', url, '->', r.status);
+  // Retry: transient refusals happen, so the same URL is retried up to
+  // 3 times. Note (verified 2 Dec 2026): a token's variant serves for
+  // only ~2-4 minutes, then the token dies outright — a retry cannot
+  // rescue a dead token; recovery is a re-mint via /hls, which the
+  // caller (player re-resolve) triggers.
+  let r = null;
+  let text = '';
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    r = await upfetch(url);
+    console.log('[tf-playlist]', url, '->', r.status, '(attempt ' + attempt + '/3)');
+    if (r.ok) {
+      text = await r.text();
+      if (text.startsWith('#EXTM3U')) {
+        return send(res, 200, 'application/vnd.apple.mpegurl', rewritePlaylist(text, url));
+      }
+    } else if (attempt < 3) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+  }
   if (!r.ok) return send(res, r.status, 'text/plain', 'upstream ' + r.status);
-  const text = await r.text();
-  if (!text.startsWith('#EXTM3U')) return send(res, 502, 'text/plain', 'bad playlist');
-  send(res, 200, 'application/vnd.apple.mpegurl', rewritePlaylist(text, url));
+  return send(res, 502, 'text/plain', 'bad playlist');
 }
 
 function send(res, code, type, body) {
