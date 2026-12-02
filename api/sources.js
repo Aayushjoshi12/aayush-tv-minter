@@ -146,6 +146,11 @@ const CACHE_TTL_MS = 30000;
 
 const TVAPP_API = "https://mret.balenshah.tech/tvapp-api";
 const FB_API = "https://mret.balenshah.tech/footybite-api";
+// Taifood native server: the taifood-hls service on the Uppcoder
+// stack 5286 (NOT the Azure VM — its connection is refused by the
+// source). /hls and /tf live at the stack's public root via its
+// front door; no path prefix. Verified end-to-end 2 Dec 2026.
+const TAIFOOD_API = "https://exknczgc-node-js-cinesrc-mint-uppcode.apps-6.websson.cloud";
 const STRMFREE_API = "https://strmfree.pk/api/v1/streams";
 const PPV_API = "https://api.ppv.st/api/streams";
 const PIT_API = "https://pitsport.st/api/v1";
@@ -1118,6 +1123,26 @@ async function resolveCdnlivetv(ref) {
   return { kind: "hls", url: joined };
 }
 
+// PPV's partner player (taifood-blog.asia) was cracked 1 Dec 2026:
+// its mint is an open POST + a public WASM decrypt, so the
+// Uppcoder service (taifood-hls) mints the signed CDN URL
+// server-side and proxies the HLS (the CDN 403s any non-taifood
+// browser Origin, and segments carry a fake WebP prefix the proxy
+// strips). This resolver probes the service's /hls route — which
+// also warms its mint cache — and hands the player the proxied
+// master playlist as a plain native HLS URL. Any failure falls
+// back to the taifood embed (the slug IS the embed path).
+async function resolveTaifood(ref) {
+  const slug = String(ref || "").replace(/^\/+|\/+$/g, "");
+  if (!slug) return null;
+  const url = TAIFOOD_API + "/hls?slug=" + encodeURIComponent(slug);
+  try {
+    const text = await fetchText(url, 15000);
+    if (text && text.startsWith("#EXTM3U")) return { kind: "hls", url };
+  } catch (e) {}
+  return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
+}
+
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "cdnlivetv":
@@ -1132,6 +1157,8 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolveBintv(ref);
     case "livetv":
       return resolveLivetv(ref);
+    case "taifood":
+      return resolveTaifood(ref);
     case "ppv":
     case "fly":
       // No direct link is exposed for these (see header notes) —
@@ -1538,6 +1565,27 @@ async function collectPpv() {
         status,
         src: { kind: "ppv", ref: String(s.iframe), quality: "HD" },
       });
+      // When the PPV iframe is the taifood player, the same match
+      // also gets a native server: the Uppcoder taifood-hls service
+      // mints + proxies it (1080p, no ads). The slug is the embed
+      // path after /embed/ (channel slug or sport/date/teams).
+      try {
+        const iu = new URL(String(s.iframe));
+        if (/(^|\.)taifood-blog\.asia$/i.test(iu.hostname)) {
+          const slug = iu.pathname.replace(/^\/embed\//, "").replace(/\/+$/, "");
+          if (slug) {
+            out.push({
+              home: teams.home,
+              away: teams.away,
+              league: s.tag || g.category || "",
+              sport: g.category || "",
+              startTs: startsAt,
+              status,
+              src: { kind: "taifood", ref: slug, quality: "HD", iframe: String(s.iframe) },
+            });
+          }
+        }
+      } catch (e) {}
     }
   }
   return out;
@@ -1933,6 +1981,7 @@ const RANK = {
   footybite: 2,
   bintv: 3,
   livetv: 4,
+  taifood: 4.5, // native 1080p via the Uppcoder minter+proxy (PPV/taifood)
   cdnlivetv: 5, // native 720p
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
   ppv: 8,
@@ -1978,6 +2027,7 @@ const DIRECT_KINDS = {
   livetv: true, // resolves to a direct .m3u8 at click time (tvope)
   cdnlivetv: true, // resolves to a native 720p .m3u8 at click time
   zico: true, // resolves to a browser-minted .m3u8 at click time
+  taifood: true, // resolves to an Uppcoder-proxied native 1080p .m3u8 at click time
 };
 
 function isDaddy(src) {
