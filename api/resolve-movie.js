@@ -312,7 +312,13 @@ function nxCandidates(results) {
       out.push({ url, kind, provider: s.provider || NX_PROVIDERS[pi], label: s.label || s.quality || "", pi });
     }
   });
-  out.sort((a, b) => a.pi - b.pi || nxQualityScore(b) - nxQualityScore(a) || nxLangScore(a) - nxLangScore(b));
+  // Highest quality FIRST (3 Dec 2026): the old sort put the
+  // provider index first, so an early provider's 720p beat a later
+  // provider's 1080p — and streamflix's "Auto" mp4 (assumed 720)
+  // beat mahalala's 2160p mp4, so movies like Inception played
+  // from a 720p file while 1080p/2160p copies existed. Same quality
+  // still prefers the earlier provider, then English.
+  out.sort((a, b) => nxQualityScore(b) - nxQualityScore(a) || a.pi - b.pi || nxLangScore(a) - nxLangScore(b));
   return out;
 }
 
@@ -2464,9 +2470,13 @@ export default async function handler(req, res) {
       const cands = nxCandidates(results.map((r) => r.sources));
       if (!cands.length) return res.status(200).json({ noSource: true });
       // Try m3u8 candidates in rank order, then mp4 ones. Probes
-      // run in parallel; the first that answers wins.
+      // run in parallel; the first that answers wins. Pool is 6
+      // (was 4, 3 Dec 2026): with quality-first ranking the top
+      // slots can all belong to one provider whose links are dead
+      // from this host, so the extra slots let a working copy from
+      // another provider still win.
       for (const kind of ["m3u8", "mp4"]) {
-        const pool = cands.filter((c) => c.kind === kind).slice(0, 4);
+        const pool = cands.filter((c) => c.kind === kind).slice(0, 6);
         if (!pool.length) continue;
         const probed = await Promise.all(
           pool.map((c) => nxProbe(c).then((r) => (r ? { c, r } : null)))
