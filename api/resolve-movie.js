@@ -2469,21 +2469,28 @@ export default async function handler(req, res) {
       }
       const cands = nxCandidates(results.map((r) => r.sources));
       if (!cands.length) return res.status(200).json({ noSource: true });
-      // Try m3u8 candidates in rank order, then mp4 ones. Probes
-      // run in parallel; the first that answers wins. Pool is 6
-      // (was 4, 3 Dec 2026): with quality-first ranking the top
-      // slots can all belong to one provider whose links are dead
-      // from this host, so the extra slots let a working copy from
-      // another provider still win.
-      for (const kind of ["m3u8", "mp4"]) {
-        const pool = cands.filter((c) => c.kind === kind).slice(0, 6);
-        if (!pool.length) continue;
+      // Highest quality across BOTH kinds (4 Dec 2026): the old
+      // m3u8-first order let a 720p m3u8 beat a 2160p mp4 — for
+      // Inception the best m3u8 is 720p while mahalala has a real
+      // 2160p mp4. Probes run in parallel; the first that answers
+      // wins. Top 6 overall first, then the remaining m3u8/mp4
+      // candidates, so a working lower copy still wins over nothing.
+      const tryPool = async (pool) => {
+        if (!pool.length) return null;
         const probed = await Promise.all(
           pool.map((c) => nxProbe(c).then((r) => (r ? { c, r } : null)))
         );
-        const winner = probed.find(Boolean);
-        if (!winner) continue;
-        if (kind === "mp4") {
+        return probed.find(Boolean) || null;
+      };
+      let winner = await tryPool(cands.slice(0, 6));
+      if (!winner) {
+        for (const kind of ["m3u8", "mp4"]) {
+          winner = await tryPool(cands.slice(6).filter((c) => c.kind === kind).slice(0, 6));
+          if (winner) break;
+        }
+      }
+      if (winner) {
+        if (winner.c.kind === "mp4") {
           return res.status(200).json({ url: winner.c.url, kind: "mp4", provider: winner.c.provider, label: winner.c.label });
         }
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
