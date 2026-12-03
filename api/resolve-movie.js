@@ -1839,6 +1839,34 @@ async function fetchBlogArchive(blogBase, archiveId) {
   }
 }
 
+// Blog archive links on a series page, with the BUTTON text that
+// names each one. MoviesLeech marks its whole-season zips
+// "Batch/Zip" on the button — the archive title alone never says
+// PACK, so without this every MoviesLeech season pack looked like
+// a plain archive and the Download view showed no whole-season
+// zip (3 Dec 2026: Panchayat S2 opened with no download links at
+// all, only the "Show single episodes" button).
+function extractBlogLinks(pageHtml) {
+  const out = [];
+  const seen = new Set();
+  const anchorRe = /<a[^>]*href="https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)"[^>]*>([\s\S]{0,300}?)<\/a>/gi;
+  for (const m of pageHtml.matchAll(anchorRe)) {
+    const key = `${m[1]}|${m[2]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = (m[3] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    out.push({ blogBase: m[1], archiveId: m[2], isPack: /zip|pack|batch/i.test(label) });
+  }
+  // Archive URLs outside anchors (same as the old bare regex).
+  for (const m of pageHtml.matchAll(/https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)/g)) {
+    const key = `${m[1]}|${m[2]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ blogBase: m[1], archiveId: m[2], isPack: false });
+  }
+  return out;
+}
+
 // Find a series page URL (same lookup as moviesModArchives).
 async function findSeriesPage(title, year, siteCode, slug) {
   const site = MODLIST_SITES[siteCode] || null;
@@ -1893,21 +1921,16 @@ async function seriesInfo(title, year, siteCode, slug) {
   // regex only matched episodes.*.blog, so every non-MoviesMod
   // series returned noSource. Match ANY *.blog archive; the
   // archive TITLE decides below whether it is series material.
-  const blogLinks = [
-    ...new Set(
-      [...pageHtml.matchAll(
-        /https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)/g
-      )].map((m) => `${m[1]}|${m[2]}`)
-    ),
-  ];
+  // The button text (extractBlogLinks) marks MoviesLeech
+  // Batch/Zip packs, which no title ever names.
+  const blogLinks = extractBlogLinks(pageHtml);
   // Read every archive's title + sids in parallel.
   const fetched = (
     await Promise.all(
       blogLinks.map(async (link) => {
-        const [blogBase, archiveId] = link.split("|");
-        const got = await fetchBlogArchive(blogBase, archiveId);
+        const got = await fetchBlogArchive(link.blogBase, link.archiveId);
         if (!got) return null;
-        return { blogBase, archiveId, ...got };
+        return { ...link, ...got };
       })
     )
   ).filter(Boolean);
@@ -1917,11 +1940,12 @@ async function seriesInfo(title, year, siteCode, slug) {
   const bySeason = new Map(); // season -> {packs: [], archives: []}
   for (const f of fetched) {
     const info = parseSeriesArchive(f.title);
+    const isPack = info.isPack || f.isPack;
     // Movie-style quality archives ("720p") carry no season,
     // episode, volume or pack marker — they are not series
     // material. Dropping them keeps a movie page from ever
     // looking like a series page now that any *.blog host matches.
-    if (info.season == null && info.ep == null && info.vol == null && !info.isPack) continue;
+    if (info.season == null && info.ep == null && info.vol == null && !isPack) continue;
     const season = info.season != null ? info.season : 0;
     if (!bySeason.has(season)) bySeason.set(season, { packs: [], archives: [] });
     const g = bySeason.get(season);
@@ -1931,7 +1955,7 @@ async function seriesInfo(title, year, siteCode, slug) {
       quality: info.quality,
       sids: f.sids,
     };
-    if (info.isPack) {
+    if (isPack) {
       g.packs.push(arch);
     } else {
       g.archives.push({ ...arch, ep: info.ep });
@@ -1994,16 +2018,32 @@ async function seriesInfoFromDirectSids(pageHtml, pageUrl) {
     )
   ).filter(Boolean);
   const seasons = new Set();
+  const packs = [];
+  const seenPack = new Set();
   for (const f of files) {
     const se = fileSeasonEpisode(f.filename);
-    if (se) seasons.add(se.season);
+    if (se) { seasons.add(se.season); continue; }
+    // Whole-season file ("Show.S02.2160p..."): a season marker
+    // with NO episode marker. Before this, these files were
+    // invisible — ?series= returned bare season shells and the
+    // Download view showed nothing until "Show single episodes"
+    // (3 Dec 2026: every UHDMovies series opened empty).
+    const sm = /\bS(\d{1,2})\b(?!E\d)/i.exec(f.filename || "")
+      || /\bSeason\s*(\d{1,2})\b/i.exec(f.filename || "");
+    if (!sm) continue;
+    const season = parseInt(sm[1], 10);
+    seasons.add(season);
+    const key = season + "|" + (f.quality || "");
+    if (seenPack.has(key)) continue;
+    seenPack.add(key);
+    packs.push({ season, quality: f.quality || "", downloadUrl: f.downloadUrl, filename: f.filename, size: f.size || "", pageUrl });
   }
   if (!seasons.size) return null;
   return {
     pageUrl,
     seasons: [...seasons]
       .sort((a, b) => a - b)
-      .map((season) => ({ season, packs: [], archives: [] })),
+      .map((season) => ({ season, packs: packs.filter((p) => p.season === season), archives: [] })),
   };
 }
 
@@ -2060,13 +2100,9 @@ async function seasonEpisodes(title, year, siteCode, slug, seasonNum) {
   // The page must be about this title (see pageMatchesTitle).
   if (!pageMatchesTitle(pageHtml, title)) return null;
   // Any *.blog host, not just episodes.*.blog (see seriesInfo).
-  const blogLinks = [
-    ...new Set(
-      [...pageHtml.matchAll(
-        /https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)/g
-      )].map((m) => `${m[1]}|${m[2]}`)
-    ),
-  ];
+  // The button text (extractBlogLinks) marks MoviesLeech
+  // Batch/Zip packs, which no title ever names.
+  const blogLinks = extractBlogLinks(pageHtml);
   // Blog archives first; direct sids on the page (uhdmovies)
   // second. Both produce the same [{file, info}] shape for the
   // grouping below.
@@ -2077,16 +2113,15 @@ async function seasonEpisodes(title, year, siteCode, slug, seasonNum) {
     const fetched = (
       await Promise.all(
         blogLinks.map(async (link) => {
-          const [blogBase, archiveId] = link.split("|");
-          const got = await fetchBlogArchive(blogBase, archiveId);
+          const got = await fetchBlogArchive(link.blogBase, link.archiveId);
           if (!got) return null;
-          return { blogBase, archiveId, ...got };
+          return { ...link, ...got };
         })
       )
     ).filter(Boolean);
     const mine = fetched.filter((f) => {
       const info = parseSeriesArchive(f.title);
-      if (info.isPack) return false;
+      if (info.isPack || f.isPack) return false;
       // Keep archives of this season, or archives with an episode
       // number when the page has no season markers at all.
       return info.season === seasonNum || (info.season == null && seasonNum === 0);
