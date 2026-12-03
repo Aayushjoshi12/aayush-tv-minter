@@ -290,6 +290,54 @@ function nxQualityScore(s) {
   if (/4k|2160/i.test(t)) return 2160;
   return 720; // "Auto" / unlabeled (e.g. streamflix mp4): assume HD
 }
+// The quality a copy REALLY plays at (4 Dec 2026): labels lie —
+// purstream's "1080p" manifest holds a single 1280x720 variant.
+// For an m3u8 the manifest text says the truth (max RESOLUTION
+// height); for an mp4 there is nothing to read, so the label stands.
+function nxActualQuality(c, r) {
+  if (c.kind === "m3u8" && typeof r === "string") {
+    let best = 0;
+    for (const m of r.matchAll(/RESOLUTION=\d+x(\d+)/g)) best = Math.max(best, parseInt(m[1], 10));
+    if (best) return best;
+  }
+  return nxQualityScore(c);
+}
+// Every probed-working copy, one per quality tier, best first —
+// the Server 2 quality menu (4 Dec 2026). m3u8 entries carry their
+// rewritten manifest text (the page cannot fetch the manifest URL
+// itself — CORS); mp4 entries carry the direct URL.
+async function nxListSources(cands) {
+  const collect = (probed, out, seen) => {
+    for (const w of probed) {
+      if (!w) continue;
+      const q = nxActualQuality(w.c, w.r);
+      if (seen.has(q)) continue;
+      seen.add(q);
+      if (w.c.kind === "mp4") {
+        out.push({ quality: q, kind: "mp4", provider: w.c.provider, label: w.c.label, url: w.c.url });
+      } else {
+        out.push({ quality: q, kind: "m3u8", provider: w.c.provider, label: w.c.label, manifest: rewriteManifestText(w.r, w.c.url, "") });
+      }
+    }
+  };
+  const probePool = async (pool) => {
+    if (!pool.length) return [];
+    return Promise.all(pool.map((c) => nxProbe(c).then((r) => (r ? { c, r } : null))));
+  };
+  const out = [], seen = new Set();
+  collect(await probePool(cands.slice(0, 12)), out, seen);
+  if (!out.length) {
+    for (const kind of ["m3u8", "mp4"]) {
+      collect(await probePool(cands.slice(12).filter((c) => c.kind === kind).slice(0, 6)), out, seen);
+      if (out.length) break;
+    }
+  }
+  // Sort by ACTUAL quality (collection order is label order, and a
+  // mislabeled entry would otherwise sit above a true copy).
+  // Stable sort, so within a tier the best provider stays first.
+  out.sort((a, b) => b.quality - a.quality);
+  return out;
+}
 function nxLangScore(s) {
   const t = String(s.quality || s.label || "");
   if (/english/i.test(t)) return 0;
@@ -2469,32 +2517,20 @@ export default async function handler(req, res) {
       }
       const cands = nxCandidates(results.map((r) => r.sources));
       if (!cands.length) return res.status(200).json({ noSource: true });
-      // Highest quality across BOTH kinds (4 Dec 2026): the old
-      // m3u8-first order let a 720p m3u8 beat a 2160p mp4 — for
-      // Inception the best m3u8 is 720p while mahalala has a real
-      // 2160p mp4. Probes run in parallel; the first that answers
-      // wins. Top 6 overall first, then the remaining m3u8/mp4
-      // candidates, so a working lower copy still wins over nothing.
-      const tryPool = async (pool) => {
-        if (!pool.length) return null;
-        const probed = await Promise.all(
-          pool.map((c) => nxProbe(c).then((r) => (r ? { c, r } : null)))
-        );
-        return probed.find(Boolean) || null;
-      };
-      let winner = await tryPool(cands.slice(0, 6));
-      if (!winner) {
-        for (const kind of ["m3u8", "mp4"]) {
-          winner = await tryPool(cands.slice(6).filter((c) => c.kind === kind).slice(0, 6));
-          if (winner) break;
-        }
-      }
+      // Single winner = the best entry of the quality list (4 Dec
+      // 2026): quality is judged by what a copy REALLY plays at,
+      // across m3u8 and mp4 alike — a 720p m3u8 no longer beats a
+      // 2160p mp4. With ?list=1 the whole list is returned instead,
+      // for the Server 2 quality menu.
+      const srcs = await nxListSources(cands);
+      if (q.list) return res.status(200).json({ sources: srcs });
+      const winner = srcs[0];
       if (winner) {
-        if (winner.c.kind === "mp4") {
-          return res.status(200).json({ url: winner.c.url, kind: "mp4", provider: winner.c.provider, label: winner.c.label });
+        if (winner.kind === "mp4") {
+          return res.status(200).json({ url: winner.url, kind: "mp4", provider: winner.provider, label: winner.label });
         }
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-        return res.status(200).send(rewriteManifestText(winner.r, winner.c.url, ""));
+        return res.status(200).send(winner.manifest);
       }
       return res.status(200).json({ noSource: true });
     } catch {
