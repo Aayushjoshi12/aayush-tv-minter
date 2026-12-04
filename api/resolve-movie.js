@@ -2778,7 +2778,12 @@ export default async function handler(req, res) {
       if (!/^[A-Za-z0-9]+$/.test(id)) {
         return res.status(400).json({ error: "Bad id" });
       }
-      const primary = await net52Play(id).catch(() => null);
+      // id "none" (5 Dec 2026): the page could not resolve a net52
+      // id for this title (net52 search returns nothing for Fight
+      // Club), so it asks by title only — skip net52 and run the
+      // LokLok / Astro title chain below.
+      const primary =
+        id === "none" ? null : await net52Play(id).catch(() => null);
       if (primary) return res.status(200).json(primary);
       // Primary had no source (or failed): try LokLok next — the
       // no-token mobile API found by reverse-engineering the
@@ -2830,12 +2835,11 @@ export default async function handler(req, res) {
               }
               first = byYear;
             }
-            const emb = await astroEmbed(
-              first.tmdbId,
-              first.type,
-              1,
-              1
-            );
+            // Season/episode from the page (5 Dec 2026): a series
+            // fallback must play the tapped episode, not S1E1.
+            const se = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
+            const ep = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
+            const emb = await astroEmbed(first.tmdbId, first.type, se, ep);
             if (!emb.noSource && emb.streams.length) {
               return res.status(200).json(emb);
             }
