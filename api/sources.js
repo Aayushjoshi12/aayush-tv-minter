@@ -1161,8 +1161,12 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolveTaifood(ref);
     case "ppv":
     case "fly":
+    case "iframe":
       // No direct link is exposed for these (see header notes) —
-      // the embed is the only route.
+      // the embed is the only route. kind "iframe" ref IS the full
+      // embed URL (DaddyLive family); without this case it fell to
+      // default -> null -> 502, so every iframe server button
+      // (e.g. Server 7 FHD) failed on tap. Fixed 6 Dec 2026.
       return ref && String(ref).startsWith("http")
         ? { kind: "iframe", url: String(ref) }
         : null;
