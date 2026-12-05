@@ -137,7 +137,15 @@ const server = http.createServer(async (req, res) => {
 
     // GET /bb?lang=tamil — the rewritten live playlist.
     if (u.pathname === "/bb") {
-      const lang = (u.searchParams.get("lang") || "tamil").toLowerCase();
+      // AUDIT-FIX 2026-12-05: a missing lang used to default to
+      // "tamil" and silently serve the Tamil playlist with 200;
+      // it now 400s like an unknown lang does.
+      const langParam = u.searchParams.get("lang");
+      if (!langParam) {
+        sendJson(res, 400, { error: "missing lang" });
+        return;
+      }
+      const lang = langParam.toLowerCase();
       if (!LANGS.has(lang)) {
         sendJson(res, 400, { error: "unknown lang" });
         return;
