@@ -2612,7 +2612,7 @@ export default async function handler(req, res) {
       const cacheKey = ["w2", tmdbId, type, season, episode, hevc ? "hevc" : "h264"].join("|");
       const cached = watchCacheGet(cacheKey);
       if (cached) {
-        // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (was: no Cache-Control anywhere in this file, so every repeat was an edge MISS). Signed segment URLs live ~2h, so 60s is safe. The {titanUrl} hand-off below stays uncached (short-lived token), as before.
+        // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (was: no Cache-Control anywhere in this file, so every repeat was an edge MISS). Signed segment URLs live ~2h, so 60s is safe. The {titanUrl} hand-off below is also edge-cached 60s since AUDIT-FIX 2026-12-06.
         res.setHeader("Cache-Control", "public, s-maxage=60");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         return res.status(200).send(cached);
@@ -2705,8 +2705,9 @@ export default async function handler(req, res) {
           // the exact Titan URL to try itself. If the answer is
           // readable from the page (CORS), the page plays Titan
           // natively; if not, it falls back to the next source.
-          // The token is short-lived, so this answer is never
-          // cached. (Before this change the code fell through to
+          // (AUDIT-FIX 2026-12-06: this answer is now edge-cached
+          // for 60s — see the setHeader at the send below; it was
+          // previously never cached.) (Before this change the code fell through to
           // Orion HEVC here, which Chrome on Windows cannot
           // decode — and that HEVC master was cached under the
           // H.264 key, so repeat taps never retried Titan.)
@@ -2715,6 +2716,8 @@ export default async function handler(req, res) {
             `?token=${encodeURIComponent(token)}` +
             `&provider=titan&parent=aayushlife.live&hevc=0`;
           res.setHeader("Content-Type", "application/json");
+          // AUDIT-FIX 2026-12-06: edge-cache the titanUrl hand-off for 60s (token lives ~2h)
+          res.setHeader("Cache-Control", "public, s-maxage=60");
           return res.status(200).json({ titanUrl });
         }
         return res.status(200).json({ noSource: true });
@@ -3060,19 +3063,36 @@ export default async function handler(req, res) {
       // down or serving the wrong page must not kill the download.
       const candidates = await sitesForTitle(title, year, siteCode, slug);
       const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
-      // AUDIT-FIX 2026-12-05: overall time budget for this mode
-      // (was: candidates ran strictly back-to-back with no budget,
-      // stacking 10-12s upstream hops into 40s+ responses). Once
-      // the budget is spent, stop trying further candidates and
-      // answer with the no-source fallback below.
-      const SERIES_BUDGET_MS = 20000;
+      // AUDIT-FIX 2026-12-06: hard deadline for ?series= (was: the
+      // 2026-12-05 budget was only checked BETWEEN candidates, so
+      // one seriesInfo() chain could still run uninterrupted and
+      // stack 10-12s upstream hops into 40s+ responses). Each
+      // seriesInfo() call is now raced against the time remaining
+      // until a single 15s deadline for the whole branch; a call
+      // that loses the race counts as failed, no further
+      // candidates are tried, and the branch answers with the
+      // no-source fallback below. seriesInfo itself is unchanged,
+      // so ?season=/?ep=/?dlall= are unaffected.
+      const SERIES_DEADLINE_MS = 15000;
       const seriesStart = Date.now();
+      const raceDeadline = (p, ms) =>
+        Promise.race([
+          p,
+          new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+        ]);
       let info = null;
       for (const c of tries) {
-        if (Date.now() - seriesStart > SERIES_BUDGET_MS) break;
-        info = await seriesInfo(title, year, c.site, c.slug).catch(() => null);
+        const remaining = SERIES_DEADLINE_MS - (Date.now() - seriesStart);
+        if (remaining <= 0) break;
+        info = await raceDeadline(
+          seriesInfo(title, year, c.site, c.slug).catch(() => null),
+          remaining
+        );
         if (info && info.seasons.length) break;
         info = null;
+        // A race timeout consumes the rest of the deadline; stop
+        // instead of starting another candidate.
+        if (Date.now() - seriesStart >= SERIES_DEADLINE_MS) break;
       }
       if (!info || !info.seasons.length) {
         return res.status(200).json({
