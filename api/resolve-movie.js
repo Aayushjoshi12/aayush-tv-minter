@@ -217,11 +217,10 @@ const selfUrl = () =>
 // lives here server-side only and is never sent to the browser.
 // If Nexus rotates it, re-extract from their JS: look for the
 // module doing AES.decrypt(f, t) / AES.encrypt(r, t) with a
-// 64-char hex constant just above it. process.env.NEXUS_KEY wins
-// when set, so the key can move to a Vercel env var later.
-const NX_KEY =
-  process.env.NEXUS_KEY ||
-  "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120";
+// 64-char hex constant just above it. The key itself is supplied
+// via the NEXUS_KEY env var (see the definition below).
+// AUDIT-FIX 2026-12-06: hardcoded fallback key removed; NEXUS_KEY env var is now required
+const NX_KEY = process.env.NEXUS_KEY || "";
 const NX_BASE = "https://nxsha.space";
 
 // EVP_BytesToKey (MD5, 1 iteration) — the CryptoJS passphrase KDF.
@@ -2498,6 +2497,12 @@ export default async function handler(req, res) {
   // and expire (~2h) — resolve fresh per play, never cache the
   // result.
   if (q.nexus) {
+    // AUDIT-FIX 2026-12-06: without the NEXUS_KEY env var the Nexus
+    // calls cannot be signed — fail cleanly here instead of calling
+    // the upstream with an empty key (or throwing inside the KDF).
+    if (!NX_KEY) {
+      return res.status(502).json({ ok: false, error: "nexus not configured" });
+    }
     try {
       const tmdbId = String(q.nexus).trim();
       const type = q.type === "tv" ? "tv" : "movie";
