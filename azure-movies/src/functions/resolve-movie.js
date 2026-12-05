@@ -143,14 +143,38 @@
 // ~3.9MB) and is fetched once at runtime and cached in memory.
 // The chunks (api/modlist-index-N.js) are the build artifacts;
 // the loader (api/modlist-index.js) is unused by the resolver.
+const crypto = require("node:crypto");
+
 let MODLIST_INDEX_CACHE = null;
 let MODLIST_INDEX_PROMISE = null;
+// AZURE BUILD: the catalogue index is fetched from THIS Function
+// App's own host (modlist-index.json ships in the app package),
+// not from the Vercel deployment — otherwise the fallback would
+// fail together with the primary it is meant to back up.
 const MODLIST_INDEX_URL =
-  "https://aayush-tv-minter.vercel.app/modlist-index.json";
+  "https://aayush-tv-movies-geesc6d8g6fchvfk.koreacentral-01.azurewebsites.net/modlist-index.json";
 async function loadMoviesModIndex() {
   if (MODLIST_INDEX_CACHE) return MODLIST_INDEX_CACHE;
   if (!MODLIST_INDEX_PROMISE) {
     MODLIST_INDEX_PROMISE = (async () => {
+      // AUDIT-FIX 2026-12-06: prefer the package-bundled modlist index (Azure does not serve app-root statics reliably); HTTP self-fetch remains as fallback
+      try {
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const bundledIndex = path.join(
+          __dirname,
+          "..",
+          "..",
+          "modlist-index.json"
+        );
+        const data = JSON.parse(
+          await fs.promises.readFile(bundledIndex, "utf8")
+        );
+        MODLIST_INDEX_CACHE = Array.isArray(data) ? data : [];
+        return MODLIST_INDEX_CACHE;
+      } catch {
+        // Bundled index missing or unreadable — use the HTTP fetch below.
+      }
       const r = await fetchWithTimeout(
         MODLIST_INDEX_URL,
         { "User-Agent": UA },
@@ -185,16 +209,240 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 
-function fetchWithTimeout(url, headers, timeoutMs) {
+function fetchWithTimeout(url, headers, timeoutMs, mode) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, { headers, signal: controller.signal }).finally(() =>
-    clearTimeout(timer)
-  );
+  return fetch(url, {
+    headers,
+    signal: controller.signal,
+    ...(mode ? { mode } : {}),
+  }).finally(() => clearTimeout(timer));
 }
 
 let SELF_URL = "https://aayush-tv-movies-geesc6d8g6fchvfk.koreacentral-01.azurewebsites.net/api/resolve-movie";
 const selfUrl = () => SELF_URL;
+
+// ---------- Nexus (nxsha.space) — direct resolver ----------
+//
+// Nexus is Skyflix's default server. Its web player is an iframe
+// embed that fires clickunder ad tabs and shows a robot-check
+// overlay; its API, reverse-engineered 21 Nov 2026, is fully open,
+// so this resolver calls it server-side and hands the page a
+// DIRECT stream instead: no iframe, no ads, and the page's own
+// player (watchdog + fallback) treats it like the other direct
+// servers.
+//
+// Scheme (verified live 21 Nov 2026 — /api/servers decrypts to
+// the 34-provider roster, /api/sources returns direct links for
+// Inception, Michael and Dhindora S2): CryptoJS AES, OpenSSL
+// salted format, one hardcoded passphrase. Encrypt the request
+// payload (plus _req_ts = Date.now() and _req_salt = 10 random
+// base36 chars), URL-safe base64 it, pass as q=. Decrypt the
+// reply's _hash the same way. The key is NEXUS'S OWN public key,
+// published in their public JS bundle (anyone can extract it); it
+// lives here server-side only and is never sent to the browser.
+// If Nexus rotates it, re-extract from their JS: look for the
+// module doing AES.decrypt(f, t) / AES.encrypt(r, t) with a
+// 64-char hex constant just above it. The key itself is supplied
+// via the NEXUS_KEY env var (see the definition below).
+// AUDIT-FIX 2026-12-06: hardcoded fallback key removed; NEXUS_KEY env var is now required
+const NX_KEY = process.env.NEXUS_KEY || "";
+const NX_BASE = "https://nxsha.space";
+
+// EVP_BytesToKey (MD5, 1 iteration) — the CryptoJS passphrase KDF.
+function nxEvpKeyIv(salt) {
+  let key = Buffer.alloc(0), iv = Buffer.alloc(0), prev = Buffer.alloc(0);
+  while (key.length < 32 || iv.length < 16) {
+    const h = crypto.createHash("md5");
+    h.update(prev); h.update(Buffer.from(NX_KEY, "utf8")); h.update(salt);
+    prev = h.digest();
+    if (key.length < 32) key = Buffer.concat([key, prev]).subarray(0, 32);
+    else iv = Buffer.concat([iv, prev]).subarray(0, 16);
+  }
+  return { key, iv };
+}
+function nxEncrypt(obj) {
+  const payload = {
+    ...obj,
+    _req_ts: Date.now(),
+    _req_salt: Array.from({ length: 10 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[Math.floor(Math.random() * 36)]).join(""),
+  };
+  const salt = crypto.randomBytes(8);
+  const { key, iv } = nxEvpKeyIv(salt);
+  const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+  return Buffer.concat([Buffer.from("Salted__"), salt, ct])
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+function nxDecrypt(urlSafeB64) {
+  let s = String(urlSafeB64 || "").replace(/-/g, "+").replace(/_/g, "/");
+  s += "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = Buffer.from(s, "base64");
+  if (raw.subarray(0, 8).toString() !== "Salted__") throw new Error("bad nx payload");
+  const salt = raw.subarray(8, 16), ct = raw.subarray(16);
+  const { key, iv } = nxEvpKeyIv(salt);
+  const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
+  return JSON.parse(Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8"));
+}
+
+// Web providers worth asking, best first. nitro is the player's
+// default but returns 0 sources for some titles (Dhindora), so
+// the order is a preference, not a guarantee — every provider is
+// asked in parallel and the best answering source wins.
+const NX_PROVIDERS = ["nitro", "rive-citadel", "castle", "vixolity", "streamflix", "purstream", "awsind", "watchout", "ophim", "mahalala"];
+
+async function nxSources(provider, tmdbId, type, season, episode) {
+  try {
+    // imdb_id is accepted but ignored by the API (verified: an
+    // empty or dummy imdb_id returns the same sources), so the
+    // resolver never needs to resolve it.
+    const q = nxEncrypt({ ex_lang: true, provider, tmdbId, imdb_id: "", type, season, episode });
+    const r = await fetchWithTimeout(`${NX_BASE}/api/sources?q=${q}`, { "User-Agent": UA }, 8000);
+    if (!r.ok) return { sources: [], http: r.status, err: "http " + r.status };
+    const d = nxDecrypt((await r.json())._hash || "");
+    const srcs = (d && d.sources) || [];
+    return { sources: Array.isArray(srcs) ? srcs : [], http: r.status, err: "" };
+  } catch (e) { return { sources: [], http: 0, err: String((e && e.message) || e).slice(0, 80) }; }
+}
+
+function nxQualityScore(s) {
+  const t = String(s.quality || s.label || "");
+  const m = /(\d{3,4})\s*p/i.exec(t);
+  if (m) return parseInt(m[1], 10);
+  if (/4k|2160/i.test(t)) return 2160;
+  return 720; // "Auto" / unlabeled (e.g. streamflix mp4): assume HD
+}
+// The quality a copy REALLY plays at (4 Dec 2026): labels lie —
+// purstream's "1080p" manifest holds a single 1280x720 variant.
+// For an m3u8 the manifest text says the truth (max RESOLUTION
+// height); for an mp4 there is nothing to read, so the label stands.
+function nxActualQuality(c, r) {
+  if (c.kind === "m3u8" && typeof r === "string") {
+    let best = 0;
+    for (const m of r.matchAll(/RESOLUTION=\d+x(\d+)/g)) best = Math.max(best, parseInt(m[1], 10));
+    if (best) return best;
+  }
+  return nxQualityScore(c);
+}
+// Every probed-working copy, one per quality tier, best first —
+// the Server 2 quality menu (4 Dec 2026). m3u8 entries carry their
+// rewritten manifest text (the page cannot fetch the manifest URL
+// itself — CORS); mp4 entries carry the direct URL.
+async function nxListSources(cands) {
+  const collect = (probed, out, seen) => {
+    for (const w of probed) {
+      if (!w) continue;
+      const q = nxActualQuality(w.c, w.r);
+      if (seen.has(q)) continue;
+      seen.add(q);
+      if (w.c.kind === "mp4") {
+        out.push({ quality: q, kind: "mp4", provider: w.c.provider, label: w.c.label, url: w.c.url });
+      } else {
+        out.push({ quality: q, kind: "m3u8", provider: w.c.provider, label: w.c.label, manifest: rewriteManifestText(w.r, w.c.url, "") });
+      }
+    }
+  };
+  const probePool = async (pool) => {
+    if (!pool.length) return [];
+    return Promise.all(pool.map((c) => nxProbe(c).then((r) => (r ? { c, r } : null))));
+  };
+  const out = [], seen = new Set();
+  collect(await probePool(cands.slice(0, 12)), out, seen);
+  if (!out.length) {
+    for (const kind of ["m3u8", "mp4"]) {
+      collect(await probePool(cands.slice(12).filter((c) => c.kind === kind).slice(0, 6)), out, seen);
+      if (out.length) break;
+    }
+  }
+  // Sort by ACTUAL quality (collection order is label order, and a
+  // mislabeled entry would otherwise sit above a true copy).
+  // Stable sort, so within a tier the best provider stays first.
+  out.sort((a, b) => b.quality - a.quality);
+  return out;
+}
+function nxLangScore(s) {
+  const t = String(s.quality || s.label || "");
+  if (/english/i.test(t)) return 0;
+  if (/hindi|tamil|telugu|bengali|malayalam|kannada|punjabi|marathi/i.test(t)) return 2;
+  return 1;
+}
+
+// Collect direct (non-embed) candidates across all providers:
+// org_uri is the un-proxied original — prefer it when present
+// (streamflix's org_uri is the direct MKV file).
+function nxCandidates(results) {
+  const out = [];
+  results.forEach((list, pi) => {
+    for (const s of list || []) {
+      if (!s || s.isEmbed) continue;
+      const url = s.org_uri || s.url;
+      if (!url || !/^https:\/\//.test(url)) continue;
+      const kind = /\.m3u8(\?|$)/i.test(url) ? "m3u8" : /\.(mp4|mkv)(\?|$)/i.test(url) ? "mp4" : null;
+      if (!kind) continue;
+      out.push({ url, kind, provider: s.provider || NX_PROVIDERS[pi], label: s.label || s.quality || "", pi });
+    }
+  });
+  // Highest quality FIRST (3 Dec 2026): the old sort put the
+  // provider index first, so an early provider's 720p beat a later
+  // provider's 1080p — and streamflix's "Auto" mp4 (assumed 720)
+  // beat mahalala's 2160p mp4, so movies like Inception played
+  // from a 720p file while 1080p/2160p copies existed. Same quality
+  // still prefers the earlier provider, then English.
+  out.sort((a, b) => nxQualityScore(b) - nxQualityScore(a) || a.pi - b.pi || nxLangScore(a) - nxLangScore(b));
+  return out;
+}
+
+// Probe a candidate from here (Vercel): a direct stream must
+// answer and look like what it claims. Returns the manifest text
+// for a good m3u8, true for a good mp4, null otherwise. m3u8 is a
+// plain GET expecting 200 + #EXTM3U (the manifest is served to
+// the page through the blob-URL trick, so no CORS is needed on
+// the manifest itself; the tap-test decides whether its segments
+// play in Chrome). mp4 is a ranged GET expecting 206/200 + a
+// video content-type.
+async function nxProbe(c) {
+  try {
+    const headers = { "User-Agent": UA };
+    if (c.kind === "mp4") headers.Range = "bytes=0-2047";
+    const r = await fetchWithTimeout(c.url, headers, 6000);
+    if (!r.ok && r.status !== 206) return null;
+    if (c.kind === "m3u8") {
+      const text = await r.text();
+      return text.startsWith("#EXTM3U") ? text : null;
+    }
+    const ct = (r.headers.get("content-type") || "").toLowerCase();
+    return r.status === 206 || ct.includes("video") || ct.includes("octet-stream") ? true : null;
+  } catch { return null; }
+}
+
+// Direct Watch cache: the Orion hash + master manifest are stable
+// per title, so cache the rewritten master per (tmdbId, type,
+// season, episode) and skip the embed-page fetch on repeat taps.
+// The master itself has no expiry (its variant URLs are stable
+// Orion paths); the variant playlists are still fetched fresh via
+// ?manifest= (their segment URLs are signed and expire).
+const WATCH_MASTER_CACHE = new Map();
+const WATCH_MASTER_TTL_MS = 6 * 60 * 60 * 1000;
+const WATCH_MASTER_MAX = 100;
+function watchCacheGet(key) {
+  const hit = WATCH_MASTER_CACHE.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > WATCH_MASTER_TTL_MS) {
+    WATCH_MASTER_CACHE.delete(key);
+    return null;
+  }
+  return hit.text;
+}
+function watchCacheSet(key, text) {
+  if (WATCH_MASTER_CACHE.size >= WATCH_MASTER_MAX) {
+    const first = WATCH_MASTER_CACHE.keys().next().value;
+    if (first) WATCH_MASTER_CACHE.delete(first);
+  }
+  WATCH_MASTER_CACHE.set(key, { at: Date.now(), text });
+}
 
 // ---------- net52 (primary) ----------
 
@@ -745,10 +993,10 @@ async function loklokPlay(title, year) {
 
 // ---------- MoviesMod download (one-click download link) ----------
 //
-// Reverse-engineered 2026-11-12. MoviesMod (moviesmod.tw) is a
+// Reverse-engineered 2026-11-12. MoviesMod (moviesmod.fi) is a
 // WordPress download site (Hollywood/Bollywood, 480p/720p/1080p).
 // The download chain, traced hop by hop:
-//   1. Movie page https://moviesmod.tw/download-<slug>/ has one
+//   1. Movie page https://moviesmod.fi/download-<slug>/ has one
 //      links.modpro.blog/archives/<id> button per quality.
 //   2. The modpro page ("wait 5 seconds") lists the download servers
 //      as https://en.thenaukriadda.in/?sid=<base64> links.
@@ -788,21 +1036,21 @@ async function loklokPlay(title, year) {
 //
 // The index now covers the WHOLE modlist network (12 Nov 2026 —
 // the user asked for all sites, not just MoviesMod):
-//   mm  = moviesmod.tw (Hollywood)     — ~21,705 entries
-//   ml  = moviesleech.media (Bollywood)— ~3,235 entries
-//   uhd = uhdmovies.beauty (4K/UHD)    — ~5,461 entries
+//   mm  = moviesmod.fi (Hollywood)     — ~21,705 entries
+//   ml  = moviesleech.help (Bollywood)— ~3,235 entries
+//   uhd = uhdmovies.ceo (4K/UHD)    — ~5,461 entries
 //   af  = animeflix.my (anime)         — ~759 entries
 // (gamesleech / softwareleech are games + software, not movies.)
 // Built by tools/build-modlist-index.py from each site's Yoast
 // sitemaps, which also carry the poster URL (<image:loc>).
 // Entry: {s: slug, site: mm|ml|uhd|af, p: poster URL}.
 const MODLIST_SITES = {
-  mm: { base: "https://moviesmod.tw", name: "MoviesMod" },
-  ml: { base: "https://moviesleech.media", name: "MoviesLeech" },
-  uhd: { base: "https://uhdmovies.beauty", name: "UHDMovies" },
+  mm: { base: "https://moviesmod.fi", name: "MoviesMod" },
+  ml: { base: "https://moviesleech.help", name: "MoviesLeech" },
+  uhd: { base: "https://uhdmovies.ceo", name: "UHDMovies" },
   af: { base: "https://animeflix.my", name: "AnimeFlix" },
 };
-const MOVIESMOD_BASE = "https://moviesmod.tw";
+const MOVIESMOD_BASE = "https://moviesmod.fi";
 const MODPRO_BASE = "https://links.modpro.blog";
 const NAUKRI_BASE = "https://en.thenaukriadda.in";
 
@@ -825,7 +1073,21 @@ async function findModlistEntry(title, year, siteCode) {
     const s = String(e.s).toLowerCase();
     if (year && !s.includes(String(year))) continue;
     if (!words.every((w) => s.includes(w))) continue;
-    // Score: words in order first, then a tighter (shorter) slug.
+    // Score: an entry whose parsed TITLE is exactly the query
+    // beats one that merely starts with it — "From" the series
+    // vs "From Black" the movie: the old shortest-slug rule
+    // picked the movie (fewer slug segments) and the series
+    // lookup then found no episode links. Then words in order,
+    // then a tighter (shorter) slug.
+    const parsed = slugToMovie(e.s);
+    const titleWords = normWords(String(parsed.title).split("—")[0]);
+    const exact =
+      titleWords.length === words.length &&
+      titleWords.every((w, i) => w === words[i]);
+    const prefix =
+      !exact &&
+      titleWords.length > words.length &&
+      words.every((w, i) => w === titleWords[i]);
     let idx = -1;
     let inOrder = 0;
     for (const w of words) {
@@ -835,7 +1097,8 @@ async function findModlistEntry(title, year, siteCode) {
         idx = i;
       }
     }
-    const score = inOrder * 100 - s.split("-").length;
+    const score =
+      (exact ? 10000 : prefix ? 1000 : 0) + inOrder * 100 - s.split("-").length;
     if (!best || score > best.score) best = { entry: e, score };
   }
   return best ? best.entry : null;
@@ -845,6 +1108,68 @@ async function findMoviesModSlug(title, year) {
   // Backwards-compat wrapper: the slug of the best match (any site).
   const e = await findModlistEntry(title, year, "");
   return e ? e.s : null;
+}
+
+// Words that carry no meaning for matching a page to a title.
+// Everything else in the (base) title must appear in the page
+// <title>, or the page is not the title it claims to be.
+const TITLE_STOPWORDS = new Set([
+  "the", "a", "an", "of", "and", "to", "in", "on", "for", "with",
+]);
+
+// A fetched movie/series page must actually be ABOUT the
+// requested title. Slugs go stale — a site renames a post, or a
+// sitemap entry points at a reused URL — and the server still
+// answers 200. "Campus Beats" once resolved to a Bandish Bandits
+// page (0 mentions of Campus Beats, 28 of Bandish Bandits) and
+// the resolver happily returned Bandish Bandits files as Campus
+// Beats downloads. Wrong files are worse than no files: reject
+// a page whose <title> does not contain the title's content
+// words, so the caller falls through to another site — or to
+// noSource — instead of serving the wrong show.
+function pageMatchesTitle(pageHtml, title) {
+  const base = String(title || "").split("—")[0].trim();
+  const words = normWords(base).filter(
+    (w) => w.length > 1 && !TITLE_STOPWORDS.has(w)
+  );
+  if (!words.length) return true;
+  const pageTitle = (pageHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || "";
+  const have = new Set(normWords(pageTitle));
+  return words.every((w) => have.has(w));
+}
+
+// All network sites carrying a title, preferred site first.
+// Used for failover: when the tapped site's page is blocked
+// (MoviesMod is Cloudflare-hardened since 13 Nov 2026) or its
+// content does not match (stale slug), the same title is tried
+// on the other sites before giving up — one site going down
+// must not kill the download.
+async function sitesForTitle(title, year, preferSite, preferSlug) {
+  const out = [];
+  const seen = new Set();
+  const push = (site, slug) => {
+    if (!site || !slug) return;
+    const k = site + "|" + slug;
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push({ site, slug });
+  };
+  push(preferSite, preferSlug);
+  const entries = await loadMoviesModIndex().catch(() => []);
+  const words = normWords(String(title || "").split("—")[0]);
+  if (!words.length) return out;
+  for (const e of entries) {
+    if (year && !String(e.s).includes(String(year))) continue;
+    const s = String(e.s).toLowerCase();
+    if (!words.every((w) => s.includes(w))) continue;
+    // Same base title (parsed), not just the same words anywhere.
+    const parsed = slugToMovie(e.s);
+    const tw = normWords(String(parsed.title).split("—")[0]);
+    if (tw.length !== words.length) continue;
+    if (!tw.every((w, i) => w === words[i])) continue;
+    push(e.site, e.s);
+  }
+  return out.slice(0, 3);
 }
 
 function guessMoviesModSlug(title, year) {
@@ -926,6 +1251,59 @@ async function imdbLookup(imdbId) {
     year: yearM ? yearM[1] : "",
     type: meta.type || "",
   };
+}
+// AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
+// Fetches the FULL Cinemeta meta record for a tt-id and returns
+// it in the exact net52Detail() shape (with source: "cinemeta"),
+// or null when Cinemeta has nothing usable. Acceptance mirrors
+// imdbLookup above: a record needs a real name AND a year — a
+// wrong-type lookup can answer with a stale "Mirror" record that
+// has no year. Types are tried in the given order (the ?detail=
+// query's type hint when usable, series first otherwise).
+async function cinemetaDetail(ttId, typeHint) {
+  const id = String(ttId || "").trim();
+  if (!/^tt\d+$/.test(id)) return null;
+  const hint = String(typeHint || "").toLowerCase();
+  const types =
+    hint === "movie" ? ["movie", "series"] : ["series", "movie"];
+  for (const type of types) {
+    let meta = null;
+    try {
+      const r = await fetchWithTimeout(
+        `https://v3-cinemeta.strem.io/meta/${type}/${id}.json`,
+        { "User-Agent": UA },
+        6000
+      );
+      if (!r.ok) continue;
+      const j = await r.json();
+      meta = j && j.meta ? j.meta : null;
+    } catch {
+      continue;
+    }
+    if (!meta || !meta.name || !String(meta.year || "").trim()) continue;
+    const list = (v) => (Array.isArray(v) ? v.join(", ") : v ? String(v) : "");
+    return {
+      ok: true,
+      source: "cinemeta",
+      id,
+      title: meta.name || "",
+      year: String(meta.year || ""),
+      type: meta.type || type,
+      ua: "",
+      match: "",
+      runtime: meta.runtime || "",
+      hdsd: "",
+      d_lang: "",
+      desc: meta.description || "",
+      genre: list(meta.genres),
+      cast: list(meta.cast),
+      director: list(meta.director),
+      poster: meta.poster || "",
+      episodes: [],
+      suggest: [],
+    };
+  }
+  return null;
 }
 // A slug is a series when it names a season ("season-2",
 // "s01") — or when it carries NO year at all. Movies almost
@@ -1050,12 +1428,18 @@ async function moviesModSearch(query) {
     if (seen.has(key)) continue;
     seen.add(key);
     const site = MODLIST_SITES[e.site] || MODLIST_SITES.mm;
-    // Poster paths in the index are relative to
-    // <site>/wp-content/uploads/ (compressed to keep the 5MB index
-    // splittable for pushes); rebuild the full URL here.
-    const poster = e.p
-      ? `${site.base}/wp-content/uploads/${e.p}`
-      : "";
+    // Poster paths in the index are usually relative to
+    // <site>/wp-content/uploads/ — but MoviesMod's sitemap
+    // carries ABSOLUTE image URLs (21,754 of 31,285 entries),
+    // so a blind prepend doubles the URL
+    // (.../uploads/https://moviesmod.free/...) and the
+    // poster 404s (Vision Quest 1985 was one of them). An
+    // absolute URL is used as-is — it is the URL the site
+    // itself publishes — and only a relative path is rebuilt
+    // on the site's live domain.
+    const poster = !e.p ? "" : /^https?:\/\//i.test(e.p)
+      ? e.p
+      : `${site.base}/wp-content/uploads/${e.p}`;
     results.push({
       title,
       year,
@@ -1174,9 +1558,9 @@ async function followNaukriSid(sid) {
 // Shared step for the download chain: find the movie page and read
 // its download links. Each network site links its files a little
 // differently, but they all end at the same thenaukriadda sid chain:
-//   moviesmod.tw     -> links.modpro.blog/archives/<id> per quality
-//   moviesleech.media-> leechpro.blog/archives/<id> per quality
-//   uhdmovies.beauty -> direct en.thenaukriadda.in/?sid= links
+//   moviesmod.fi     -> links.modpro.blog/archives/<id> per quality
+//   moviesleech.help-> leechpro.blog/archives/<id> per quality
+//   uhdmovies.ceo -> direct en.thenaukriadda.in/?sid= links
 //                        (no blog step; quality is in the page title)
 //   animeflix.my     -> episodes.animeflix.my/archives/<id>, whose
 //                        chain is a different shortener (ronracepub)
@@ -1226,6 +1610,9 @@ async function moviesModArchives(title, year, siteCode, slug) {
   } catch {
     return null;
   }
+  // The page must be about this title (see pageMatchesTitle) —
+  // a stale slug can 200-serve a different show entirely.
+  if (!pageMatchesTitle(pageHtml, title)) return null;
   // Quality hint from the movie page title (uhdmovies names its
   // qualities there, e.g. "1080p 10Bit || 2160p 4k").
   const pageTitle = (pageHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || "";
@@ -1303,57 +1690,94 @@ async function moviesModArchives(title, year, siteCode, slug) {
 // Resolve ONE archive (one quality) to its live file page:
 // try each of its servers' sids until one lands on a live file.
 // Returns {downloadUrl, quality, filename, size, pageUrl} or null.
+// Resolve ONE sid to its file (or null). Shared by the
+// first-wins movie path and the resolve-all series path.
+async function resolveOneSid(sid, arch, pageUrl) {
+  const final = await followNaukriSid(sid);
+  if (!final) return null;
+  // The final URL is the DriveSeed file page (or a short link to
+  // it). Follow any JS redirect once to reach the file page,
+  // then read its filename/size.
+  let filename = "";
+  let size = "";
+  let fileUrl = final;
+  try {
+    for (let hop = 0; hop < 2; hop++) {
+      const fr = await fetchWithTimeout(fileUrl, { "User-Agent": UA }, 12000);
+      if (!fr.ok) break;
+      const fHtml = await fr.text();
+      const redir = fHtml.match(
+        /window\.location\.replace\("([^"]+)"\)/
+      );
+      if (redir) {
+        const next = redir[1].replace(/\\\//g, "/");
+        fileUrl = new URL(next, fileUrl).href;
+        continue;
+      }
+      const t = (fHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || "";
+      if (t && !/report-broken/i.test(t)) filename = t.trim();
+      const sz = fHtml.match(/Size\s*:\s*([0-9.]+ ?[KMG]B)/i);
+      if (sz) size = sz[1];
+      break;
+    }
+  } catch {
+    // Keep the URL anyway; the page itself is the proof.
+  }
+  // Validate: a real download is a DriveSeed file page (or a page
+  // whose title is a media file name). A sid that lands back on
+  // the movie site itself (e.g. uhdmovies.mov/4k-movies/) is a
+  // dead server, not a file — skip it.
+  const isFilePage = /driveseed\.org\/file\/[A-Za-z0-9]+/i.test(fileUrl);
+  const isMediaName = /\.(mkv|mp4|avi|mov|webm)\s*$/i.test(filename);
+  if (!isFilePage && !isMediaName) return null;
+  return {
+    downloadUrl: fileUrl,
+    // Prefer the quality named in the actual file name (e.g.
+    // "...2160p..." on a uhdmovies file); fall back to the
+    // archive's quality label.
+    quality: fileQuality(filename) || arch.quality || "",
+    filename,
+    size,
+    pageUrl,
+  };
+}
+
+// First working sid wins — right for MOVIES and season PACKS,
+// where the sids are mirrors/servers of the SAME file.
 async function resolveMoviesModArchive(arch, pageUrl) {
   for (const sid of arch.sids) {
-    const final = await followNaukriSid(sid);
-    if (!final) continue;
-    // The final URL is the DriveSeed file page (or a short link to
-    // it). Follow any JS redirect once to reach the file page,
-    // then read its filename/size.
-    let filename = "";
-    let size = "";
-    let fileUrl = final;
-    try {
-      for (let hop = 0; hop < 2; hop++) {
-        const fr = await fetchWithTimeout(fileUrl, { "User-Agent": UA }, 12000);
-        if (!fr.ok) break;
-        const fHtml = await fr.text();
-        const redir = fHtml.match(
-          /window\.location\.replace\("([^"]+)"\)/
-        );
-        if (redir) {
-          const next = redir[1].replace(/\\\//g, "/");
-          fileUrl = new URL(next, fileUrl).href;
-          continue;
-        }
-        const t = (fHtml.match(/<title>([^<]*)<\/title>/) || [])[1] || "";
-        if (t && !/report-broken/i.test(t)) filename = t.trim();
-        const sz = fHtml.match(/Size\s*:\s*([0-9.]+ ?[KMG]B)/i);
-        if (sz) size = sz[1];
-        break;
-      }
-    } catch {
-      // Keep the URL anyway; the page itself is the proof.
-    }
-    // Validate: a real download is a DriveSeed file page (or a page
-    // whose title is a media file name). A sid that lands back on
-    // the movie site itself (e.g. uhdmovies.mov/4k-movies/) is a
-    // dead server, not a file — skip it and try the next sid.
-    const isFilePage = /driveseed\.org\/file\/[A-Za-z0-9]+/i.test(fileUrl);
-    const isMediaName = /\.(mkv|mp4|avi|mov|webm)\s*$/i.test(filename);
-    if (!isFilePage && !isMediaName) continue;
-    return {
-      downloadUrl: fileUrl,
-      // Prefer the quality named in the actual file name (e.g.
-      // "...2160p..." on a uhdmovies file); fall back to the
-      // archive's quality label.
-      quality: fileQuality(filename) || arch.quality || "",
-      filename,
-      size,
-      pageUrl,
-    };
+    const file = await resolveOneSid(sid, arch, pageUrl).catch(() => null);
+    if (file) return file;
   }
   return null;
+}
+
+// Run async jobs with at most `limit` in flight at once.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i], i).catch(() => null);
+      }
+    }
+  );
+  await Promise.all(workers);
+  return out;
+}
+
+// Resolve EVERY sid of a series "Episode Links" archive. Those
+// sids are NOT mirrors — one archive holds a whole season's
+// episodes (E01..E10 in one quality), so returning only the first
+// sid showed just Ep 1. Returns all files that resolve.
+async function resolveSeriesArchiveAll(arch, pageUrl) {
+  const files = await mapLimit(arch.sids, 10, (sid) =>
+    resolveOneSid(sid, arch, pageUrl)
+  );
+  return files.filter(Boolean);
 }
 
 // Quality named in a file name, e.g. "Movie.2021.2160p.HDR.mkv"
@@ -1484,9 +1908,16 @@ function seriesVolume(title) {
 }
 
 // Season number from an archive title: "From S02 720p" -> 2,
-// "Got S01 Hindi 480p" -> 1, "#1 Happy Family USA S01" -> 1.
+// "Got S01 Hindi 480p" -> 1, "#1 Happy Family USA S01" -> 1,
+// and the spelled-out form MoviesLeech uses: "Campus Beats
+// (2024) (Season 2) Hindi 480p" -> 2. Without the spelled-out
+// form, every MoviesLeech series archive parsed as season-less
+// and the series filter dropped it.
 function seriesSeason(title) {
-  const m = /\bS(\d{1,2})\b/i.exec(String(title || ""));
+  const t = String(title || "");
+  let m = /\bS(\d{1,2})\b/i.exec(t);
+  if (m) return parseInt(m[1], 10);
+  m = /\bSeason\s*(\d{1,2})\b/i.exec(t);
   return m ? parseInt(m[1], 10) : null;
 }
 
@@ -1540,6 +1971,34 @@ async function fetchBlogArchive(blogBase, archiveId) {
   }
 }
 
+// Blog archive links on a series page, with the BUTTON text that
+// names each one. MoviesLeech marks its whole-season zips
+// "Batch/Zip" on the button — the archive title alone never says
+// PACK, so without this every MoviesLeech season pack looked like
+// a plain archive and the Download view showed no whole-season
+// zip (3 Dec 2026: Panchayat S2 opened with no download links at
+// all, only the "Show single episodes" button).
+function extractBlogLinks(pageHtml) {
+  const out = [];
+  const seen = new Set();
+  const anchorRe = /<a[^>]*href="https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)"[^>]*>([\s\S]{0,300}?)<\/a>/gi;
+  for (const m of pageHtml.matchAll(anchorRe)) {
+    const key = `${m[1]}|${m[2]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = (m[3] || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    out.push({ blogBase: m[1], archiveId: m[2], isPack: /zip|pack|batch/i.test(label) });
+  }
+  // Archive URLs outside anchors (same as the old bare regex).
+  for (const m of pageHtml.matchAll(/https?:\/\/([a-z0-9.-]+\.blog)\/archives\/(\d+)/g)) {
+    const key = `${m[1]}|${m[2]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ blogBase: m[1], archiveId: m[2], isPack: false });
+  }
+  return out;
+}
+
 // Find a series page URL (same lookup as moviesModArchives).
 async function findSeriesPage(title, year, siteCode, slug) {
   const site = MODLIST_SITES[siteCode] || null;
@@ -1586,35 +2045,39 @@ async function seriesInfo(title, year, siteCode, slug) {
   } catch {
     return null;
   }
-  const blogLinks = [
-    ...new Set(
-      [...pageHtml.matchAll(
-        /https?:\/\/(episodes\.[a-z0-9.-]+\.blog)\/archives\/(\d+)/g
-      )].map((m) => `${m[1]}|${m[2]}`)
-    ),
-  ];
-  // A series page lists its downloads on an episodes.*.blog host;
-  // a movie page uses links.*.blog instead. No episode links means
-  // this is not a series page — fail fast so the caller can try
-  // the movie path instead of waiting on every archive.
-  if (!blogLinks.length) return null;
+  // The page must be about this title (see pageMatchesTitle).
+  if (!pageMatchesTitle(pageHtml, title)) return null;
+  // A series page lists its downloads as blog archives — but the
+  // host varies by site: episodes.*.blog (MoviesMod),
+  // leechpro.blog (MoviesLeech), links.*.blog (others). The old
+  // regex only matched episodes.*.blog, so every non-MoviesMod
+  // series returned noSource. Match ANY *.blog archive; the
+  // archive TITLE decides below whether it is series material.
+  // The button text (extractBlogLinks) marks MoviesLeech
+  // Batch/Zip packs, which no title ever names.
+  const blogLinks = extractBlogLinks(pageHtml);
   // Read every archive's title + sids in parallel.
   const fetched = (
     await Promise.all(
       blogLinks.map(async (link) => {
-        const [blogBase, archiveId] = link.split("|");
-        const got = await fetchBlogArchive(blogBase, archiveId);
+        const got = await fetchBlogArchive(link.blogBase, link.archiveId);
         if (!got) return null;
-        return { blogBase, archiveId, ...got };
+        return { ...link, ...got };
       })
     )
   ).filter(Boolean);
-  if (!fetched.length) return null;
+  if (!fetched.length) return await seriesInfoFromDirectSids(pageHtml, pageUrl);
   // Group by season (from the archive title). Archives with no
   // season marker go to season 0 ("all seasons").
   const bySeason = new Map(); // season -> {packs: [], archives: []}
   for (const f of fetched) {
     const info = parseSeriesArchive(f.title);
+    const isPack = info.isPack || f.isPack;
+    // Movie-style quality archives ("720p") carry no season,
+    // episode, volume or pack marker — they are not series
+    // material. Dropping them keeps a movie page from ever
+    // looking like a series page now that any *.blog host matches.
+    if (info.season == null && info.ep == null && info.vol == null && !isPack) continue;
     const season = info.season != null ? info.season : 0;
     if (!bySeason.has(season)) bySeason.set(season, { packs: [], archives: [] });
     const g = bySeason.get(season);
@@ -1624,7 +2087,7 @@ async function seriesInfo(title, year, siteCode, slug) {
       quality: info.quality,
       sids: f.sids,
     };
-    if (info.isPack) {
+    if (isPack) {
       g.packs.push(arch);
     } else {
       g.archives.push({ ...arch, ep: info.ep });
@@ -1659,7 +2122,92 @@ async function seriesInfo(title, year, siteCode, slug) {
       })),
     });
   }
-  return { pageUrl, seasons };
+  if (seasons.length) return { pageUrl, seasons };
+  // No series archives survived (a movie page, or a page whose
+  // archives are all plain quality links) — try the direct-sid
+  // path before giving up.
+  return await seriesInfoFromDirectSids(pageHtml, pageUrl);
+}
+
+// Series pages with no blog archives (uhdmovies links its files
+// straight to thenaukriadda sids on the page): resolve the sids,
+// read season/episode from the file names, and report the seasons
+// found. The episodes themselves are resolved on demand by
+// ?season=, which uses the same direct-sid path — so this only
+// needs the season list.
+async function seriesInfoFromDirectSids(pageHtml, pageUrl) {
+  const sids = [
+    ...new Set(
+      [...pageHtml.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)].map(
+        (m) => m[1]
+      )
+    ),
+  ];
+  if (!sids.length) return null;
+  const files = (
+    await mapLimit(sids, 10, (sid) =>
+      resolveOneSid(sid, { quality: "" }, pageUrl).catch(() => null)
+    )
+  ).filter(Boolean);
+  const seasons = new Set();
+  const packs = [];
+  const seenPack = new Set();
+  for (const f of files) {
+    const se = fileSeasonEpisode(f.filename);
+    if (se) { seasons.add(se.season); continue; }
+    // Whole-season file ("Show.S02.2160p..."): a season marker
+    // with NO episode marker. Before this, these files were
+    // invisible — ?series= returned bare season shells and the
+    // Download view showed nothing until "Show single episodes"
+    // (3 Dec 2026: every UHDMovies series opened empty).
+    const sm = /\bS(\d{1,2})\b(?!E\d)/i.exec(f.filename || "")
+      || /\bSeason\s*(\d{1,2})\b/i.exec(f.filename || "");
+    if (!sm) continue;
+    const season = parseInt(sm[1], 10);
+    seasons.add(season);
+    const key = season + "|" + (f.quality || "");
+    if (seenPack.has(key)) continue;
+    seenPack.add(key);
+    packs.push({ season, quality: f.quality || "", downloadUrl: f.downloadUrl, filename: f.filename, size: f.size || "", pageUrl });
+  }
+  if (!seasons.size) return null;
+  return {
+    pageUrl,
+    seasons: [...seasons]
+      .sort((a, b) => a - b)
+      .map((season) => ({ season, packs: packs.filter((p) => p.season === season), archives: [] })),
+  };
+}
+
+// One season's episodes from a direct-sid page (uhdmovies):
+// resolve the sids on the page, keep this season's files, and
+// return them as [{file, info}] with the episode read from the
+// file name — the same shape the blog path produces, so the
+// grouping in seasonEpisodes is shared.
+async function seasonEpisodesFromDirectSids(pageHtml, pageUrl, seasonNum) {
+  const sids = [
+    ...new Set(
+      [...pageHtml.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)].map(
+        (m) => m[1]
+      )
+    ),
+  ];
+  if (!sids.length) return [];
+  const files = (
+    await mapLimit(sids, 10, (sid) =>
+      resolveOneSid(sid, { quality: "" }, pageUrl).catch(() => null)
+    )
+  ).filter(Boolean);
+  const out = [];
+  for (const file of files) {
+    const se = fileSeasonEpisode(file.filename);
+    if (!se || se.season !== seasonNum) continue;
+    out.push({
+      file,
+      info: { ep: se.ep, vol: null, quality: file.quality || "" },
+    });
+  }
+  return out;
 }
 
 // One season's episodes, resolved: for the requested season,
@@ -1681,52 +2229,59 @@ async function seasonEpisodes(title, year, siteCode, slug, seasonNum) {
   } catch {
     return null;
   }
-  const blogLinks = [
-    ...new Set(
-      [...pageHtml.matchAll(
-        /https?:\/\/(episodes\.[a-z0-9.-]+\.blog)\/archives\/(\d+)/g
-      )].map((m) => `${m[1]}|${m[2]}`)
-    ),
-  ];
-  // Same series-only rule as seriesInfo: a movie page uses
-  // links.*.blog, not episodes.*.blog.
-  if (!blogLinks.length) return null;
-  // Read every archive's title + sids in parallel, keep only this
-  // season's non-pack archives.
-  const fetched = (
-    await Promise.all(
-      blogLinks.map(async (link) => {
-        const [blogBase, archiveId] = link.split("|");
-        const got = await fetchBlogArchive(blogBase, archiveId);
-        if (!got) return null;
-        return { blogBase, archiveId, ...got };
-      })
-    )
-  ).filter(Boolean);
-  const mine = fetched.filter((f) => {
-    const info = parseSeriesArchive(f.title);
-    if (info.isPack) return false;
-    // Keep archives of this season, or archives with an episode
-    // number when the page has no season markers at all.
-    return info.season === seasonNum || (info.season == null && seasonNum === 0);
-  });
-  if (!mine.length) return null;
-  // Resolve each archive to its file (parallel), keeping the file
-  // tied to its own archive's title so the unit is never guessed
-  // from a different archive.
-  const resolved = (
-    await Promise.all(
-      mine.map(async (f) => {
-        const info = parseSeriesArchive(f.title);
-        const file = await resolveMoviesModArchive(
-          { archiveId: f.archiveId, blogBase: f.blogBase, quality: info.quality, sids: f.sids },
-          pageUrl
-        ).catch(() => null);
-        if (!file) return null;
-        return { file, info };
-      })
-    )
-  ).filter(Boolean);
+  // The page must be about this title (see pageMatchesTitle).
+  if (!pageMatchesTitle(pageHtml, title)) return null;
+  // Any *.blog host, not just episodes.*.blog (see seriesInfo).
+  // The button text (extractBlogLinks) marks MoviesLeech
+  // Batch/Zip packs, which no title ever names.
+  const blogLinks = extractBlogLinks(pageHtml);
+  // Blog archives first; direct sids on the page (uhdmovies)
+  // second. Both produce the same [{file, info}] shape for the
+  // grouping below.
+  let resolved = [];
+  if (blogLinks.length) {
+    // Read every archive's title + sids in parallel, keep only this
+    // season's non-pack archives.
+    const fetched = (
+      await Promise.all(
+        blogLinks.map(async (link) => {
+          const got = await fetchBlogArchive(link.blogBase, link.archiveId);
+          if (!got) return null;
+          return { ...link, ...got };
+        })
+      )
+    ).filter(Boolean);
+    const mine = fetched.filter((f) => {
+      const info = parseSeriesArchive(f.title);
+      if (info.isPack || f.isPack) return false;
+      // Keep archives of this season, or archives with an episode
+      // number when the page has no season markers at all.
+      return info.season === seasonNum || (info.season == null && seasonNum === 0);
+    });
+    if (mine.length) {
+      // Resolve each archive to ALL its files (parallel), keeping
+      // each file tied to its own archive's title so the unit is
+      // never guessed from a different archive. A series "Episode
+      // Links" archive holds a whole season's episodes in one
+      // quality (its sids are E01..E10, not mirrors), so every sid
+      // is resolved — resolving only the first sid showed just Ep 1.
+      resolved = (
+        await Promise.all(
+          mine.map(async (f) => {
+            const info = parseSeriesArchive(f.title);
+            const files = await resolveSeriesArchiveAll(
+              { archiveId: f.archiveId, blogBase: f.blogBase, quality: info.quality, sids: f.sids },
+              pageUrl
+            ).catch(() => []);
+            return files.map((file) => ({ file, info }));
+          })
+        )
+      ).flat().filter(Boolean);
+    }
+  }
+  if (!resolved.length) {
+    resolved = await seasonEpisodesFromDirectSids(pageHtml, pageUrl, seasonNum);
+  }
   if (!resolved.length) return null;
   const unitMap = new Map(); // key -> {label, kind, files}
   for (const { file, info } of resolved) {
@@ -1800,11 +2355,66 @@ function srtToVtt(srt) {
   return "WEBVTT\n\n" + body + "\n";
 }
 
+// Rewrite a fetched manifest so the browser can play it: nested
+// .m3u8 links (variant + audio playlists) go back through this
+// resolver (they need a Referer the browser cannot send), while
+// segment names are made absolute against the manifest's own host
+// (the large segments still load straight from the CDN — only the
+// tiny manifests, a few KB each, pass through Vercel; no video
+// bandwidth). embedRef is the embed page URL whose Referer the
+// upstream requires (VidRift Orion); "" for the net52/CDN case,
+// where the Referer is fixed per host. Also strips the
+// non-standard TYPE attribute some CDNs inject into STREAM-INF
+// lines (an IPv6-like value that can trip strict parsers).
+function rewriteManifestText(text, target, embedRef) {
+  let clean = text.replace(
+    /^(#EXT-X-STREAM-INF:[^\n]*),TYPE=[^,\n]+/gm,
+    "$1"
+  );
+  const self = selfUrl();
+  const base = new URL(target);
+  const toProxy = (u) =>
+    `${self}?manifest=${encodeURIComponent(u)}` +
+    (embedRef ? `&ref=${encodeURIComponent(embedRef)}` : "");
+  const needsProxy = (u) =>
+    /^https:\/\/[a-z0-9.-]+\.(freecdn4\.top|nm-cdn2\.top)\/.+\.m3u8/.test(u) ||
+    (embedRef &&
+      /^https:\/\/embed\.vidrift\.net\/api\/orion\/.+\.m3u8/.test(u));
+  clean = clean
+    .split("\n")
+    .map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      // URI="..." attributes (EXT-X-MEDIA audio links, EXT-X-KEY).
+      if (t.startsWith("#") && t.includes('URI="')) {
+        return line.replace(/URI="([^"]+\.m3u8[^"]*)"/g, (m, u) => {
+          const abs = /^https?:\/\//.test(u) ? u : new URL(u, base).href;
+          return needsProxy(abs) ? `URI="${toProxy(abs)}"` : `URI="${abs}"`;
+        });
+      }
+      if (t.startsWith("#")) return line;
+      // Bare URI line: a variant manifest or a segment.
+      if (/\.m3u8(\?|$)/.test(t)) {
+        const abs = new URL(t, base).href;
+        return needsProxy(abs) ? toProxy(abs) : abs;
+      }
+      // A segment: make relative names absolute on the CDN host.
+      if (!/^https?:\/\//.test(t)) return new URL(t, base).href;
+      return line;
+    })
+    .join("\n");
+  return clean;
+}
+
 async function handleMovie(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") {
     return res.status(204).end();
+  }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    return res.status(405).json({ error: "Method not allowed" });
   }
   const q = req.query;
 
@@ -1831,14 +2441,31 @@ async function handleMovie(req, res) {
       const target = decodeURIComponent(q.manifest);
       const net52 = /^https:\/\/(net52\.cc|pcmirror\.cc)\/pv\/hls\/[A-Za-z0-9]+\.m3u8/.exec(target);
       const cdn = /^https:\/\/[a-z0-9.-]+\.(freecdn4\.top|nm-cdn2\.top)\/.+\.m3u8/.exec(target);
-      if (!net52 && !cdn) {
+      // VidRift Orion manifests: the Referer must be the embed page
+      // the manifest was baked for (?watch= passes it as &ref=).
+      const orion = /^https:\/\/embed\.vidrift\.net\/api\/orion\/[A-Za-z0-9]+\/.+\.m3u8/.exec(target);
+      const embedRef =
+        orion &&
+        /^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(
+          String(q.ref || "")
+        )
+          ? String(q.ref)
+          : "";
+      if (!net52 && !cdn && !orion) {
         return res.status(400).json({ error: "Bad manifest URL" });
       }
-      const referer = net52 ? `https://${net52[1]}/pv/` : "https://net52.cc/pv/";
+      if (orion && !embedRef) {
+        return res.status(400).json({ error: "Missing embed referer" });
+      }
+      const referer = orion
+        ? embedRef
+        : net52
+          ? `https://${net52[1]}/pv/`
+          : "https://net52.cc/pv/";
       const r = await fetchWithTimeout(
         target,
         { "User-Agent": UA, Referer: referer },
-        12000
+        8000
       );
       if (!r.ok) {
         return res
@@ -1849,48 +2476,10 @@ async function handleMovie(req, res) {
       if (!text.startsWith("#EXTM3U")) {
         return res.status(502).json({ error: "Not a manifest" });
       }
-      // Sanitize: the CDN injects a non-standard TYPE attribute into
-      // STREAM-INF lines (e.g. TYPE=2606:54c1:1:9ba::62:108 — an
-      // IPv6-like value). It is not part of HLS and can trip strict
-      // playlist parsers, so strip it before serving.
-      let clean = text.replace(
-        /^(#EXT-X-STREAM-INF:[^\n]*),TYPE=[^,\n]+/gm,
-        "$1"
-      );
-      // Rewrite URIs. Nested .m3u8 links (variant + audio manifests)
-      // go through this proxy; segment names are made absolute
-      // against the manifest's own host so they load from the CDN.
-      const self = selfUrl();
-      const base = new URL(target);
-      const toProxy = (u) =>
-        `${self}?manifest=${encodeURIComponent(u)}`;
-      const isCdnM3u8 = (u) =>
-        /^https:\/\/[a-z0-9.-]+\.(freecdn4\.top|nm-cdn2\.top)\/.+\.m3u8/.test(u);
-      clean = clean
-        .split("\n")
-        .map((line) => {
-          const t = line.trim();
-          if (!t) return line;
-          // URI="..." attributes (EXT-X-MEDIA audio links, EXT-X-KEY).
-          if (t.startsWith("#") && t.includes('URI="')) {
-            return line.replace(
-              /URI="(https:[^"]+\.m3u8[^"]*)"/g,
-              (m, u) => (isCdnM3u8(u) ? `URI="${toProxy(u)}"` : m)
-            );
-          }
-          if (t.startsWith("#")) return line;
-          // Bare URI line: a variant manifest or a segment.
-          if (/\.m3u8(\?|$)/.test(t)) {
-            const abs = new URL(t, base).href;
-            return isCdnM3u8(abs) ? toProxy(abs) : abs;
-          }
-          // A segment: make relative names absolute on the CDN host.
-          if (!/^https?:\/\//.test(t)) return new URL(t, base).href;
-          return line;
-        })
-        .join("\n");
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-      return res.status(200).send(clean);
+      return res
+        .status(200)
+        .send(rewriteManifestText(text, target, embedRef));
     } catch {
       return res.status(502).json({ error: "Manifest fetch failed" });
     }
@@ -1904,7 +2493,8 @@ async function handleMovie(req, res) {
         !/^https:\/\/pv\.subscdn\.top\//.test(target) &&
         !/^https:\/\/(cacdn|bcdnxw)\.hakunaymatata\.com\//.test(target) &&
         !/^https:\/\/(net79|net27)\.cc\/api\/proxy\/video\?url=/.test(target) &&
-        !/^https:\/\/netmirrors\.vip\/api\/proxy\/video\?url=/.test(target)
+        !/^https:\/\/netmirrors\.vip\/api\/proxy\/video\?url=/.test(target) &&
+        !/^https:\/\/subs[0-9]*\.strem\.io\//.test(target)
       ) {
         return res.status(400).json({ error: "Bad subtitle URL" });
       }
@@ -1918,6 +2508,348 @@ async function handleMovie(req, res) {
     }
   }
 
+  // --- Embed liveness check (21 Nov 2026): the Movies page's
+  // parallel probes used to fetch each embed page with no-cors,
+  // which cannot see the HTTP status — so a 404 embed page (Nexus
+  // has no copy of Dhindora, S1 or S2) looked "alive" and the
+  // player sat on its 404 page instead of falling back. The page
+  // asks here instead: this fetches the embed page server-side
+  // and reports its real status. Allowlisted to the embed hosts
+  // the page uses; anything else is a 400. Only the status
+  // is returned (the page is never proxied through here). A fetch
+  // failure returns status 0 so the page falls back to its own
+  // no-cors reachability check instead of skipping the host.
+  if (q.embedcheck) {
+    try {
+      const target = decodeURIComponent(q.embedcheck);
+      if (
+        !/^https:\/\/nxsha\.space\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/embedwave\.cc\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/cinesrc\.st\/embed\/(movie\/\d+|tv\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/player-4aq\.pages\.dev\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
+      ) {
+        return res.status(400).json({ error: "Bad embed URL" });
+      }
+      const r = await fetchWithTimeout(
+        target,
+        {
+          "User-Agent": UA,
+          // Send the embed's own parent site as Referer, plus
+          // browser-like headers: some hosts gate on them, and
+          // without them Vercel gets a 403 instead of the page's
+          // real status (Nexus 404s Dhindora in a browser but
+          // 403s Vercel).
+          Referer: {
+            "nxsha.space": "https://skyflix.me/",
+            "embedwave.cc": "https://embedwave.cc/",
+            "cinesrc.st": "https://cinesrc.st/",
+            "embed.vidrift.net": "https://embed.vidrift.net/",
+            "vidgod.site": "https://skyflix.me/",
+            "player-4aq.pages.dev": "https://skyflix.me/",
+            "nhdapi.com": "https://skyflix.me/",
+          }[new URL(target).hostname] || "https://aayushlife.live/",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+          "Sec-Fetch-Dest": "iframe",
+          "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        8000
+      );
+      return res.status(200).json({ status: r.status });
+    } catch {
+      return res.status(200).json({ status: 0 });
+    }
+  }
+
+  // --- Nexus direct: a native, ad-free stream from Skyflix's
+  // default server (nxsha.space), via its own API instead of the
+  // iframe embed. The page's Server 2 calls this instead of
+  // framing the embed — no clickunder ads, no robot-check overlay,
+  // and the page's watchdog + fallback treat it like the other
+  // direct servers. Returns the rewritten master manifest (m3u8)
+  // like ?watch=, or {url, kind:"mp4"} for a direct file, or
+  // {noSource:true} when no provider has a copy. Links are signed
+  // and expire (~2h) — resolve fresh per play, never cache the
+  // result.
+  if (q.nexus) {
+    // AUDIT-FIX 2026-12-06: without the NEXUS_KEY env var the Nexus
+    // calls cannot be signed — fail cleanly here instead of calling
+    // the upstream with an empty key (or throwing inside the KDF).
+    if (!NX_KEY) {
+      return res.status(502).json({ ok: false, error: "nexus not configured" });
+    }
+    try {
+      const tmdbId = String(q.nexus).trim();
+      const type = q.type === "tv" ? "tv" : "movie";
+      const season = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
+      const episode = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
+      if (!/^\d+$/.test(tmdbId)) {
+        return res.status(400).json({ error: "Bad TMDB id" });
+      }
+      const results = await Promise.all(
+        NX_PROVIDERS.map((p) => nxSources(p, parseInt(tmdbId, 10), type, season, episode))
+      );
+      // &debug=1: report what each provider's call returned from
+      // Vercel (status + source count) — no key material, no
+      // payloads. Diagnostic only, for understanding Vercel-side
+      // blocks (Nexus's embed pages already 403 datacentre IPs).
+      if (q.debug) {
+        return res.status(200).json({
+          debug: true,
+          providers: results.map((r, i) => ({ provider: NX_PROVIDERS[i], http: r.http, sources: r.sources.length, err: r.err })),
+        });
+      }
+      const cands = nxCandidates(results.map((r) => r.sources));
+      if (!cands.length) return res.status(200).json({ noSource: true });
+      // Single winner = the best entry of the quality list (4 Dec
+      // 2026): quality is judged by what a copy REALLY plays at,
+      // across m3u8 and mp4 alike — a 720p m3u8 no longer beats a
+      // 2160p mp4. With ?list=1 the whole list is returned instead,
+      // for the Server 2 quality menu.
+      const srcs = await nxListSources(cands);
+      if (q.list) return res.status(200).json({ sources: srcs });
+      const winner = srcs[0];
+      if (winner) {
+        if (winner.kind === "mp4") {
+          return res.status(200).json({ url: winner.url, kind: "mp4", provider: winner.provider, label: winner.label });
+        }
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        return res.status(200).send(winner.manifest);
+      }
+      return res.status(200).json({ noSource: true });
+    } catch {
+      return res.status(200).json({ noSource: true });
+    }
+  }
+
+  // --- Astra (Nova's direct API, 21 Nov 2026): Nova's player is
+  // not just an embed — its Astra API returns direct signed HLS
+  // links (hscow/fcxmb, CORS *), so Server 6 is a native player
+  // now. The API needs Referer/Origin of the Nova player page
+  // (Cloudflare 403s without them), and a browser cannot set
+  // those headers (they are forbidden), so the page asks here.
+  // Only the source list is returned; the page picks the best
+  // source and plays its direct link (no proxy in the play path).
+  if (q.astra) {
+    try {
+      const tmdbId = String(q.astra).trim();
+      const type = q.type === "tv" ? "tv" : "movie";
+      const season = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
+      const episode = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
+      if (!/^\d+$/.test(tmdbId)) {
+        return res.status(400).json({ error: "Bad TMDB id" });
+      }
+      const url =
+        "https://astra0.thatis3word.dev/api/resolve?type=" + type + "&id=" + tmdbId +
+        (type === "tv" ? "&season=" + season + "&episode=" + episode + "&s=" + season + "&e=" + episode : "");
+      const r = await fetchWithTimeout(
+        url,
+        { "User-Agent": UA, Referer: "https://player-4aq.pages.dev/", Origin: "https://player-4aq.pages.dev" },
+        8000
+      );
+      if (!r.ok) {
+        return res.status(502).json({ error: "Astra fetch failed", upstream: r.status });
+      }
+      const d = await r.json();
+      const srcs = ((d && d.success && Array.isArray(d.sources)) ? d.sources : [])
+        .filter((s) => s && s.url && /\.m3u8(\?|$)/i.test(s.url))
+        .map((s) => ({ quality: String(s.quality || ""), url: s.url, provider: String(s.provider || "") }));
+      return res.status(200).json({ sources: srcs });
+    } catch {
+      return res.status(502).json({ error: "Astra fetch failed" });
+    }
+  }
+
+  // --- Direct Watch: a native, ad-free stream for the site's own
+  // player. Two paths, chosen by the page's &hevc= flag (the page
+  // reports whether the browser can decode HEVC):
+  //  * hevc=0 (H.264 — plays everywhere, incl. Chrome on Windows
+  //    without the HEVC extension): VidRift's Titan provider via
+  //    /api/source/ (hevc=0). Its stream is a direct signed .m3u8
+  //    (img1.hscow.com, H.264+AAC, CORS *, no Referer gate) — the
+  //    resolver fetches the manifest and hands the text to the page.
+  //  * hevc=1 (HEVC-capable browsers): VidRift's own "Orion" copy,
+  //    baked into the embed page (1080p HEVC). The master comes from
+  //    the page's warmManifests (no second upstream fetch); variant
+  //    / audio playlists go back through ?manifest= (same Referer
+  //    gate); segments are absolute CloudFront URLs. Only playlist
+  //    text passes through Vercel; no video bandwidth. The rewritten
+  //    master is cached per title (the Orion hash is stable), so
+  //    repeat taps return at once. If Titan has no stream, the
+  //    resolver falls through to Orion. Returns { noSource: true }
+  //    when neither path has a copy, so the page falls back to the
+  //    embed players.
+  if (q.watch) {
+    try {
+      const tmdbId = String(q.watch).trim();
+      const type = q.type === "tv" ? "tv" : "movie";
+      const season = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
+      const episode = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
+      const hevc = String(q.hevc || "0") === "1";
+      if (!/^\d+$/.test(tmdbId)) {
+        return res.status(400).json({ error: "Bad TMDB id" });
+      }
+      const cacheKey = ["w2", tmdbId, type, season, episode, hevc ? "hevc" : "h264"].join("|");
+      const cached = watchCacheGet(cacheKey);
+      if (cached) {
+        // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (was: no Cache-Control anywhere in this file, so every repeat was an edge MISS). Signed segment URLs live ~2h, so 60s is safe. The {titanUrl} hand-off below is also edge-cached 60s since AUDIT-FIX 2026-12-06.
+        res.setHeader("Cache-Control", "public, s-maxage=60");
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        return res.status(200).send(cached);
+      }
+      const embedUrl =
+        type === "tv"
+          ? `https://embed.vidrift.net/embed/tv/${tmdbId}/${season}/${episode}`
+          : `https://embed.vidrift.net/embed/movie/${tmdbId}`;
+      const page = await fetchWithTimeout(
+        embedUrl,
+        { "User-Agent": UA, Referer: "https://aayushlife.live/" },
+        8000,
+        // VidRift's embed page 403s script fetches ("Embed this page
+        // in an iframe"): undici sends sec-fetch-mode: cors, which
+        // the page rejects. mode "no-cors" gets the page (200).
+        "no-cors"
+      );
+      if (!page.ok) {
+        return res.status(200).json({ noSource: true });
+      }
+      const html = await page.text();
+      const m = /var embedMeta = (\{[\s\S]*?\});/.exec(html);
+      if (!m) return res.status(200).json({ noSource: true });
+      let meta;
+      try {
+        meta = JSON.parse(m[1]);
+      } catch {
+        return res.status(200).json({ noSource: true });
+      }
+      const typePath =
+        type === "tv"
+          ? `tv/${tmdbId}/${season}/${episode}`
+          : `movie/${tmdbId}`;
+      // H.264 path (Titan): a direct signed .m3u8, no Referer gate,
+      // CORS * — the resolver fetches the manifest text and hands it
+      // to the page (its segment URLs are already absolute).
+      if (!hevc) {
+        const token = meta.playbackToken || "";
+        if (token) {
+          try {
+            const srcUrl =
+              `https://embed.vidrift.net/api/source/${typePath}` +
+              `?token=${encodeURIComponent(token)}` +
+              `&provider=titan&parent=aayushlife.live&hevc=0`;
+            const sr = await fetchWithTimeout(
+              srcUrl,
+              {
+                "User-Agent": UA,
+                Referer: embedUrl,
+                "x-embed-parent": "https://aayushlife.live",
+              },
+              8000
+            );
+            if (sr.ok) {
+              const sj = await sr.json().catch(() => null);
+              const sstreams =
+                sj && Array.isArray(sj.streams) ? sj.streams : [];
+              const surl =
+                (sstreams[0] && sstreams[0].url) ||
+                (sstreams[1] && sstreams[1].url) ||
+                "";
+              if (surl) {
+                const mr = await fetchWithTimeout(
+                  surl,
+                  { "User-Agent": UA, Referer: embedUrl },
+                  8000
+                );
+                if (mr.ok) {
+                  const mtext = await mr.text();
+                  if (mtext.startsWith("#EXTM3U")) {
+                    watchCacheSet(cacheKey, mtext);
+                    // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
+                    res.setHeader("Cache-Control", "public, s-maxage=60");
+                    res.setHeader(
+                      "Content-Type",
+                      "application/vnd.apple.mpegurl"
+                    );
+                    return res.status(200).send(mtext);
+                  }
+                }
+              }
+            }
+          } catch {
+            // fall through to the browser attempt below
+          }
+          // Titan could not be fetched from this server: VidRift's
+          // /api/source/ now answers data-centre IPs with a
+          // Cloudflare bot check (verified 17 Nov 2026), while a
+          // real browser gets the JSON fine. So hand the browser
+          // the exact Titan URL to try itself. If the answer is
+          // readable from the page (CORS), the page plays Titan
+          // natively; if not, it falls back to the next source.
+          // (AUDIT-FIX 2026-12-06: this answer is now edge-cached
+          // for 60s — see the setHeader at the send below; it was
+          // previously never cached.) (Before this change the code fell through to
+          // Orion HEVC here, which Chrome on Windows cannot
+          // decode — and that HEVC master was cached under the
+          // H.264 key, so repeat taps never retried Titan.)
+          const titanUrl =
+            `https://embed.vidrift.net/api/source/${typePath}` +
+            `?token=${encodeURIComponent(token)}` +
+            `&provider=titan&parent=aayushlife.live&hevc=0`;
+          res.setHeader("Content-Type", "application/json");
+          // AUDIT-FIX 2026-12-06: edge-cache the titanUrl hand-off for 60s (token lives ~2h)
+          res.setHeader("Cache-Control", "public, s-maxage=60");
+          return res.status(200).json({ titanUrl });
+        }
+        return res.status(200).json({ noSource: true });
+      }
+      // Orion path (HEVC, or Titan fallback): the embed page bakes
+      // its own "Orion" copy; the master comes from warmManifests.
+      const streams = Array.isArray(meta.orionStreams)
+        ? meta.orionStreams
+        : [];
+      const stream =
+        streams.find((s) => /original/i.test(String(s.name || ""))) ||
+        streams[0];
+      if (!stream || !stream.url) {
+        return res.status(200).json({ noSource: true });
+      }
+      const manifestUrl = "https://embed.vidrift.net" + stream.url;
+      // The page bakes the master manifest itself (warmManifests);
+      // use it directly and skip the /api/orion/ fetch.
+      let text = "";
+      const warm =
+        meta.warmManifests && typeof meta.warmManifests === "object"
+          ? meta.warmManifests[stream.url]
+          : null;
+      if (typeof warm === "string" && warm.startsWith("#EXTM3U")) {
+        text = warm;
+      } else {
+        const r = await fetchWithTimeout(
+          manifestUrl,
+          { "User-Agent": UA, Referer: embedUrl },
+          8000
+        );
+        if (!r.ok) return res.status(200).json({ noSource: true });
+        text = await r.text();
+        if (!text.startsWith("#EXTM3U")) {
+          return res.status(200).json({ noSource: true });
+        }
+      }
+      const clean = rewriteManifestText(text, manifestUrl, embedUrl);
+      watchCacheSet(cacheKey, clean);
+      // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
+      res.setHeader("Cache-Control", "public, s-maxage=60");
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      return res.status(200).send(clean);
+    } catch {
+      return res.status(502).json({ error: "Watch resolve failed" });
+    }
+  }
+
   try {
     // --- net52 (primary) catalogue ---
     if (q.home) {
@@ -1928,13 +2860,76 @@ async function handleMovie(req, res) {
       if (query.length < 2) {
         return res.status(400).json({ error: "Query too short" });
       }
-      return res.status(200).json(await net52Search(query));
+      const ans = await net52Search(query);
+      if (ans.items.length) return res.status(200).json(ans);
+      // AUDIT-FIX 2026-12-05: net52's own search returns an empty
+      // result set for mainstream titles, and that empty list used
+      // to be returned as a successful search. Fall back to the
+      // local modlist index search (the ?dq= path) instead, mapped
+      // to this mode's item shape and labelled with its real source.
+      const local = await moviesModSearch(query).catch(() => []);
+      return res.status(200).json({
+        ok: true,
+        source: "moviesmod",
+        items: local.map((r) => ({
+          id: "",
+          title: r.title,
+          year: r.year,
+          runtime: "",
+          poster: r.poster,
+          slug: r.slug,
+          site: r.site,
+          pageUrl: r.pageUrl,
+        })),
+      });
     }
     if (q.info) {
       return res.status(200).json(await net52Info(String(q.info)));
     }
     if (q.detail) {
-      return res.status(200).json(await net52Detail(String(q.detail)));
+      // AUDIT-FIX 2026-12-05: validate the id and stop returning an
+      // all-empty shell with 200. net52's /post.php expects net52's
+      // own post ids, NOT IMDb tt-ids — a tt-id used to be passed
+      // through raw, so real and fake ids alike came back as the
+      // same empty record. A tt-id is now resolved to a title via
+      // imdbLookup, then to a net52 id via search; if the upstream
+      // record is still all-empty, answer 404 instead.
+      const rawId = String(q.detail).trim();
+      let detailId = rawId;
+      if (/^tt\d+$/.test(rawId)) {
+        const meta = await imdbLookup(rawId).catch(() => null);
+        const found = meta && meta.name
+          ? await net52Search(meta.name).catch(() => null)
+          : null;
+        const hit = found && found.items && found.items[0];
+        if (!hit) {
+          // AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
+          // (mainstream titles net52 search finds nothing for used
+          // to end here as a bare 404; Cinemeta has real metadata
+          // for them, returned in the net52Detail shape).
+          const cm = await cinemetaDetail(rawId, q.type).catch(() => null);
+          if (cm) {
+            // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
+            res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+            return res.status(200).json(cm);
+          }
+          return res
+            .status(404)
+            .json({ ok: false, error: "No detail found for this title." });
+        }
+        detailId = String(hit.id);
+      } else if (!/^[A-Za-z0-9]+$/.test(rawId)) {
+        return res.status(400).json({ error: "Bad id" });
+      }
+      const detail = await net52Detail(detailId);
+      if (!detail.title && !detail.year && !detail.desc) {
+        return res
+          .status(404)
+          .json({ ok: false, error: "No detail found for this id." });
+      }
+      // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
+      res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+      return res.status(200).json(detail);
     }
 
     // --- net52 (primary) playback, with Astro fallback ---
@@ -1943,8 +2938,17 @@ async function handleMovie(req, res) {
       if (!/^[A-Za-z0-9]+$/.test(id)) {
         return res.status(400).json({ error: "Bad id" });
       }
-      const primary = await net52Play(id).catch(() => null);
-      if (primary) return res.status(200).json(primary);
+      // id "none" (5 Dec 2026): the page could not resolve a net52
+      // id for this title (net52 search returns nothing for Fight
+      // Club), so it asks by title only — skip net52 and run the
+      // LokLok / Astro title chain below.
+      const primary =
+        id === "none" ? null : await net52Play(id).catch(() => null);
+      if (primary) {
+        // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (was: no Cache-Control anywhere, so every repeat re-resolved from scratch). Error / no-source answers below stay uncached.
+        res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+        return res.status(200).json(primary);
+      }
       // Primary had no source (or failed): try LokLok next — the
       // no-token mobile API found by reverse-engineering the
       // NetMirror APK. Same catalogue as the app, direct video URLs.
@@ -1952,7 +2956,11 @@ async function handleMovie(req, res) {
       const year = String(q.year || "").trim();
       if (title.length >= 2) {
         const lok = await loklokPlay(title, year).catch(() => null);
-        if (lok) return res.status(200).json(lok);
+        if (lok) {
+          // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
+          res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+          return res.status(200).json(lok);
+        }
       }
       // Then fall back to the Astro backup by title. The Astro
       // catalogue is searched by the title the page passes, then
@@ -1995,13 +3003,14 @@ async function handleMovie(req, res) {
               }
               first = byYear;
             }
-            const emb = await astroEmbed(
-              first.tmdbId,
-              first.type,
-              1,
-              1
-            );
+            // Season/episode from the page (5 Dec 2026): a series
+            // fallback must play the tapped episode, not S1E1.
+            const se = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
+            const ep = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
+            const emb = await astroEmbed(first.tmdbId, first.type, se, ep);
             if (!emb.noSource && emb.streams.length) {
+              // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
+              res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
               return res.status(200).json(emb);
             }
           }
@@ -2143,9 +3152,42 @@ async function handleMovie(req, res) {
       const year = String(q.year || "").trim();
       const siteCode = String(q.site || "").trim();
       const slug = String(q.slug || "").trim();
-      const info = await seriesInfo(title, year, siteCode, slug).catch(
-        () => null
-      );
+      // Try the tapped site first, then the same title on the
+      // other network sites (see sitesForTitle) — one site being
+      // down or serving the wrong page must not kill the download.
+      const candidates = await sitesForTitle(title, year, siteCode, slug);
+      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      // AUDIT-FIX 2026-12-06: hard deadline for ?series= (was: the
+      // 2026-12-05 budget was only checked BETWEEN candidates, so
+      // one seriesInfo() chain could still run uninterrupted and
+      // stack 10-12s upstream hops into 40s+ responses). Each
+      // seriesInfo() call is now raced against the time remaining
+      // until a single 15s deadline for the whole branch; a call
+      // that loses the race counts as failed, no further
+      // candidates are tried, and the branch answers with the
+      // no-source fallback below. seriesInfo itself is unchanged,
+      // so ?season=/?ep=/?dlall= are unaffected.
+      const SERIES_DEADLINE_MS = 15000;
+      const seriesStart = Date.now();
+      const raceDeadline = (p, ms) =>
+        Promise.race([
+          p,
+          new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+        ]);
+      let info = null;
+      for (const c of tries) {
+        const remaining = SERIES_DEADLINE_MS - (Date.now() - seriesStart);
+        if (remaining <= 0) break;
+        info = await raceDeadline(
+          seriesInfo(title, year, c.site, c.slug).catch(() => null),
+          remaining
+        );
+        if (info && info.seasons.length) break;
+        info = null;
+        // A race timeout consumes the rest of the deadline; stop
+        // instead of starting another candidate.
+        if (Date.now() - seriesStart >= SERIES_DEADLINE_MS) break;
+      }
       if (!info || !info.seasons.length) {
         return res.status(200).json({
           ok: true,
@@ -2174,9 +3216,16 @@ async function handleMovie(req, res) {
       const year = String(q.year || "").trim();
       const siteCode = String(q.site || "").trim();
       const slug = String(q.slug || "").trim();
-      const got = await seasonEpisodes(title, year, siteCode, slug, seasonNum).catch(
-        () => null
-      );
+      const candidates = await sitesForTitle(title, year, siteCode, slug);
+      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      let got = null;
+      for (const c of tries) {
+        got = await seasonEpisodes(title, year, c.site, c.slug, seasonNum).catch(
+          () => null
+        );
+        if (got && got.episodes.length) break;
+        got = null;
+      }
       if (!got || !got.episodes.length) {
         return res.status(200).json({
           ok: true,
@@ -2234,12 +3283,15 @@ async function handleMovie(req, res) {
       // otherwise the title is looked up in the whole network index.
       const siteCode = String(q.site || "").trim();
       const slug = String(q.slug || "").trim();
-      const qualities = await moviesModAllQualities(
-        title,
-        year,
-        siteCode,
-        slug
-      ).catch(() => []);
+      const candidates = await sitesForTitle(title, year, siteCode, slug);
+      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      let qualities = [];
+      for (const c of tries) {
+        qualities = await moviesModAllQualities(title, year, c.site, c.slug).catch(
+          () => []
+        );
+        if (qualities.length) break;
+      }
       if (!qualities.length) {
         return res.status(200).json({
           ok: true,
@@ -2265,13 +3317,15 @@ async function handleMovie(req, res) {
       if (title.length < 2) {
         return res.status(400).json({ error: "Title too short" });
       }
-      const dl = await moviesModDownload(
-        title,
-        year,
-        quality,
-        siteCode,
-        slug
-      ).catch(() => null);
+      const candidates = await sitesForTitle(title, year, siteCode, slug);
+      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      let dl = null;
+      for (const c of tries) {
+        dl = await moviesModDownload(title, year, quality, c.site, c.slug).catch(
+          () => null
+        );
+        if (dl) break;
+      }
       if (dl) {
         return res.status(200).json({
           ok: true,
