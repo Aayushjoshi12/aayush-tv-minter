@@ -1226,6 +1226,59 @@ async function imdbLookup(imdbId) {
     type: meta.type || "",
   };
 }
+// AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
+// Fetches the FULL Cinemeta meta record for a tt-id and returns
+// it in the exact net52Detail() shape (with source: "cinemeta"),
+// or null when Cinemeta has nothing usable. Acceptance mirrors
+// imdbLookup above: a record needs a real name AND a year — a
+// wrong-type lookup can answer with a stale "Mirror" record that
+// has no year. Types are tried in the given order (the ?detail=
+// query's type hint when usable, series first otherwise).
+async function cinemetaDetail(ttId, typeHint) {
+  const id = String(ttId || "").trim();
+  if (!/^tt\d+$/.test(id)) return null;
+  const hint = String(typeHint || "").toLowerCase();
+  const types =
+    hint === "movie" ? ["movie", "series"] : ["series", "movie"];
+  for (const type of types) {
+    let meta = null;
+    try {
+      const r = await fetchWithTimeout(
+        `https://v3-cinemeta.strem.io/meta/${type}/${id}.json`,
+        { "User-Agent": UA },
+        6000
+      );
+      if (!r.ok) continue;
+      const j = await r.json();
+      meta = j && j.meta ? j.meta : null;
+    } catch {
+      continue;
+    }
+    if (!meta || !meta.name || !String(meta.year || "").trim()) continue;
+    const list = (v) => (Array.isArray(v) ? v.join(", ") : v ? String(v) : "");
+    return {
+      ok: true,
+      source: "cinemeta",
+      id,
+      title: meta.name || "",
+      year: String(meta.year || ""),
+      type: meta.type || type,
+      ua: "",
+      match: "",
+      runtime: meta.runtime || "",
+      hdsd: "",
+      d_lang: "",
+      desc: meta.description || "",
+      genre: list(meta.genres),
+      cast: list(meta.cast),
+      director: list(meta.director),
+      poster: meta.poster || "",
+      episodes: [],
+      suggest: [],
+    };
+  }
+  return null;
+}
 // A slug is a series when it names a season ("season-2",
 // "s01") — or when it carries NO year at all. Movies almost
 // always carry a year ("avengers-endgame-2019-..."); series
@@ -2824,6 +2877,16 @@ export default async function handler(req, res) {
           : null;
         const hit = found && found.items && found.items[0];
         if (!hit) {
+          // AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
+          // (mainstream titles net52 search finds nothing for used
+          // to end here as a bare 404; Cinemeta has real metadata
+          // for them, returned in the net52Detail shape).
+          const cm = await cinemetaDetail(rawId, q.type).catch(() => null);
+          if (cm) {
+            // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
+            res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+            return res.status(200).json(cm);
+          }
           return res
             .status(404)
             .json({ ok: false, error: "No detail found for this title." });
