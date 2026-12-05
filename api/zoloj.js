@@ -3,7 +3,8 @@
 // GET /api/zoloj?lang=tamil
 //   -> 200 the .m3u8 playlist (application/vnd.apple.mpegurl, CORS *)
 //      with relative URLs rewritten to absolute (stream2.zoloj.com).
-// GET /api/zoloj?lang=tamil&debug=1
+// GET /api/zoloj?lang=tamil&debug=1 (DEBUG_TOKEN env +
+//   x-debug-token / ?debug_token= required, else ignored)
 //   -> 200 JSON {playerStatus, sid, m3u8Status, manifestSample}
 //
 // WHY: the Bigg Boss feeds (stream2.zoloj.com/stream/<lang>.m3u8)
@@ -87,14 +88,67 @@ function rewriteManifest(text, base) {
     .join("\n");
 }
 
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
+}
+// Debug/diagnostic modes are off unless DEBUG_TOKEN is set in the
+// deployment env AND the caller presents it (x-debug-token header
+// preferred; ?debug_token= for quick manual checks). Fail-closed:
+// no env token, no debug output for anyone.
+function debugAllowed(req) {
+  const want = process.env.DEBUG_TOKEN || "";
+  if (!want) return false;
+  const got = String(
+    (req.headers && req.headers["x-debug-token"]) ||
+      (req.query && req.query.debug_token) ||
+      ""
+  );
+  if (!got || got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
 export default async function handler(req, res) {
   cors(res);
   if (req.method === "OPTIONS") return res.status(204).end();
+  // hls.js reloads the manifest every few seconds while playing
+  // (~6-10/min per viewer): 60/min/IP, burst 30.
+  if (rateLimited(req, 60, 30)) {
+    res.setHeader("Retry-After", "60");
+    return res.status(429).json({ error: "Too many requests" });
+  }
   const lang = String(req.query.lang || "").toLowerCase();
   if (!LANGS.includes(lang)) {
     return res.status(400).json({ error: "Invalid lang" });
   }
-  const debug = req.query.debug === "1";
+  const debug = req.query.debug === "1" && debugAllowed(req);
   const playerUrl = PLAYER + lang;
   const streamBase = STREAM + lang + ".m3u8";
   try {
@@ -141,10 +195,13 @@ export default async function handler(req, res) {
     };
     if (debug) return res.status(200).json(diag);
     if (!mr.ok || !manifest.includes("#EXTM3U")) {
+      // Same keys as before, but the sid prefix / manifest sample
+      // are debug-only data — redacted without the debug token.
       return res.status(502).json({
         error: "m3u8 failed",
         ...diag,
-        manifestSample: manifest.slice(0, 120),
+        sid: debug ? diag.sid : null,
+        manifestSample: debug ? manifest.slice(0, 120) : "",
       });
     }
     const rewritten = rewriteManifest(manifest, m3u8Url);

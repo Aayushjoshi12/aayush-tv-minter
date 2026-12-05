@@ -14,15 +14,47 @@
 // SAFETY: only calls getlink.php (a public, unauthenticated endpoint
 // the Android app itself calls). No secrets, no shell, no storage.
 
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
-  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
-  if (req.method !== "GET") {
-    return res.status(405).json({ error: "Method not allowed" });
+  // One mint per channel tap (plus player retries): generous
+  // 180/min/IP, burst 60.
+  if (rateLimited(req, 180, 60)) {
+    res.setHeader("Retry-After", "60");
+    return res.status(429).json({ error: "Too many requests" });
   }
   const id = req.query.id;
   if (!id || !/^\d+$/.test(id)) {

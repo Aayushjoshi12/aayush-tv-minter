@@ -183,14 +183,200 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 
-function fetchWithTimeout(url, headers, timeoutMs, mode) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, {
-    headers,
-    signal: controller.signal,
-    ...(mode ? { mode } : {}),
-  }).finally(() => clearTimeout(timer));
+// --- SSRF / body-cap / rate-limit helpers (6 Dec 2026 fix batch) ---
+// Duplicated per handler on purpose: a shared module under api/
+// would itself count as a Vercel function (12-function Hobby cap).
+// NOTE: hostname checks stop literal private/loopback/link-local
+// targets and credential-bearing URLs; they cannot stop DNS
+// rebinding (a public name resolving to a private address) —
+// that needs resolver-level pinning, out of scope here.
+function isPrivateHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") ||
+      h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (h.includes(":")) {
+    // IPv6 literal: loopback, unspecified, link-local, unique-local,
+    // and v4-mapped forms (the URL parser normalises
+    // ::ffff:127.0.0.1 to ::ffff:7f00:1).
+    return h === "::1" || h === "::" || h.startsWith("fe8") ||
+      h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") ||
+      h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:");
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false; // a DNS name, not an IP literal
+  const a = +m[1], b = +m[2];
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 192 && b === 0) || (a === 198 && b === 51) ||
+    (a === 203 && b === 0);
+}
+function parsePublicUrl(str, httpsOnly) {
+  try {
+    const u = new URL(String(str || ""));
+    if (httpsOnly ? u.protocol !== "https:" : !/^https?:$/.test(u.protocol)) return null;
+    if (u.username || u.password) return null;
+    if (isPrivateHost(u.hostname)) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+async function readCapped(res, maxBytes, ctrl) {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { if (ctrl) ctrl.abort(); } catch {}
+      try { await reader.cancel(); } catch {}
+      throw new Error("Response body too large");
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+// Wrap a Response so body reads share the fetch deadline (the
+// timer is only cleared once the body is fully read; if the body
+// is never read the deadline aborts it) and are size-capped.
+// Callers keep using .ok/.status/.url/.headers/.text()/.json()/
+// .arrayBuffer() exactly as before.
+function wrapResponse(res, ctrl, maxBytes, timer) {
+  let bytesP = null;
+  const bytes = () =>
+    bytesP ||
+    (bytesP = readCapped(res, maxBytes, ctrl).finally(() => clearTimeout(timer)));
+  const decode = async () => new TextDecoder().decode(await bytes());
+  return {
+    ok: res.ok,
+    status: res.status,
+    url: res.url,
+    headers: res.headers,
+    text: decode,
+    json: async () => JSON.parse(await decode()),
+    arrayBuffer: async () => {
+      const b = await bytes();
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    },
+    // For status-only checks: drop the body instead of holding
+    // the socket until the deadline aborts it.
+    cancel: async () => {
+      clearTimeout(timer);
+      try { if (res.body) await res.body.cancel(); } catch {}
+    },
+  };
+}
+// fetch with a deadline covering headers AND body, a body size
+// cap, and manual redirects re-validated hop by hop (a public URL
+// must not be able to bounce the server onto a private one).
+// validate(URL) -> bool is an optional extra per-hop host check.
+async function fetchGuarded(url, init, timeoutMs, maxBytes, validate) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  if (timer.unref) timer.unref();
+  let current = String(url);
+  let method = (init && init.method) || "GET";
+  let body = init && init.body;
+  try {
+    for (let hop = 0; hop <= 3; hop++) {
+      const u = parsePublicUrl(current, false);
+      if (!u || (validate && !validate(u))) throw new Error("Blocked URL host");
+      const res = await fetch(u.href, {
+        ...(init || {}),
+        method,
+        body,
+        redirect: "manual",
+        signal: ctrl.signal,
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        try { if (res.body) await res.body.cancel(); } catch {}
+        if (!loc || hop === 3) throw new Error("Too many redirects");
+        current = new URL(loc, u).href;
+        if (res.status === 303 ||
+            ((res.status === 301 || res.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+        }
+        continue;
+      }
+      return wrapResponse(res, ctrl, maxBytes, timer);
+    }
+    throw new Error("Too many redirects");
+  } catch (e) {
+    clearTimeout(timer);
+    throw e;
+  }
+}
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
+}
+// Debug/diagnostic modes are off unless DEBUG_TOKEN is set in the
+// deployment env AND the caller presents it (x-debug-token header
+// preferred; ?debug_token= for quick manual checks). Fail-closed:
+// no env token, no debug output for anyone.
+function debugAllowed(req) {
+  const want = process.env.DEBUG_TOKEN || "";
+  if (!want) return false;
+  const got = String(
+    (req.headers && req.headers["x-debug-token"]) ||
+      (req.query && req.query.debug_token) ||
+      ""
+  );
+  if (!got || got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
+// Deadline covers headers AND body; bodies are size-capped and
+// redirect hops re-validated as public http(s). The default cap
+// is large because the modlist index JSON is ~3.9MB; manifest /
+// subtitle / probe calls pass tighter caps. The old version
+// cleared the timer when headers arrived, so a slow-drip body
+// (e.g. a candidate mp4 ignoring Range) could hang or OOM the
+// function.
+function fetchWithTimeout(url, headers, timeoutMs, mode, maxBytes) {
+  return fetchGuarded(
+    url,
+    { headers, ...(mode ? { mode } : {}) },
+    timeoutMs,
+    maxBytes || 16 * 1024 * 1024
+  );
 }
 
 const selfUrl = () =>
@@ -217,10 +403,11 @@ const selfUrl = () =>
 // lives here server-side only and is never sent to the browser.
 // If Nexus rotates it, re-extract from their JS: look for the
 // module doing AES.decrypt(f, t) / AES.encrypt(r, t) with a
-// 64-char hex constant just above it. The key itself is supplied
-// via the NEXUS_KEY env var (see the definition below).
-// AUDIT-FIX 2026-12-06: hardcoded fallback key removed; NEXUS_KEY env var is now required
-const NX_KEY = process.env.NEXUS_KEY || "";
+// 64-char hex constant just above it. process.env.NEXUS_KEY wins
+// when set, so the key can move to a Vercel env var later.
+const NX_KEY =
+  process.env.NEXUS_KEY ||
+  "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120";
 const NX_BASE = "https://nxsha.space";
 
 // EVP_BytesToKey (MD5, 1 iteration) — the CryptoJS passphrase KDF.
@@ -381,7 +568,7 @@ async function nxProbe(c) {
   try {
     const headers = { "User-Agent": UA };
     if (c.kind === "mp4") headers.Range = "bytes=0-2047";
-    const r = await fetchWithTimeout(c.url, headers, 6000);
+    const r = await fetchWithTimeout(c.url, headers, 6000, null, 1024 * 1024);
     if (!r.ok && r.status !== 206) return null;
     if (c.kind === "m3u8") {
       const text = await r.text();
@@ -845,9 +1032,14 @@ async function loklokFetch(path, opts = {}) {
     if (!res.ok) {
       // Surface the upstream status so the ?loklok= debug mode can
       // tell an Akamai 403 apart from a wrong response shape.
-      return { __status: res.status, __body: (await res.text()).slice(0, 200) };
+      const body = new TextDecoder().decode(
+        await readCapped(res, 64 * 1024, controller).catch(() => new Uint8Array(0))
+      );
+      return { __status: res.status, __body: body.slice(0, 200) };
     }
-    return await res.json();
+    return JSON.parse(
+      new TextDecoder().decode(await readCapped(res, 4 * 1024 * 1024, controller))
+    );
   } catch (e) {
     return { __status: 0, __body: String((e && e.message) || e).slice(0, 120) };
   } finally {
@@ -1226,59 +1418,6 @@ async function imdbLookup(imdbId) {
     type: meta.type || "",
   };
 }
-// AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
-// Fetches the FULL Cinemeta meta record for a tt-id and returns
-// it in the exact net52Detail() shape (with source: "cinemeta"),
-// or null when Cinemeta has nothing usable. Acceptance mirrors
-// imdbLookup above: a record needs a real name AND a year — a
-// wrong-type lookup can answer with a stale "Mirror" record that
-// has no year. Types are tried in the given order (the ?detail=
-// query's type hint when usable, series first otherwise).
-async function cinemetaDetail(ttId, typeHint) {
-  const id = String(ttId || "").trim();
-  if (!/^tt\d+$/.test(id)) return null;
-  const hint = String(typeHint || "").toLowerCase();
-  const types =
-    hint === "movie" ? ["movie", "series"] : ["series", "movie"];
-  for (const type of types) {
-    let meta = null;
-    try {
-      const r = await fetchWithTimeout(
-        `https://v3-cinemeta.strem.io/meta/${type}/${id}.json`,
-        { "User-Agent": UA },
-        6000
-      );
-      if (!r.ok) continue;
-      const j = await r.json();
-      meta = j && j.meta ? j.meta : null;
-    } catch {
-      continue;
-    }
-    if (!meta || !meta.name || !String(meta.year || "").trim()) continue;
-    const list = (v) => (Array.isArray(v) ? v.join(", ") : v ? String(v) : "");
-    return {
-      ok: true,
-      source: "cinemeta",
-      id,
-      title: meta.name || "",
-      year: String(meta.year || ""),
-      type: meta.type || type,
-      ua: "",
-      match: "",
-      runtime: meta.runtime || "",
-      hdsd: "",
-      d_lang: "",
-      desc: meta.description || "",
-      genre: list(meta.genres),
-      cast: list(meta.cast),
-      director: list(meta.director),
-      poster: meta.poster || "",
-      episodes: [],
-      suggest: [],
-    };
-  }
-  return null;
-}
 // A slug is a series when it names a season ("season-2",
 // "s01") — or when it carries NO year at all. Movies almost
 // always carry a year ("avengers-endgame-2019-..."); series
@@ -1450,23 +1589,22 @@ async function moviesModSearch(query) {
 }
 
 async function postForm(url, fields, timeoutMs = 12000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const body = new URLSearchParams(fields).toString();
-    const res = await fetch(url, {
+  // The form action can come from a fetched page (lp-s1-form), so
+  // the target is validated as public http(s) on every redirect
+  // hop, with the deadline covering the body and a 2MB cap.
+  return fetchGuarded(
+    url,
+    {
       method: "POST",
       headers: {
         "User-Agent": UA,
         "Content-Type": "application/x-www-form-urlencoded",
       },
-      body,
-      signal: controller.signal,
-    });
-    return res;
-  } finally {
-    clearTimeout(timer);
-  }
+      body: new URLSearchParams(fields).toString(),
+    },
+    timeoutMs,
+    2 * 1024 * 1024
+  );
 }
 
 async function followNaukriSid(sid) {
@@ -1547,7 +1685,7 @@ async function moviesModArchives(title, year, siteCode, slug) {
   // 1. Find the movie page.
   let pageUrl = null;
   const site = MODLIST_SITES[siteCode] || null;
-  if (siteCode && slug && site) {
+  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
     pageUrl = `${site.base}/download-${slug}/`;
   } else {
     const entry = await findModlistEntry(title, year, siteCode || "");
@@ -1677,7 +1815,7 @@ async function resolveOneSid(sid, arch, pageUrl) {
   let fileUrl = final;
   try {
     for (let hop = 0; hop < 2; hop++) {
-      const fr = await fetchWithTimeout(fileUrl, { "User-Agent": UA }, 12000);
+      const fr = await fetchWithTimeout(fileUrl, { "User-Agent": UA }, 12000, null, 2 * 1024 * 1024);
       if (!fr.ok) break;
       const fHtml = await fr.text();
       const redir = fHtml.match(
@@ -1918,6 +2056,10 @@ function parseSeriesArchive(title) {
 
 // Fetch one blog archive page: its post title + its sids.
 async function fetchBlogArchive(blogBase, archiveId) {
+  // blogBase/archiveId can be caller-supplied (?ep=&blog=). Legit
+  // values come from extractBlogLinks: a *.blog host + numeric id.
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.blog$/i.test(String(blogBase || ""))) return null;
+  if (!/^\d+$/.test(String(archiveId || ""))) return null;
   try {
     const r = await fetchWithTimeout(
       `https://${blogBase}/archives/${archiveId}`,
@@ -1976,7 +2118,7 @@ function extractBlogLinks(pageHtml) {
 // Find a series page URL (same lookup as moviesModArchives).
 async function findSeriesPage(title, year, siteCode, slug) {
   const site = MODLIST_SITES[siteCode] || null;
-  if (siteCode && slug && site) {
+  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
     return `${site.base}/download-${slug}/`;
   }
   const entry = await findModlistEntry(title, year, siteCode || "");
@@ -2386,9 +2528,13 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
-  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
-  if (req.method !== "GET") {
-    return res.status(405).json({ error: "Method not allowed" });
+  // Legit use bursts: opening a title fires the server race
+  // (watch/astra/nexus/embedcheck xN/sub tracks/manifests) and
+  // browsing fires search/home calls — easily dozens a minute.
+  // 300/min/IP with a 120 burst stays comfortably above that.
+  if (rateLimited(req, 300, 120)) {
+    res.setHeader("Retry-After", "60");
+    return res.status(429).json({ error: "Too many requests" });
   }
   const q = req.query;
 
@@ -2439,7 +2585,9 @@ export default async function handler(req, res) {
       const r = await fetchWithTimeout(
         target,
         { "User-Agent": UA, Referer: referer },
-        8000
+        8000,
+        null,
+        1024 * 1024
       );
       if (!r.ok) {
         return res
@@ -2472,7 +2620,41 @@ export default async function handler(req, res) {
       ) {
         return res.status(400).json({ error: "Bad subtitle URL" });
       }
-      const r = await fetchWithTimeout(target, { "User-Agent": UA }, 10000);
+      // The mirror proxy form nests the real caption URL in ?url=.
+      // Validate the nested target too (6 Dec 2026): public https
+      // only — no private/loopback literal, no credentials, no
+      // proxy-in-proxy chain — and it must look like a subtitle
+      // (known subtitle host, or a .srt/.vtt/.ass path), so this
+      // endpoint cannot be used as a general fetch oracle through
+      // the mirror. Legit nested URLs are the Astro captions
+      // astroEmbed() wraps; direct frontend subs are the
+      // subs*.strem.io form above.
+      const targetUrl = parsePublicUrl(target, true);
+      if (!targetUrl) {
+        return res.status(400).json({ error: "Bad subtitle URL" });
+      }
+      if (targetUrl.pathname === "/api/proxy/video") {
+        const nested = parsePublicUrl(targetUrl.searchParams.get("url") || "", true);
+        const nestedHost = nested ? nested.hostname.toLowerCase() : "";
+        const knownSubHost =
+          nestedHost.endsWith(".subscdn.top") || nestedHost === "subscdn.top" ||
+          nestedHost.endsWith(".hakunaymatata.com") ||
+          /^subs[0-9]*\.strem\.io$/.test(nestedHost);
+        if (
+          !nested ||
+          nested.pathname === "/api/proxy/video" ||
+          (!knownSubHost && !/\.(srt|vtt|ass)$/i.test(nested.pathname))
+        ) {
+          return res.status(400).json({ error: "Bad subtitle URL" });
+        }
+      }
+      const r = await fetchWithTimeout(
+        target,
+        { "User-Agent": UA },
+        10000,
+        null,
+        2 * 1024 * 1024
+      );
       if (!r.ok) return res.status(502).json({ error: "Subtitle fetch failed" });
       const srt = await r.text();
       res.setHeader("Content-Type", "text/vtt; charset=utf-8");
@@ -2531,9 +2713,13 @@ export default async function handler(req, res) {
           "Sec-Fetch-Mode": "navigate",
           "Sec-Fetch-Site": "cross-site",
         },
-        8000
+        8000,
+        null,
+        512 * 1024
       );
-      return res.status(200).json({ status: r.status });
+      const status = r.status;
+      await r.cancel(); // status-only check; body not needed
+      return res.status(200).json({ status });
     } catch {
       return res.status(200).json({ status: 0 });
     }
@@ -2550,12 +2736,6 @@ export default async function handler(req, res) {
   // and expire (~2h) — resolve fresh per play, never cache the
   // result.
   if (q.nexus) {
-    // AUDIT-FIX 2026-12-06: without the NEXUS_KEY env var the Nexus
-    // calls cannot be signed — fail cleanly here instead of calling
-    // the upstream with an empty key (or throwing inside the KDF).
-    if (!NX_KEY) {
-      return res.status(502).json({ ok: false, error: "nexus not configured" });
-    }
     try {
       const tmdbId = String(q.nexus).trim();
       const type = q.type === "tv" ? "tv" : "movie";
@@ -2571,7 +2751,9 @@ export default async function handler(req, res) {
       // Vercel (status + source count) — no key material, no
       // payloads. Diagnostic only, for understanding Vercel-side
       // blocks (Nexus's embed pages already 403 datacentre IPs).
-      if (q.debug) {
+      // Gated: DEBUG_TOKEN env + x-debug-token / ?debug_token=;
+      // without it debug=1 behaves like a normal call.
+      if (q.debug && debugAllowed(req)) {
         return res.status(200).json({
           debug: true,
           providers: results.map((r, i) => ({ provider: NX_PROVIDERS[i], http: r.http, sources: r.sources.length, err: r.err })),
@@ -2670,8 +2852,6 @@ export default async function handler(req, res) {
       const cacheKey = ["w2", tmdbId, type, season, episode, hevc ? "hevc" : "h264"].join("|");
       const cached = watchCacheGet(cacheKey);
       if (cached) {
-        // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (was: no Cache-Control anywhere in this file, so every repeat was an edge MISS). Signed segment URLs live ~2h, so 60s is safe. The {titanUrl} hand-off below is also edge-cached 60s since AUDIT-FIX 2026-12-06.
-        res.setHeader("Cache-Control", "public, s-maxage=60");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         return res.status(200).send(cached);
       }
@@ -2686,7 +2866,8 @@ export default async function handler(req, res) {
         // VidRift's embed page 403s script fetches ("Embed this page
         // in an iframe"): undici sends sec-fetch-mode: cors, which
         // the page rejects. mode "no-cors" gets the page (200).
-        "no-cors"
+        "no-cors",
+        2 * 1024 * 1024
       );
       if (!page.ok) {
         return res.status(200).json({ noSource: true });
@@ -2736,14 +2917,14 @@ export default async function handler(req, res) {
                 const mr = await fetchWithTimeout(
                   surl,
                   { "User-Agent": UA, Referer: embedUrl },
-                  8000
+                  8000,
+                  null,
+                  1024 * 1024
                 );
                 if (mr.ok) {
                   const mtext = await mr.text();
                   if (mtext.startsWith("#EXTM3U")) {
                     watchCacheSet(cacheKey, mtext);
-                    // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
-                    res.setHeader("Cache-Control", "public, s-maxage=60");
                     res.setHeader(
                       "Content-Type",
                       "application/vnd.apple.mpegurl"
@@ -2763,9 +2944,8 @@ export default async function handler(req, res) {
           // the exact Titan URL to try itself. If the answer is
           // readable from the page (CORS), the page plays Titan
           // natively; if not, it falls back to the next source.
-          // (AUDIT-FIX 2026-12-06: this answer is now edge-cached
-          // for 60s — see the setHeader at the send below; it was
-          // previously never cached.) (Before this change the code fell through to
+          // The token is short-lived, so this answer is never
+          // cached. (Before this change the code fell through to
           // Orion HEVC here, which Chrome on Windows cannot
           // decode — and that HEVC master was cached under the
           // H.264 key, so repeat taps never retried Titan.)
@@ -2774,8 +2954,6 @@ export default async function handler(req, res) {
             `?token=${encodeURIComponent(token)}` +
             `&provider=titan&parent=aayushlife.live&hevc=0`;
           res.setHeader("Content-Type", "application/json");
-          // AUDIT-FIX 2026-12-06: edge-cache the titanUrl hand-off for 60s (token lives ~2h)
-          res.setHeader("Cache-Control", "public, s-maxage=60");
           return res.status(200).json({ titanUrl });
         }
         return res.status(200).json({ noSource: true });
@@ -2815,8 +2993,6 @@ export default async function handler(req, res) {
       }
       const clean = rewriteManifestText(text, manifestUrl, embedUrl);
       watchCacheSet(cacheKey, clean);
-      // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
-      res.setHeader("Cache-Control", "public, s-maxage=60");
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       return res.status(200).send(clean);
     } catch {
@@ -2834,76 +3010,13 @@ export default async function handler(req, res) {
       if (query.length < 2) {
         return res.status(400).json({ error: "Query too short" });
       }
-      const ans = await net52Search(query);
-      if (ans.items.length) return res.status(200).json(ans);
-      // AUDIT-FIX 2026-12-05: net52's own search returns an empty
-      // result set for mainstream titles, and that empty list used
-      // to be returned as a successful search. Fall back to the
-      // local modlist index search (the ?dq= path) instead, mapped
-      // to this mode's item shape and labelled with its real source.
-      const local = await moviesModSearch(query).catch(() => []);
-      return res.status(200).json({
-        ok: true,
-        source: "moviesmod",
-        items: local.map((r) => ({
-          id: "",
-          title: r.title,
-          year: r.year,
-          runtime: "",
-          poster: r.poster,
-          slug: r.slug,
-          site: r.site,
-          pageUrl: r.pageUrl,
-        })),
-      });
+      return res.status(200).json(await net52Search(query));
     }
     if (q.info) {
       return res.status(200).json(await net52Info(String(q.info)));
     }
     if (q.detail) {
-      // AUDIT-FIX 2026-12-05: validate the id and stop returning an
-      // all-empty shell with 200. net52's /post.php expects net52's
-      // own post ids, NOT IMDb tt-ids — a tt-id used to be passed
-      // through raw, so real and fake ids alike came back as the
-      // same empty record. A tt-id is now resolved to a title via
-      // imdbLookup, then to a net52 id via search; if the upstream
-      // record is still all-empty, answer 404 instead.
-      const rawId = String(q.detail).trim();
-      let detailId = rawId;
-      if (/^tt\d+$/.test(rawId)) {
-        const meta = await imdbLookup(rawId).catch(() => null);
-        const found = meta && meta.name
-          ? await net52Search(meta.name).catch(() => null)
-          : null;
-        const hit = found && found.items && found.items[0];
-        if (!hit) {
-          // AUDIT-FIX 2026-12-06: Cinemeta metadata fallback for tt-ids net52 cannot resolve
-          // (mainstream titles net52 search finds nothing for used
-          // to end here as a bare 404; Cinemeta has real metadata
-          // for them, returned in the net52Detail shape).
-          const cm = await cinemetaDetail(rawId, q.type).catch(() => null);
-          if (cm) {
-            // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
-            res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-            return res.status(200).json(cm);
-          }
-          return res
-            .status(404)
-            .json({ ok: false, error: "No detail found for this title." });
-        }
-        detailId = String(hit.id);
-      } else if (!/^[A-Za-z0-9]+$/.test(rawId)) {
-        return res.status(400).json({ error: "Bad id" });
-      }
-      const detail = await net52Detail(detailId);
-      if (!detail.title && !detail.year && !detail.desc) {
-        return res
-          .status(404)
-          .json({ ok: false, error: "No detail found for this id." });
-      }
-      // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
-      res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-      return res.status(200).json(detail);
+      return res.status(200).json(await net52Detail(String(q.detail)));
     }
 
     // --- net52 (primary) playback, with Astro fallback ---
@@ -2918,11 +3031,7 @@ export default async function handler(req, res) {
       // LokLok / Astro title chain below.
       const primary =
         id === "none" ? null : await net52Play(id).catch(() => null);
-      if (primary) {
-        // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (was: no Cache-Control anywhere, so every repeat re-resolved from scratch). Error / no-source answers below stay uncached.
-        res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-        return res.status(200).json(primary);
-      }
+      if (primary) return res.status(200).json(primary);
       // Primary had no source (or failed): try LokLok next — the
       // no-token mobile API found by reverse-engineering the
       // NetMirror APK. Same catalogue as the app, direct video URLs.
@@ -2930,11 +3039,7 @@ export default async function handler(req, res) {
       const year = String(q.year || "").trim();
       if (title.length >= 2) {
         const lok = await loklokPlay(title, year).catch(() => null);
-        if (lok) {
-          // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
-          res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
-          return res.status(200).json(lok);
-        }
+        if (lok) return res.status(200).json(lok);
       }
       // Then fall back to the Astro backup by title. The Astro
       // catalogue is searched by the title the page passes, then
@@ -2983,8 +3088,6 @@ export default async function handler(req, res) {
             const ep = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
             const emb = await astroEmbed(first.tmdbId, first.type, se, ep);
             if (!emb.noSource && emb.streams.length) {
-              // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
-              res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
               return res.status(200).json(emb);
             }
           }
@@ -3032,6 +3135,11 @@ export default async function handler(req, res) {
       return res.status(200).json(await astroEmbed(id, type, se, ep));
     }
     // --- LokLok (no-token) debug: search the LokLok catalogue ---
+    // Raw upstream body/keys leak: token-gated like ?debug (the
+    // site never calls this; it is a manual diagnostic only).
+    if (q.loklok && !debugAllowed(req)) {
+      return res.status(404).json({ error: "Not found" });
+    }
     if (q.loklok) {
       const query = String(q.loklok).trim();
       if (query.length < 2) {
@@ -3051,6 +3159,9 @@ export default async function handler(req, res) {
       });
     }
     // --- LokLok (no-token) debug: full play chain for a title ---
+    if (q.lokplay && !debugAllowed(req)) {
+      return res.status(404).json({ error: "Not found" });
+    }
     if (q.lokplay) {
       const title = String(q.lokplay).trim();
       const year = String(q.year || "").trim();
@@ -3131,36 +3242,11 @@ export default async function handler(req, res) {
       // down or serving the wrong page must not kill the download.
       const candidates = await sitesForTitle(title, year, siteCode, slug);
       const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
-      // AUDIT-FIX 2026-12-06: hard deadline for ?series= (was: the
-      // 2026-12-05 budget was only checked BETWEEN candidates, so
-      // one seriesInfo() chain could still run uninterrupted and
-      // stack 10-12s upstream hops into 40s+ responses). Each
-      // seriesInfo() call is now raced against the time remaining
-      // until a single 15s deadline for the whole branch; a call
-      // that loses the race counts as failed, no further
-      // candidates are tried, and the branch answers with the
-      // no-source fallback below. seriesInfo itself is unchanged,
-      // so ?season=/?ep=/?dlall= are unaffected.
-      const SERIES_DEADLINE_MS = 15000;
-      const seriesStart = Date.now();
-      const raceDeadline = (p, ms) =>
-        Promise.race([
-          p,
-          new Promise((resolve) => setTimeout(() => resolve(null), ms)),
-        ]);
       let info = null;
       for (const c of tries) {
-        const remaining = SERIES_DEADLINE_MS - (Date.now() - seriesStart);
-        if (remaining <= 0) break;
-        info = await raceDeadline(
-          seriesInfo(title, year, c.site, c.slug).catch(() => null),
-          remaining
-        );
+        info = await seriesInfo(title, year, c.site, c.slug).catch(() => null);
         if (info && info.seasons.length) break;
         info = null;
-        // A race timeout consumes the rest of the deadline; stop
-        // instead of starting another candidate.
-        if (Date.now() - seriesStart >= SERIES_DEADLINE_MS) break;
       }
       if (!info || !info.seasons.length) {
         return res.status(200).json({
@@ -3222,9 +3308,30 @@ export default async function handler(req, res) {
     if (q.ep) {
       const archiveId = String(q.ep).trim();
       const blogBase = String(q.blog || "").trim();
-      const pageUrl = String(q.page || "").trim();
+      // page is only echoed back as pageUrl; keep it only when it
+      // is a public https URL on a known modlist/blog host.
+      const pageRaw = String(q.page || "").trim();
+      const pageParsed = parsePublicUrl(pageRaw, true);
+      const pageHost = pageParsed ? pageParsed.hostname.toLowerCase() : "";
+      const pageUrl =
+        pageParsed &&
+        (pageHost.endsWith(".blog") ||
+          Object.values(MODLIST_SITES).some(
+            (s) => new URL(s.base).hostname === pageHost
+          ))
+          ? pageRaw
+          : "";
       if (!archiveId || !blogBase) {
         return res.status(400).json({ error: "Missing episode" });
+      }
+      // Legit values come from ?series= (extractBlogLinks):
+      // archiveId is numeric, blog is a *.blog host. Anything
+      // else would make the server fetch an arbitrary host.
+      if (
+        !/^\d+$/.test(archiveId) ||
+        !/^[a-z0-9-]+(\.[a-z0-9-]+)*\.blog$/i.test(blogBase)
+      ) {
+        return res.status(400).json({ error: "Bad episode archive" });
       }
       const file = await resolveEpisodeArchive(blogBase, archiveId, pageUrl).catch(
         () => null

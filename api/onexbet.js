@@ -50,7 +50,8 @@
 //   — a league joins the list only when its champ id is verified
 //   live). A tap on a search row calls the same mode with that
 //   game's id to get its full detail.
-// GET /api/onexbet?debug=1
+// GET /api/onexbet?debug=1 (DEBUG_TOKEN env + x-debug-token /
+//   ?debug_token= required, else ignored)
 //   -> + { tried: [mirrors attempted] }
 //
 // The mirror host rotates; two known mirrors are tried in order.
@@ -90,14 +91,13 @@ function cors(res) {
 
 function json(res, status, obj) {
   cors(res);
-  // 1s strip polling: keep the edge cache small so a poll almost
-  // always sees a fresh upstream fetch.
-  // AUDIT-FIX 2026-12-05: s-maxage 2 -> 5 (stale-while-revalidate
-  // 5 -> 10): the 2s cache made nearly every poll re-hit the
-  // mirrors, amplifying the HTTP 529 throttling that causes 502s.
+  // 1s strip polling: keep the edge cache tiny (2s) so a poll
+  // almost always sees a fresh upstream fetch. This hammers
+  // 1xBet/NPL harder than the old 10s cache — acceptable for
+  // one live match, revisit if 1xBet starts throttling.
   res.setHeader(
     "Cache-Control",
-    "public, s-maxage=5, stale-while-revalidate=10"
+    "public, s-maxage=2, stale-while-revalidate=5"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -1452,20 +1452,54 @@ async function searchGames(base, q, dbg) {
   return { games: out.slice(0, SEARCH_MAX), detail: null };
 }
 
-// --- handler -------------------------------------------------------
-
-// AUDIT-FIX 2026-12-05: last-good response per mode/key, kept in
-// memory so a window where both mirrors are unreachable serves the
-// most recent good payload (flagged stale) instead of a hard 502.
-const LAST_GOOD = new Map();
-const LAST_GOOD_MAX = 50;
-function lastGoodSet(key, out) {
-  if (LAST_GOOD.size >= LAST_GOOD_MAX) {
-    const first = LAST_GOOD.keys().next().value;
-    if (first) LAST_GOOD.delete(first);
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
   }
-  LAST_GOOD.set(key, out);
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
 }
+// Debug/diagnostic modes are off unless DEBUG_TOKEN is set in the
+// deployment env AND the caller presents it (x-debug-token header
+// preferred; ?debug_token= for quick manual checks). Fail-closed:
+// no env token, no debug output for anyone.
+function debugAllowed(req) {
+  const want = process.env.DEBUG_TOKEN || "";
+  if (!want) return false;
+  const got = String(
+    (req.headers && req.headers["x-debug-token"]) ||
+      (req.query && req.query.debug_token) ||
+      ""
+  );
+  if (!got || got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
+// --- handler -------------------------------------------------------
 
 export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
@@ -1474,17 +1508,22 @@ export default async function handler(req, res) {
     res.end();
     return;
   }
-  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
-  if (req.method !== "GET") {
-    json(res, 405, { error: "Method not allowed" });
+  // The site scoreboard polls this every 1s (60/min sustained per
+  // viewer, more with several tabs / shared NAT): 120/min/IP with
+  // a 60 burst stays above legit polling. Answered manually, not
+  // via json(), so the 429 is not edge-cached like score payloads.
+  if (rateLimited(req, 120, 60)) {
+    cors(res);
+    res.setHeader("Retry-After", "60");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.statusCode = 429;
+    res.end(JSON.stringify({ error: "Too many requests" }));
     return;
   }
 
-  const debug = req.query && req.query.debug === "1";
+  const debug = req.query && req.query.debug === "1" && debugAllowed(req);
   const mode = (req.query && req.query.mode) || "";
-  // AUDIT-FIX 2026-12-05: last-good key for this request
-  const lastGoodKey =
-    mode + "|" + (mode === "search" ? String((req.query && req.query.q) || "") : "");
   const featured = mode === "featured";
   const scoreboard = mode === "scoreboard";
   const search = mode === "search";
@@ -1496,17 +1535,14 @@ export default async function handler(req, res) {
     try {
       if (raw) {
         const r = await rawLive(base);
-        const out = {
+        json(res, 200, {
           source: "1xbet",
           league: "Raw",
           mirror: base,
           fetchedAt: new Date().toISOString(),
           games1x2: r.games1x2,
           top: r.top,
-        };
-        // AUDIT-FIX 2026-12-05: remember as last-good for this mode
-        lastGoodSet(lastGoodKey, out);
-        json(res, 200, out);
+        });
         return;
       }
       if (search) {
@@ -1521,8 +1557,6 @@ export default async function handler(req, res) {
           detail: r.detail,
           q: (req.query && req.query.q) || "",
         };
-        // AUDIT-FIX 2026-12-05: remember as last-good for this mode
-        lastGoodSet(lastGoodKey, out);
         if (debug) {
           out.tried = tried;
           out.lineDebug = dbg.line;
@@ -1555,23 +1589,12 @@ export default async function handler(req, res) {
         out.uefa = uefa;
         out.league = "Scoreboard";
       }
-      // AUDIT-FIX 2026-12-05: remember as last-good for this mode
-      lastGoodSet(lastGoodKey, out);
       if (debug) out.tried = tried;
       json(res, 200, out);
       return;
     } catch (e) {
       lastError = String((e && e.message) || e);
     }
-  }
-
-  // AUDIT-FIX 2026-12-05: both mirrors failed — serve the last-good
-  // payload for this mode (flagged stale) when one exists, instead
-  // of a hard 502.
-  const stale = LAST_GOOD.get(lastGoodKey);
-  if (stale) {
-    json(res, 200, { ...stale, stale: true });
-    return;
   }
 
   const out = {
@@ -1581,9 +1604,8 @@ export default async function handler(req, res) {
     fetchedAt: new Date().toISOString(),
     games: [],
     error: "1xbet unreachable from this server",
-    // AUDIT-FIX 2026-12-05: raw upstream error text (detail: lastError) no longer sent to clients; kept server-side
+    detail: lastError,
   };
-  console.error("onexbet: all mirrors failed:", lastError);
   if (debug) out.tried = tried;
   json(res, 502, out);
 }

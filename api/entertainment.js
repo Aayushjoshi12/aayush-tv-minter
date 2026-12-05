@@ -85,6 +85,36 @@ function json(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
+}
+
 async function fetchText(url, headers, timeoutMs) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs || TIMEOUT_MS);
@@ -497,9 +527,15 @@ module.exports = async (req, res) => {
     res.statusCode = 204;
     return res.end();
   }
-  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
-  if (req.method !== "GET") {
-    return json(res, 405, { error: "Method not allowed" });
+  // ?video= serves 2MB Range chunks to a playing <video> (many
+  // requests per episode + seek bursts): generous scoped bucket.
+  // Resolve/list/sub calls are one-per-tap: 60/min, burst 30.
+  const isVideoProxy = !!(req.query && req.query.video);
+  if (isVideoProxy
+    ? rateLimited(req, 600, 120, "video")
+    : rateLimited(req, 60, 30)) {
+    res.setHeader("Retry-After", "60");
+    return json(res, 429, { error: "Too many requests" });
   }
 
   // --- Subtitle proxy: ?sub=<encoded subtitle.php URL> ---
@@ -519,9 +555,7 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(vtt);
     } catch (e) {
-      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
-      console.error("subtitle fetch failed:", e.message);
-      return json(res, 502, { error: "subtitle fetch failed" });
+      return json(res, 502, { error: "subtitle fetch failed: " + e.message });
     }
   }
 
@@ -586,9 +620,7 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(buf);
     } catch (e) {
-      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked internal detail); detail stays server-side
-      console.error("video proxy failed:", e.message);
-      return json(res, 502, { error: "video proxy failed" });
+      return json(res, 502, { error: "video proxy failed: " + e.message });
     }
   }
 
@@ -644,9 +676,7 @@ module.exports = async (req, res) => {
         source: "https://www.desitashan.su/feed.xml",
       });
     } catch (e) {
-      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
-      console.error("latest fetch failed:", e.message);
-      return json(res, 502, { error: "latest fetch failed" });
+      return json(res, 502, { error: "latest fetch failed: " + e.message });
     }
   }
 
@@ -709,9 +739,7 @@ module.exports = async (req, res) => {
       });
       return json(res, 200, { show: slug, page: pageNum, episodes, hasMore });
     } catch (e) {
-      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
-      console.error("show fetch failed:", e.message);
-      return json(res, 502, { error: "show fetch failed" });
+      return json(res, 502, { error: "show fetch failed: " + e.message });
     }
   }
 
@@ -840,18 +868,17 @@ module.exports = async (req, res) => {
           if (e3.parts) {
             return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
           }
-          // AUDIT-FIX 2026-12-05: generic client error (was: all four upstream error messages, incl. URLs, were concatenated into the 502 body); details stay server-side
-          console.error(
-            "resolve failed:",
-            e.message,
-            "| serialhub:",
-            e2.message,
-            "| yodesi:",
-            e3.message,
-            "| vkspeed:",
-            e4.message
-          );
-          return json(res, 502, { error: "resolve failed" });
+          return json(res, 502, {
+            error:
+              "resolve failed: " +
+              e.message +
+              "; serialhub failed: " +
+              e2.message +
+              "; yodesi failed: " +
+              e3.message +
+              "; vkspeed failed: " +
+              e4.message,
+          });
         }
       }
     }

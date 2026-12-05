@@ -1,1 +1,1 @@
-{"functions":{"api/resolve-movie.js":{"regions":["bom1"]}}}
+{"functions":{"api/resolve-movie.js":{"regions":["bom1"],"maxDuration":60},"api/resolve.js":{"maxDuration":60},"api/sources.js":{"maxDuration":30},"api/kick.js":{"maxDuration":30}}}

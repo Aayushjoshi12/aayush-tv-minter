@@ -12,6 +12,8 @@
 //   -> { matches: [{home, away, league, sport, startTs, status, sources}],
 //        fetchedAt }
 // GET /api/sources?...&debug=1 -> + { debug: {<upstream>: {ok, ms, n} } }
+//      (debug output only with DEBUG_TOKEN env set + x-debug-token
+//      header / ?debug_token= presented; otherwise ignored)
 // GET /api/sources?resolve=1&kind=<kind>&ref=<ref>[&iframe=<embed url>]
 //   -> { kind: 'hls'|'dash', url[, key] } for a directly playable
 //      link minted fresh at click time (never stored), or
@@ -536,19 +538,201 @@ function splitVs(title) {
   return { home, away };
 }
 
-async function fetchText(url, ms) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms || FETCH_MS);
-  try {
-    const r = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "*/*" },
-      signal: ctrl.signal,
-    });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return await r.text();
-  } finally {
-    clearTimeout(t);
+// --- SSRF / body-cap / rate-limit helpers (6 Dec 2026 fix batch) ---
+// Duplicated per handler on purpose: a shared module under api/
+// would itself count as a Vercel function (12-function Hobby cap).
+// NOTE: hostname checks stop literal private/loopback/link-local
+// targets and credential-bearing URLs; they cannot stop DNS
+// rebinding (a public name resolving to a private address) —
+// that needs resolver-level pinning, out of scope here.
+function isPrivateHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") ||
+      h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (h.includes(":")) {
+    // IPv6 literal: loopback, unspecified, link-local, unique-local,
+    // and v4-mapped forms (the URL parser normalises
+    // ::ffff:127.0.0.1 to ::ffff:7f00:1).
+    return h === "::1" || h === "::" || h.startsWith("fe8") ||
+      h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") ||
+      h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:");
   }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false; // a DNS name, not an IP literal
+  const a = +m[1], b = +m[2];
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 192 && b === 0) || (a === 198 && b === 51) ||
+    (a === 203 && b === 0);
+}
+function parsePublicUrl(str, httpsOnly) {
+  try {
+    const u = new URL(String(str || ""));
+    if (httpsOnly ? u.protocol !== "https:" : !/^https?:$/.test(u.protocol)) return null;
+    if (u.username || u.password) return null;
+    if (isPrivateHost(u.hostname)) return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+async function readCapped(res, maxBytes, ctrl) {
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { if (ctrl) ctrl.abort(); } catch {}
+      try { await reader.cancel(); } catch {}
+      throw new Error("Response body too large");
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
+// Wrap a Response so body reads share the fetch deadline (the
+// timer is only cleared once the body is fully read; if the body
+// is never read the deadline aborts it) and are size-capped.
+// Callers keep using .ok/.status/.url/.headers/.text()/.json()/
+// .arrayBuffer() exactly as before.
+function wrapResponse(res, ctrl, maxBytes, timer) {
+  let bytesP = null;
+  const bytes = () =>
+    bytesP ||
+    (bytesP = readCapped(res, maxBytes, ctrl).finally(() => clearTimeout(timer)));
+  const decode = async () => new TextDecoder().decode(await bytes());
+  return {
+    ok: res.ok,
+    status: res.status,
+    url: res.url,
+    headers: res.headers,
+    text: decode,
+    json: async () => JSON.parse(await decode()),
+    arrayBuffer: async () => {
+      const b = await bytes();
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    },
+    // For status-only checks: drop the body instead of holding
+    // the socket until the deadline aborts it.
+    cancel: async () => {
+      clearTimeout(timer);
+      try { if (res.body) await res.body.cancel(); } catch {}
+    },
+  };
+}
+// fetch with a deadline covering headers AND body, a body size
+// cap, and manual redirects re-validated hop by hop (a public URL
+// must not be able to bounce the server onto a private one).
+// validate(URL) -> bool is an optional extra per-hop host check.
+async function fetchGuarded(url, init, timeoutMs, maxBytes, validate) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  if (timer.unref) timer.unref();
+  let current = String(url);
+  let method = (init && init.method) || "GET";
+  let body = init && init.body;
+  try {
+    for (let hop = 0; hop <= 3; hop++) {
+      const u = parsePublicUrl(current, false);
+      if (!u || (validate && !validate(u))) throw new Error("Blocked URL host");
+      const res = await fetch(u.href, {
+        ...(init || {}),
+        method,
+        body,
+        redirect: "manual",
+        signal: ctrl.signal,
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const loc = res.headers.get("location");
+        try { if (res.body) await res.body.cancel(); } catch {}
+        if (!loc || hop === 3) throw new Error("Too many redirects");
+        current = new URL(loc, u).href;
+        if (res.status === 303 ||
+            ((res.status === 301 || res.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+        }
+        continue;
+      }
+      return wrapResponse(res, ctrl, maxBytes, timer);
+    }
+    throw new Error("Too many redirects");
+  } catch (e) {
+    clearTimeout(timer);
+    throw e;
+  }
+}
+// Basic per-IP token bucket. Serverless caveat: buckets live in
+// this instance's memory only, so the effective limit is
+// per-warm-instance, not global — it blunts bursts/abuse from one
+// client, it is not a hard quota. Bucket key prefers x-real-ip
+// (set by Vercel's edge to the connecting IP) over the first
+// x-forwarded-for entry, which a client can spoof to mint itself
+// a fresh bucket per request; XFF/socket are fallbacks only.
+const RL_BUCKETS = new Map();
+function rateLimited(req, limitPerMin, burst, scope) {
+  const headers = req.headers || {};
+  const ip =
+    String(headers["x-real-ip"] || "").trim() ||
+    String(headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    "unknown";
+  const key = (scope || "") + "|" + ip;
+  const now = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b) {
+    if (RL_BUCKETS.size > 10000) RL_BUCKETS.clear();
+    b = { tokens: burst, at: now };
+    RL_BUCKETS.set(key, b);
+  }
+  b.tokens = Math.min(burst, b.tokens + ((now - b.at) * limitPerMin) / 60000);
+  b.at = now;
+  if (b.tokens < 1) return true;
+  b.tokens -= 1;
+  return false;
+}
+// Debug/diagnostic modes are off unless DEBUG_TOKEN is set in the
+// deployment env AND the caller presents it (x-debug-token header
+// preferred; ?debug_token= for quick manual checks). Fail-closed:
+// no env token, no debug output for anyone.
+function debugAllowed(req) {
+  const want = process.env.DEBUG_TOKEN || "";
+  if (!want) return false;
+  const got = String(
+    (req.headers && req.headers["x-debug-token"]) ||
+      (req.query && req.query.debug_token) ||
+      ""
+  );
+  if (!got || got.length !== want.length) return false;
+  let diff = 0;
+  for (let i = 0; i < want.length; i++) diff |= got.charCodeAt(i) ^ want.charCodeAt(i);
+  return diff === 0;
+}
+
+// Deadline covers headers AND body; bodies are size-capped
+// (collector payloads — events JSON, widget HTML — get 8MB;
+// player pages via fetchWithTimeout get 2MB). Redirect hops are
+// re-validated as public http(s). The old helpers cleared the
+// timer when headers arrived, so a slow-drip body could hang
+// the function well past its cap.
+async function fetchText(url, ms, maxBytes) {
+  const r = await fetchGuarded(
+    url,
+    { headers: { "User-Agent": UA, Accept: "*/*" } },
+    ms || FETCH_MS,
+    maxBytes || 8 * 1024 * 1024
+  );
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.text();
 }
 
 async function fetchJson(url, ms) {
@@ -599,16 +783,122 @@ function parseUtcTimeToday(timeStr) {
 }
 
 async function fetchWithTimeout(url, ms, opts) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms || FETCH_MS);
-  try {
-    return await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "*/*" },
-      signal: ctrl.signal,
-      ...(opts || {}),
-    });
-  } finally {
-    clearTimeout(t);
+  const { maxBytes, validate, headers, ...rest } = opts || {};
+  return fetchGuarded(
+    url,
+    {
+      ...rest,
+      // Caller headers merge over the defaults (the old spread
+      // replaced them wholesale, silently dropping the UA).
+      headers: { "User-Agent": UA, Accept: "*/*", ...(headers || {}) },
+    },
+    ms || FETCH_MS,
+    maxBytes || 2 * 1024 * 1024,
+    validate
+  );
+}
+
+// --- resolve-input validation (SSRF guard, 6 Dec 2026) --------
+// ?resolve=1 takes caller-supplied kind/ref/iframe. Refs are
+// minted by this file's own collectors, so each kind has a known
+// shape: id-like refs must look like ids, URL refs must sit on
+// the kind's known host where one exists. Kinds whose refs are
+// arbitrary embed URLs by design (ppv/iframe — the ZicoTV events
+// API fans out to many hosts; hls/dash — already-resolved links)
+// are never fetched server-side, only echoed, so for them the
+// check is public http(s) only: no private/loopback target can
+// be handed to the player's iframe/HLS loader either. Returns
+// {ref, iframeUrl} sanitised, or null to answer 400.
+function hostIs(u, domain) {
+  const h = u.hostname.toLowerCase();
+  return h === domain || h.endsWith("." + domain);
+}
+function validateResolveInput(kind, ref, iframeUrl) {
+  const idLike = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+  const cleanIframe = (domains) => {
+    if (!iframeUrl) return "";
+    const u = parsePublicUrl(iframeUrl, true);
+    return u && domains.some((d) => hostIs(u, d)) ? iframeUrl : "";
+  };
+  switch (kind) {
+    case "sf": {
+      // StreamFree stream_keys can carry dots (e.g. team.vs.team);
+      // allow them inside the key, never as ".." or a leading /
+      // trailing dot (path-traversal shapes).
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ref) ||
+          ref.includes("..") || ref.endsWith(".")) return null;
+      return { ref, iframeUrl: cleanIframe(["strmfree.st", "strmfree.pk"]) };
+    }
+    case "zico": {
+      const iframe = cleanIframe(["zicotv.cc"]);
+      if (!/^\d{1,12}$/.test(ref) && !iframe) return null;
+      return { ref, iframeUrl: iframe };
+    }
+    case "pit":
+      return idLike.test(ref) ? { ref, iframeUrl: "" } : null;
+    case "taifood": {
+      // Slug is the taifood embed path: a channel slug, or
+      // sport/date/teams (collector strips /embed/ + trailing
+      // slash). Allow slash-separated segments; reject empty
+      // segments (leading/trailing/double slash), "." / ".."
+      // segments and encoded traversal (%2e/%2f/%5c decode to
+      // characters the segment check refuses).
+      if (ref.length > 200) return null;
+      const segs = String(ref).split("/");
+      if (segs.length > 6) return null;
+      for (const seg of segs) {
+        if (!seg) return null;
+        let dec;
+        try { dec = decodeURIComponent(seg); } catch { return null; }
+        if (!/^[A-Za-z0-9][A-Za-z0-9._~-]*$/.test(dec) || dec.includes("..")) {
+          return null;
+        }
+      }
+      return { ref, iframeUrl: "" };
+    }
+    case "cdnlivetv": {
+      const parts = String(ref).split("||");
+      const name = (parts[0] || "").trim();
+      const code = (parts[1] || "").trim();
+      if (!name || name.length > 80 || /[<>"'\u0000-\u001f]/.test(name)) return null;
+      // channel_code is not always a short country code — longer
+      // codes (and dotted forms) occur; it is only ever sent
+      // encodeURIComponent'd as a query value, so allow up to 32
+      // id-like chars, still no ".." / leading-trailing dot.
+      if (code &&
+          (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(code) ||
+           code.includes("..") || code.endsWith("."))) return null;
+      return { ref, iframeUrl: "" };
+    }
+    case "bintv": {
+      // Embed host rotates (ticket/player .cfd hosts), so no fixed
+      // allowlist is possible; require public https. The fetched
+      // body is only parsed for its STREAM object, never echoed.
+      const u = parsePublicUrl(ref, true);
+      return u ? { ref, iframeUrl: "" } : null;
+    }
+    case "livetv": {
+      const u = parsePublicUrl(ref, true);
+      if (!u || !/^(livetv\d*|livetv-\d+)\.(me|sx)$/.test(u.hostname.toLowerCase())) return null;
+      if (u.pathname !== "/gowm.php") return null;
+      return { ref, iframeUrl: "" };
+    }
+    case "fly": {
+      const u = parsePublicUrl(ref, true);
+      return u && hostIs(u, "flyembed.sbs") ? { ref, iframeUrl: "" } : null;
+    }
+    case "ppv":
+    case "iframe": {
+      const u = parsePublicUrl(ref, true);
+      return u ? { ref, iframeUrl: "" } : null;
+    }
+    case "hls":
+    case "dash": {
+      const u = parsePublicUrl(ref, false);
+      return u ? { ref, iframeUrl: "" } : null;
+    }
+    default:
+      return null;
   }
 }
 
@@ -652,7 +942,10 @@ async function resolveStreamfree(ref, iframeUrl) {
   } catch (e) {
     keyInfo = null;
   }
-  if (keyInfo && keyInfo.is_external && keyInfo.external_url) {
+  if (
+    keyInfo && keyInfo.is_external && keyInfo.external_url &&
+    parsePublicUrl(String(keyInfo.external_url), false)
+  ) {
     return { kind: "hls", url: String(keyInfo.external_url) };
   }
   return { kind: "iframe", url: embedUrl };
@@ -716,6 +1009,12 @@ async function resolveZicotv(ref, iframeUrl) {
   const renew = cfg.url.startsWith("http")
     ? cfg.url
     : "https://bp.zicotv.cc" + (cfg.url.startsWith("/") ? "" : "/") + cfg.url;
+  // The renew URL comes from the fetched player page: only POST
+  // to ZicoTV's own hosts, never wherever the page points.
+  const renewUrl = parsePublicUrl(renew, true);
+  if (!renewUrl || !hostIs(renewUrl, "zicotv.cc")) {
+    return { kind: "iframe", url: embedUrl };
+  }
   const ttl = typeof cfg.ttl === "number" && cfg.ttl > 0 ? cfg.ttl : 1200;
   // Server-side mint (see header note): POST the renew and
   // take the first usable source URL.
@@ -743,7 +1042,7 @@ async function resolveZicotv(ref, iframeUrl) {
             !s.locked &&
             !s.off
           ) {
-            minted = s.url;
+            if (parsePublicUrl(s.url, false)) minted = s.url;
             break;
           }
         }
@@ -803,7 +1102,7 @@ async function resolvePitsport(ref) {
   if (!embedUrl && play && play.data && Array.isArray(play.data.videos) && play.data.videos[0]) {
     embedUrl = String(play.data.videos[0].embedUrl || "");
   }
-  if (!embedUrl) return null;
+  if (!embedUrl || !parsePublicUrl(embedUrl, true)) return null;
   const slugMatch = embedUrl.match(/\/embed\/([^\/?#]+)/);
   if (!slugMatch) return { kind: "iframe", url: embedUrl };
   return { kind: "pit", watchId: slugMatch[1], iframe: embedUrl };
@@ -835,7 +1134,7 @@ async function resolveBintv(ref) {
   } catch (e) {
     return { kind: "iframe", url: embedUrl };
   }
-  if (!s || typeof s.url !== "string" || !s.url.startsWith("http")) {
+  if (!s || typeof s.url !== "string" || !parsePublicUrl(s.url, false)) {
     return { kind: "iframe", url: embedUrl };
   }
   if (s.kind === "dash") {
@@ -1030,7 +1329,7 @@ async function resolveLivetv(ref) {
       p2pTries.slice(0, 6).map(({ host, id }) => "https://" + host + "/p2p/?id=" + id),
       1500
     );
-    if (stream) return { kind: "hls", url: stream };
+    if (stream && parsePublicUrl(stream, false)) return { kind: "hls", url: stream };
     if (attempt === 0 && Date.now() - t0 < 8000) { p2pHosts = null; continue; }
     return { kind: "iframe", url: gowmUrl };
   }
@@ -1137,7 +1436,7 @@ async function resolveTaifood(ref) {
   if (!slug) return null;
   const url = TAIFOOD_API + "/hls?slug=" + encodeURIComponent(slug);
   try {
-    const text = await fetchText(url, 15000);
+    const text = await fetchText(url, 15000, 512 * 1024);
     if (text && text.startsWith("#EXTM3U")) return { kind: "hls", url };
   } catch (e) {}
   return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
@@ -2104,8 +2403,16 @@ module.exports = async (req, res) => {
     json(res, 405, { error: "Method not allowed" });
     return;
   }
+  // Legit use: ?list=1 polls every 15s (4/min) and a resolve race
+  // fires a handful of ?resolve=1 calls per tap; 180/min/IP with
+  // a 60 burst is comfortably above that, even behind shared NAT.
+  if (rateLimited(req, 180, 60)) {
+    res.setHeader("Retry-After", "60");
+    jsonNoStore(res, 429, { error: "Too many requests" });
+    return;
+  }
   const q = req.query || {};
-  const debug = q.debug === "1" || q.debug === 1;
+  const debug = (q.debug === "1" || q.debug === 1) && debugAllowed(req);
   const listMode = q.list === "1" || q.list === 1;
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
@@ -2115,14 +2422,21 @@ module.exports = async (req, res) => {
   // cache below — every call mints fresh.
   if (q.resolve === "1" || q.resolve === 1) {
     const kind = String(q.kind || "").toLowerCase();
-    const ref = String(q.ref || "");
-    const iframeUrl = String(q.iframe || "");
-    if (!kind || !ref) {
+    const rawRef = String(q.ref || "");
+    const rawIframe = String(q.iframe || "");
+    if (!kind || !rawRef) {
       jsonNoStore(res, 400, {
         error: "Pass ?resolve=1&kind=<kind>&ref=<ref>.",
       });
       return;
     }
+    const valid = validateResolveInput(kind, rawRef, rawIframe);
+    if (!valid) {
+      jsonNoStore(res, 400, { error: "Bad kind/ref for resolve." });
+      return;
+    }
+    const ref = valid.ref;
+    const iframeUrl = valid.iframeUrl;
     try {
       // Dead-host fast path (round 14): the memo already proved
       // this entry's host DNS-dead — answer 410 so the player
@@ -2157,7 +2471,7 @@ module.exports = async (req, res) => {
     : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away));
   // AUDIT-FIX 2026-12-05: read through the per-key cache map
   const cached = cacheGet(cacheKey);
-  if (cached) {
+  if (cached && !debug) {
     json(res, 200, cached);
     return;
   }
@@ -2289,11 +2603,13 @@ module.exports = async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
   }
-  if (debug) {
-    out.debug = dbg;
-    out.debug.deadHosts = [...deadHosts];
-  }
-  // AUDIT-FIX 2026-12-05: store under this request's own key
+  // AUDIT-FIX 2026-12-05: store under this request's own key.
+  // Cache the clean payload only — a debug response must never be
+  // served from cache to a later non-debug caller (and vice versa
+  // a debug caller bypasses the cache above).
   cacheSet(cacheKey, out);
+  if (debug) {
+    out = { ...out, debug: { ...dbg, deadHosts: [...deadHosts] } };
+  }
   json(res, 200, out);
 };

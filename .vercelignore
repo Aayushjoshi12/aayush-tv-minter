@@ -1,0 +1,29 @@
+# .vercelignore — aayush-tv-minter deploy guard (6 Dec 2026)
+#
+# Vercel Hobby allows at most 12 Serverless Functions per
+# deployment, and EVERY .js file under api/ counts as one.
+# The deployed set is 11 functions (see DEPLOY-NOTE.md).
+# The api/modlist-index*.js chunks + api/moviesmod-index.js are
+# DATA/build artifacts, not handlers: resolve-movie.js fetches
+# the index from public/modlist-index.json at runtime and never
+# imports them. If they are uploaded, a folder deploy counts
+# 19-20 functions and the WHOLE deployment fails (this already
+# happened 12 Nov 2026 — see VERCEL_NOTES.md).
+# .vercelignore excludes them from the upload, so they cannot
+# be counted as functions. Keep public/modlist-index.json in
+# the deploy — the resolver needs it at runtime.
+api/modlist-index.js
+api/modlist-index-1.js
+api/modlist-index-2.js
+api/modlist-index-3.js
+api/modlist-index-4.js
+api/modlist-index-5.js
+api/modlist-index-6.js
+api/modlist-index-7.js
+api/moviesmod-index.js
+# Local-only material that must never ship:
+azure/
+azure-movies/
+tools/
+test-*.mjs
+data-*.json
