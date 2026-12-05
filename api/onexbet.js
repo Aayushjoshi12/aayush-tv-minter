@@ -90,13 +90,14 @@ function cors(res) {
 
 function json(res, status, obj) {
   cors(res);
-  // 1s strip polling: keep the edge cache tiny (2s) so a poll
-  // almost always sees a fresh upstream fetch. This hammers
-  // 1xBet/NPL harder than the old 10s cache — acceptable for
-  // one live match, revisit if 1xBet starts throttling.
+  // 1s strip polling: keep the edge cache small so a poll almost
+  // always sees a fresh upstream fetch.
+  // AUDIT-FIX 2026-12-05: s-maxage 2 -> 5 (stale-while-revalidate
+  // 5 -> 10): the 2s cache made nearly every poll re-hit the
+  // mirrors, amplifying the HTTP 529 throttling that causes 502s.
   res.setHeader(
     "Cache-Control",
-    "public, s-maxage=2, stale-while-revalidate=5"
+    "public, s-maxage=5, stale-while-revalidate=10"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -1453,6 +1454,19 @@ async function searchGames(base, q, dbg) {
 
 // --- handler -------------------------------------------------------
 
+// AUDIT-FIX 2026-12-05: last-good response per mode/key, kept in
+// memory so a window where both mirrors are unreachable serves the
+// most recent good payload (flagged stale) instead of a hard 502.
+const LAST_GOOD = new Map();
+const LAST_GOOD_MAX = 50;
+function lastGoodSet(key, out) {
+  if (LAST_GOOD.size >= LAST_GOOD_MAX) {
+    const first = LAST_GOOD.keys().next().value;
+    if (first) LAST_GOOD.delete(first);
+  }
+  LAST_GOOD.set(key, out);
+}
+
 export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     cors(res);
@@ -1460,9 +1474,17 @@ export default async function handler(req, res) {
     res.end();
     return;
   }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    json(res, 405, { error: "Method not allowed" });
+    return;
+  }
 
   const debug = req.query && req.query.debug === "1";
   const mode = (req.query && req.query.mode) || "";
+  // AUDIT-FIX 2026-12-05: last-good key for this request
+  const lastGoodKey =
+    mode + "|" + (mode === "search" ? String((req.query && req.query.q) || "") : "");
   const featured = mode === "featured";
   const scoreboard = mode === "scoreboard";
   const search = mode === "search";
@@ -1474,14 +1496,17 @@ export default async function handler(req, res) {
     try {
       if (raw) {
         const r = await rawLive(base);
-        json(res, 200, {
+        const out = {
           source: "1xbet",
           league: "Raw",
           mirror: base,
           fetchedAt: new Date().toISOString(),
           games1x2: r.games1x2,
           top: r.top,
-        });
+        };
+        // AUDIT-FIX 2026-12-05: remember as last-good for this mode
+        lastGoodSet(lastGoodKey, out);
+        json(res, 200, out);
         return;
       }
       if (search) {
@@ -1496,6 +1521,8 @@ export default async function handler(req, res) {
           detail: r.detail,
           q: (req.query && req.query.q) || "",
         };
+        // AUDIT-FIX 2026-12-05: remember as last-good for this mode
+        lastGoodSet(lastGoodKey, out);
         if (debug) {
           out.tried = tried;
           out.lineDebug = dbg.line;
@@ -1528,12 +1555,23 @@ export default async function handler(req, res) {
         out.uefa = uefa;
         out.league = "Scoreboard";
       }
+      // AUDIT-FIX 2026-12-05: remember as last-good for this mode
+      lastGoodSet(lastGoodKey, out);
       if (debug) out.tried = tried;
       json(res, 200, out);
       return;
     } catch (e) {
       lastError = String((e && e.message) || e);
     }
+  }
+
+  // AUDIT-FIX 2026-12-05: both mirrors failed — serve the last-good
+  // payload for this mode (flagged stale) when one exists, instead
+  // of a hard 502.
+  const stale = LAST_GOOD.get(lastGoodKey);
+  if (stale) {
+    json(res, 200, { ...stale, stale: true });
+    return;
   }
 
   const out = {
@@ -1543,8 +1581,9 @@ export default async function handler(req, res) {
     fetchedAt: new Date().toISOString(),
     games: [],
     error: "1xbet unreachable from this server",
-    detail: lastError,
+    // AUDIT-FIX 2026-12-05: raw upstream error text (detail: lastError) no longer sent to clients; kept server-side
   };
+  console.error("onexbet: all mirrors failed:", lastError);
   if (debug) out.tried = tried;
   json(res, 502, out);
 }

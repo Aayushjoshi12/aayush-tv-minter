@@ -75,6 +75,11 @@ export default async function handler(req, res) {
     res.end();
     return;
   }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    json(res, 405, { error: "Method not allowed" });
+    return;
+  }
 
   const master = req.query && req.query.url;
   const debug = req.query && req.query.debug === "1";

@@ -2334,6 +2334,10 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
   const q = req.query;
 
   // --- Manifest proxy: fetch with the Referer the hotlink
@@ -2608,6 +2612,8 @@ export default async function handler(req, res) {
       const cacheKey = ["w2", tmdbId, type, season, episode, hevc ? "hevc" : "h264"].join("|");
       const cached = watchCacheGet(cacheKey);
       if (cached) {
+        // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (was: no Cache-Control anywhere in this file, so every repeat was an edge MISS). Signed segment URLs live ~2h, so 60s is safe. The {titanUrl} hand-off below stays uncached (short-lived token), as before.
+        res.setHeader("Cache-Control", "public, s-maxage=60");
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         return res.status(200).send(cached);
       }
@@ -2678,6 +2684,8 @@ export default async function handler(req, res) {
                   const mtext = await mr.text();
                   if (mtext.startsWith("#EXTM3U")) {
                     watchCacheSet(cacheKey, mtext);
+                    // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
+                    res.setHeader("Cache-Control", "public, s-maxage=60");
                     res.setHeader(
                       "Content-Type",
                       "application/vnd.apple.mpegurl"
@@ -2746,6 +2754,8 @@ export default async function handler(req, res) {
       }
       const clean = rewriteManifestText(text, manifestUrl, embedUrl);
       watchCacheSet(cacheKey, clean);
+      // AUDIT-FIX 2026-12-05: edge-cache manifest-text watch answers briefly (see cache-hit path above)
+      res.setHeader("Cache-Control", "public, s-maxage=60");
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       return res.status(200).send(clean);
     } catch {
@@ -2763,13 +2773,66 @@ export default async function handler(req, res) {
       if (query.length < 2) {
         return res.status(400).json({ error: "Query too short" });
       }
-      return res.status(200).json(await net52Search(query));
+      const ans = await net52Search(query);
+      if (ans.items.length) return res.status(200).json(ans);
+      // AUDIT-FIX 2026-12-05: net52's own search returns an empty
+      // result set for mainstream titles, and that empty list used
+      // to be returned as a successful search. Fall back to the
+      // local modlist index search (the ?dq= path) instead, mapped
+      // to this mode's item shape and labelled with its real source.
+      const local = await moviesModSearch(query).catch(() => []);
+      return res.status(200).json({
+        ok: true,
+        source: "moviesmod",
+        items: local.map((r) => ({
+          id: "",
+          title: r.title,
+          year: r.year,
+          runtime: "",
+          poster: r.poster,
+          slug: r.slug,
+          site: r.site,
+          pageUrl: r.pageUrl,
+        })),
+      });
     }
     if (q.info) {
       return res.status(200).json(await net52Info(String(q.info)));
     }
     if (q.detail) {
-      return res.status(200).json(await net52Detail(String(q.detail)));
+      // AUDIT-FIX 2026-12-05: validate the id and stop returning an
+      // all-empty shell with 200. net52's /post.php expects net52's
+      // own post ids, NOT IMDb tt-ids — a tt-id used to be passed
+      // through raw, so real and fake ids alike came back as the
+      // same empty record. A tt-id is now resolved to a title via
+      // imdbLookup, then to a net52 id via search; if the upstream
+      // record is still all-empty, answer 404 instead.
+      const rawId = String(q.detail).trim();
+      let detailId = rawId;
+      if (/^tt\d+$/.test(rawId)) {
+        const meta = await imdbLookup(rawId).catch(() => null);
+        const found = meta && meta.name
+          ? await net52Search(meta.name).catch(() => null)
+          : null;
+        const hit = found && found.items && found.items[0];
+        if (!hit) {
+          return res
+            .status(404)
+            .json({ ok: false, error: "No detail found for this title." });
+        }
+        detailId = String(hit.id);
+      } else if (!/^[A-Za-z0-9]+$/.test(rawId)) {
+        return res.status(400).json({ error: "Bad id" });
+      }
+      const detail = await net52Detail(detailId);
+      if (!detail.title && !detail.year && !detail.desc) {
+        return res
+          .status(404)
+          .json({ ok: false, error: "No detail found for this id." });
+      }
+      // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (see ?play= above)
+      res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+      return res.status(200).json(detail);
     }
 
     // --- net52 (primary) playback, with Astro fallback ---
@@ -2784,7 +2847,11 @@ export default async function handler(req, res) {
       // LokLok / Astro title chain below.
       const primary =
         id === "none" ? null : await net52Play(id).catch(() => null);
-      if (primary) return res.status(200).json(primary);
+      if (primary) {
+        // AUDIT-FIX 2026-12-05: edge-cache successful deterministic answers (was: no Cache-Control anywhere, so every repeat re-resolved from scratch). Error / no-source answers below stay uncached.
+        res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+        return res.status(200).json(primary);
+      }
       // Primary had no source (or failed): try LokLok next — the
       // no-token mobile API found by reverse-engineering the
       // NetMirror APK. Same catalogue as the app, direct video URLs.
@@ -2792,7 +2859,11 @@ export default async function handler(req, res) {
       const year = String(q.year || "").trim();
       if (title.length >= 2) {
         const lok = await loklokPlay(title, year).catch(() => null);
-        if (lok) return res.status(200).json(lok);
+        if (lok) {
+          // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
+          res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
+          return res.status(200).json(lok);
+        }
       }
       // Then fall back to the Astro backup by title. The Astro
       // catalogue is searched by the title the page passes, then
@@ -2841,6 +2912,8 @@ export default async function handler(req, res) {
             const ep = Math.max(1, parseInt(String(q.ep || "1"), 10) || 1);
             const emb = await astroEmbed(first.tmdbId, first.type, se, ep);
             if (!emb.noSource && emb.streams.length) {
+              // AUDIT-FIX 2026-12-05: edge-cache successful answers (see net52 path above)
+              res.setHeader("Cache-Control", "public, s-maxage=300, stale-while-revalidate=600");
               return res.status(200).json(emb);
             }
           }
@@ -2987,8 +3060,16 @@ export default async function handler(req, res) {
       // down or serving the wrong page must not kill the download.
       const candidates = await sitesForTitle(title, year, siteCode, slug);
       const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      // AUDIT-FIX 2026-12-05: overall time budget for this mode
+      // (was: candidates ran strictly back-to-back with no budget,
+      // stacking 10-12s upstream hops into 40s+ responses). Once
+      // the budget is spent, stop trying further candidates and
+      // answer with the no-source fallback below.
+      const SERIES_BUDGET_MS = 20000;
+      const seriesStart = Date.now();
       let info = null;
       for (const c of tries) {
+        if (Date.now() - seriesStart > SERIES_BUDGET_MS) break;
         info = await seriesInfo(title, year, c.site, c.slug).catch(() => null);
         if (info && info.seasons.length) break;
         info = null;

@@ -1906,6 +1906,10 @@ export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    return res.status(405).json({ error: "Method not allowed" });
+  }
   const key = req.query.ch;
   const path = CHANNELS[key];
   // A channel is known if it has a BINTV path, backup embeds, or a

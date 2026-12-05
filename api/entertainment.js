@@ -497,6 +497,10 @@ module.exports = async (req, res) => {
     res.statusCode = 204;
     return res.end();
   }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    return json(res, 405, { error: "Method not allowed" });
+  }
 
   // --- Subtitle proxy: ?sub=<encoded subtitle.php URL> ---
   if (req.query.sub) {
@@ -515,7 +519,9 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(vtt);
     } catch (e) {
-      return json(res, 502, { error: "subtitle fetch failed: " + e.message });
+      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
+      console.error("subtitle fetch failed:", e.message);
+      return json(res, 502, { error: "subtitle fetch failed" });
     }
   }
 
@@ -580,7 +586,9 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(buf);
     } catch (e) {
-      return json(res, 502, { error: "video proxy failed: " + e.message });
+      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked internal detail); detail stays server-side
+      console.error("video proxy failed:", e.message);
+      return json(res, 502, { error: "video proxy failed" });
     }
   }
 
@@ -636,7 +644,9 @@ module.exports = async (req, res) => {
         source: "https://www.desitashan.su/feed.xml",
       });
     } catch (e) {
-      return json(res, 502, { error: "latest fetch failed: " + e.message });
+      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
+      console.error("latest fetch failed:", e.message);
+      return json(res, 502, { error: "latest fetch failed" });
     }
   }
 
@@ -699,7 +709,9 @@ module.exports = async (req, res) => {
       });
       return json(res, 200, { show: slug, page: pageNum, episodes, hasMore });
     } catch (e) {
-      return json(res, 502, { error: "show fetch failed: " + e.message });
+      // AUDIT-FIX 2026-12-05: generic client error (was: e.message leaked the full upstream URL); detail stays server-side
+      console.error("show fetch failed:", e.message);
+      return json(res, 502, { error: "show fetch failed" });
     }
   }
 
@@ -828,17 +840,18 @@ module.exports = async (req, res) => {
           if (e3.parts) {
             return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
           }
-          return json(res, 502, {
-            error:
-              "resolve failed: " +
-              e.message +
-              "; serialhub failed: " +
-              e2.message +
-              "; yodesi failed: " +
-              e3.message +
-              "; vkspeed failed: " +
-              e4.message,
-          });
+          // AUDIT-FIX 2026-12-05: generic client error (was: all four upstream error messages, incl. URLs, were concatenated into the 502 body); details stay server-side
+          console.error(
+            "resolve failed:",
+            e.message,
+            "| serialhub:",
+            e2.message,
+            "| yodesi:",
+            e3.message,
+            "| vkspeed:",
+            e4.message
+          );
+          return json(res, 502, { error: "resolve failed" });
         }
       }
     }

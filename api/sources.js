@@ -2066,13 +2066,38 @@ function cleanName(s) {
 }
 
 // --- cache ---------------------------------------------------------
-let cache = { key: "", ts: 0, data: null };
+// AUDIT-FIX 2026-12-05: per-key cache map (was: a single slot, so a
+// list query and a single-match query kept evicting each other and
+// the expensive collector build re-ran under mixed traffic).
+const cache = new Map();
+const CACHE_MAX_KEYS = 50;
+function cacheGet(key) {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts >= CACHE_TTL_MS) {
+    cache.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+function cacheSet(key, data) {
+  if (cache.size >= CACHE_MAX_KEYS) {
+    const first = cache.keys().next().value;
+    if (first) cache.delete(first);
+  }
+  cache.set(key, { ts: Date.now(), data });
+}
 
 module.exports = async (req, res) => {
   if (req.method === "OPTIONS") {
     cors(res);
     res.statusCode = 204;
     res.end();
+    return;
+  }
+  // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
+  if (req.method !== "GET") {
+    json(res, 405, { error: "Method not allowed" });
     return;
   }
   const q = req.query || {};
@@ -2126,9 +2151,10 @@ module.exports = async (req, res) => {
   const cacheKey = listMode
     ? "list"
     : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away));
-  const now = Date.now();
-  if (cache.data && cache.key === cacheKey && now - cache.ts < CACHE_TTL_MS) {
-    json(res, 200, cache.data);
+  // AUDIT-FIX 2026-12-05: read through the per-key cache map
+  const cached = cacheGet(cacheKey);
+  if (cached) {
+    json(res, 200, cached);
     return;
   }
 
@@ -2263,6 +2289,7 @@ module.exports = async (req, res) => {
     out.debug = dbg;
     out.debug.deadHosts = [...deadHosts];
   }
-  cache = { key: cacheKey, ts: now, data: out };
+  // AUDIT-FIX 2026-12-05: store under this request's own key
+  cacheSet(cacheKey, out);
   json(res, 200, out);
 };
