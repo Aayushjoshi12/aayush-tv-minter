@@ -247,7 +247,8 @@ const EMBED_HOSTS = [
   "strmfree.st", // StreamFree embed
   "taifood-blog.asia", // ppv.st embed
   "embdlol.st", // Pitsport embed (api.embdlol.st is only the watch API — its death kills the native path, not the embed, so it is not probed)
-  "thedaddy.li", // DaddyLive embed
+  "thedaddy.li", // DaddyLive home (collector fetch)
+  "dembed.st", // DaddyLive direct player embed
   "bp.zicotv.cc", // ZicoTV player page
   "cdnlivetv.tv", // CDN Live TV manifest host
   "flyembed.sbs", // FlyEmbed embed
@@ -2095,7 +2096,13 @@ async function collectDaddy() {
       status,
       src: {
         kind: "iframe",
-        ref: "https://thedaddy.li/stream/stream-" + idm[1] + ".php",
+        // Direct player embed, skipping the thedaddy.li outer page
+        // (ad blob + histats): dembed.st/premiumtv/daddy.php?id=N is
+        // the exact iframe that page loads (verified 6 Dec 2026,
+        // ids 51/60/100/200/300 all serve SRC premium<N>). The
+        // player page itself is ad-script laden; stream.html puts
+        // a CSP on this iframe that blocks the ad script hosts.
+        ref: "https://dembed.st/premiumtv/daddy.php?id=" + idm[1],
         quality: "",
       },
     });
@@ -2400,7 +2407,8 @@ function isDaddy(src) {
   return (
     src &&
     src.kind === "iframe" &&
-    String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0
+    (String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0 ||
+      String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0)
   );
 }
 
@@ -2526,7 +2534,7 @@ function motorsportChannelSources(info) {
   return [
     {
       kind: "iframe",
-      ref: "https://thedaddy.li/stream/stream-60.php",
+      ref: "https://dembed.st/premiumtv/daddy.php?id=60", // direct player, see collectDaddy
       quality: "HD",
       _rankOverride: 6.5,
       _keepAdServer: true,
