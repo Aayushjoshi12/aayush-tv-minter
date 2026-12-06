@@ -2433,6 +2433,83 @@ function namesMatch(a, b) {
   return titleHasTeam(na, b) || titleHasTeam(nb, a);
 }
 
+
+// --- Motorsport event identity (6 Dec 2026) ----------------------
+// Motorsport titles are not "Home vs Away": upstreams name the
+// same session "Yas Marina vs Feature Race" (pit, league
+// Formula 2), "Abu Dhabi Grand Prix vs Race" (tvapp/taifood) and
+// "Yas Marina vs Race: Abu Dhabi Grand Prix" (pit, Formula 1).
+// Pair matching split the F1 race into two rows and left the F2
+// feature race with only pit sources (all codec-dead in Chrome).
+// Identity = series + session + venue; compatible when no field
+// conflicts and series or venue agrees.
+const MS_VENUES = [
+  ["abudhabi", /abu dhabi|yas marina|united arab emirates|\buae\b/],
+  ["bahrain", /bahrain|sakhir/],
+  ["saudi", /jeddah|saudi/],
+  ["australia", /melbourne|albert park|australia/],
+  ["japan", /suzuka|japan/],
+  ["china", /shanghai|china/],
+  ["miami", /miami/],
+  ["imola", /imola|emilia/],
+  ["monaco", /monaco/],
+  ["spain", /barcelona|catalunya|spanish|spain/],
+  ["canada", /montreal|canada|canadian/],
+  ["britain", /silverstone|british|britain/],
+  ["belgium", /\bspa\b|belgian|belgium/],
+  ["hungary", /hungaroring|hungarian|hungary/],
+  ["netherlands", /zandvoort|dutch|netherlands/],
+  ["italy", /monza|italian|italy/],
+  ["azerbaijan", /baku|azerbaijan/],
+  ["singapore", /singapore/],
+  ["usa", /austin|\bcota\b|united states/],
+  ["mexico", /mexico/],
+  ["brazil", /interlagos|brazil|sao paulo/],
+  ["lasvegas", /las vegas/],
+  ["qatar", /lusail|qatar/],
+];
+function motorsportInfo(home, away, league, sport) {
+  const text = [home, away, league, sport].join(" ").toLowerCase().replace(/[^a-z0-9]+/g, " ");
+  let series = "";
+  if (/formula 2|\bf2\b/.test(text)) series = "f2";
+  else if (/formula 3|\bf3\b/.test(text)) series = "f3";
+  else if (/formula 1|\bf1\b|grand prix/.test(text)) series = "f1";
+  else if (/motogp|moto gp/.test(text)) series = "motogp";
+  let session = "";
+  if (/feature race/.test(text)) session = "feature";
+  else if (/sprint/.test(text)) session = "sprint";
+  else if (/qualifying|quali/.test(text)) session = "qualifying";
+  else if (/practice/.test(text)) session = "practice";
+  else if (/\brace\b|grand prix/.test(text)) session = "race";
+  let venue = "";
+  for (const [name, re] of MS_VENUES) if (re.test(text)) { venue = name; break; }
+  const isMs = !!(series || /motorsport/.test(text) || (venue && session));
+  return isMs ? { series, session, venue } : null;
+}
+function motorsportCompatible(a, b) {
+  if (!a || !b) return false;
+  if (a.series && b.series && a.series !== b.series) return false;
+  if (!a.session || !b.session || a.session !== b.session) return false;
+  if (a.venue && b.venue && a.venue !== b.venue) return false;
+  return !!((a.series && a.series === b.series) || (a.venue && a.venue === b.venue));
+}
+// Sky Sports F1 (CDN Live TV, native 720p, verified resolving
+// 6 Dec) carries every F1 session and the F2 support races.
+// Attach it to F1/F2 sessions so a pit-only event still has a
+// native server that plays in Chrome. Rank 5 puts it ahead of
+// pit HD (7), behind tvapp/taifood.
+function motorsportChannelSource(info) {
+  if (!info || (info.series !== "f1" && info.series !== "f2" && info.session !== "feature")) return null;
+  if (!["race", "feature", "sprint", "qualifying"].includes(info.session)) return null;
+  const name = "Sky Sports F1 FHD UK";
+  return {
+    kind: "cdnlivetv",
+    ref: name + "||",
+    quality: "720p",
+    iframe: CDNLIVE_PLAYER + encodeURIComponent(name) + "&code=&user=cdnlivetv&plan=free",
+  };
+}
+
 // Strip emoji / flags from a team name for display
 // ("deportivo la coruña 🇪🇸" -> "deportivo la coruña").
 function cleanName(s) {
@@ -2601,10 +2678,13 @@ module.exports = async (req, res) => {
     for (const e of all) {
       // Either orientation counts — upstreams list the same match
       // as "Barcelona vs Deportivo" or "Deportivo vs Barcelona".
+      const eMs = motorsportInfo(e.home, e.away, e.league, e.sport);
       let m = matches.find(
         (mm) =>
           (namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
-          (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home))
+          (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)) ||
+          (motorsportCompatible(mm._ms, eMs) &&
+            (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 5 * 3600))
       );
       if (!m) {
         m = {
@@ -2618,9 +2698,11 @@ module.exports = async (req, res) => {
           _rank: [],
           _nh: norm(e.home),
           _na: norm(e.away),
+          _ms: eMs,
         };
         matches.push(m);
       }
+      if (eMs && (!m._ms || (!m._ms.series && eMs.series))) m._ms = eMs;
       if (!m.league && e.league) m.league = e.league;
       if (!m.sport && e.sport) m.sport = e.sport;
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
@@ -2630,6 +2712,11 @@ module.exports = async (req, res) => {
     }
     const outMatches = matches
       .map((m) => {
+        const chSrc = motorsportChannelSource(m._ms);
+        if (chSrc && !m.sources.some((x) => x.kind === chSrc.kind && x.ref === chSrc.ref)) {
+          m.sources.push(chSrc);
+          m._rank.push(rankKey(chSrc));
+        }
         const order = m.sources
           .map((s, i) => ({ s, r: m._rank[i] }))
           .sort((a, b) => a.r - b.r)
@@ -2641,13 +2728,16 @@ module.exports = async (req, res) => {
         delete m._rank;
         delete m._nh;
         delete m._na;
+        delete m._ms;
         return { ...m, sources };
       })
       .filter((m) => m.sources.length > 0)
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
     out = { matches: outMatches, fetchedAt: new Date().toISOString() };
   } else {
+    const qMs = motorsportInfo(home, away, "", "");
     const hits = all.filter((e) => {
+      if (motorsportCompatible(qMs, motorsportInfo(e.home, e.away, e.league, e.sport))) return true;
       // Both teams must match as a PAIR (either orientation).
       // The old filter also accepted a candidate whose short
       // home name was merely a substring of the query home
@@ -2659,6 +2749,14 @@ module.exports = async (req, res) => {
         (namesMatch(e.home, away) && namesMatch(e.away, home))
       );
     });
+    const qCh = motorsportChannelSource(
+      qMs && !qMs.series && hits.length
+        ? motorsportInfo(hits[0].home, hits[0].away, hits[0].league, hits[0].sport) || qMs
+        : qMs
+    );
+    if (qCh && !hits.some((e) => e.src.kind === qCh.kind && e.src.ref === qCh.ref)) {
+      hits.push({ src: qCh, startTs: null, status: "" });
+    }
     const ordered = hits
       .map((e) => ({ src: e.src, r: rankKey(e.src) }))
       .sort((a, b) => a.r - b.r)
