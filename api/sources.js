@@ -3187,6 +3187,7 @@ module.exports = async (req, res) => {
 };
 
 async function buildOut(listMode, home, away, debug, cacheKey) {
+  const _t0 = Date.now(); const _ph = {};
 
   const jobs = [];
   // Dead-host probes start here and run alongside the
@@ -3227,14 +3228,14 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
 
-  const rawResults = await Promise.all(jobs);
+  const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0; _ph.legMs = Object.fromEntries(rawResults.map((r) => [r.tag, r.ms]));
   // List mode only: a failed/empty leg reuses its last-good
   // answer inside this snapshot (see legMemo) so one flapping
   // upstream cannot flip the whole live list between polls.
   const results = listMode
     ? rawResults.map((r) => ({ ...legMemo(r.tag, r), tag: r.tag }))
     : rawResults;
-  const deadHosts = await healthP;
+  const deadHosts = await healthP; _ph.health = Date.now() - _t0;
   const dbg = {};
   const all = [];
   for (const r of results) {
@@ -3342,7 +3343,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       })))
       .filter((m) => m.sources.length > 0 && m.status !== "finished")
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
-    out = { matches: outMatches, fetchedAt: new Date().toISOString() };
+    _ph.mergeVerify = Date.now() - _t0;
+    out = { matches: outMatches, fetchedAt: new Date().toISOString(), buildMs: _ph };
   } else {
     const qMs = motorsportInfo(home, away, "", "");
     const hits = all.filter((e) => {
@@ -3408,5 +3410,6 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   }
   // Clean payload only — the handler caches it as the snapshot;
   // debug detail travels beside it, never inside the snapshot.
+  _ph.total = Date.now() - _t0; if (out && !out.buildMs) out.buildMs = _ph;
   return { out, dbg: { ...dbg, deadHosts: [...deadHosts] } };
 }
