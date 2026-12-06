@@ -449,10 +449,20 @@ const BACKUPS = {
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/45463" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/346/" },
   ],
+  // Eurosport (6 Dec 2026 late tap-test): Matchora alone was
+  // "busy" (capacity, no picture) and its ad overlay opened a
+  // tab on the play click. CDNLiveTV FHD UK pages probed 200
+  // the same night (bogus names 404 there, so the channels
+  // exist) — CDNLiveTV first, Matchora kept as backup; the
+  // site auto-advances to the next source if the first embed
+  // stays busy. No free native HLS found (aynaott/antik
+  // patterns 404/timeout, probed 6 Dec 2026).
   "eurosport-1": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%201%20FHD%20UK&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913128" },
   ],
   "eurosport-2": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%202%20FHD%20UK&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913126" },
   ],
   "espn-3": [
