@@ -47,6 +47,7 @@ function rateLimited(req, limitPerMin, burst, scope) {
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  if (req.method !== "GET" && req.method !== "OPTIONS") return res.status(405).json({error:"method not allowed"});
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
@@ -70,7 +71,7 @@ export default async function handler(req, res) {
     let target = "";
     try {
       const t = new URL(String(req.query.vrwrap));
-      if (t.hostname === "embed.vidrift.net" && t.pathname.startsWith("/embed/")) target = t.href;
+      if (t.protocol==="https:" && !t.username && !t.password && !t.port && t.hostname === "embed.vidrift.net" && t.pathname.startsWith("/embed/")) target = t.href;
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad vrwrap param" });
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");

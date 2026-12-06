@@ -97,7 +97,7 @@ function json(res, status, obj) {
   // one live match, revisit if 1xBet starts throttling.
   res.setHeader(
     "Cache-Control",
-    "public, s-maxage=2, stale-while-revalidate=5"
+    status>=400 ? "no-store" : "public, s-maxage=2, stale-while-revalidate=5"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -148,8 +148,7 @@ function statusOf(scores) {
   const line = String(scores.statusLineStr || "").toLowerCase();
   if (
     line.includes("half time") ||
-    line.includes("half-time") ||
-    line.includes("break")
+    line.includes("half-time")
   )
     return { status: "HT", minute };
   if (line.includes("full time") || line.includes("finished"))
@@ -163,15 +162,15 @@ function statusOf(scores) {
   const period = scores.currentPeriod;
   const pname = String(scores.currentPeriodName || "");
   const pl = pname.toLowerCase();
+  if (pl.includes("extra")) return { status: "ET", minute };
   if (pl.includes("1st half")) return { status: "1H", minute };
   if (pl.includes("2nd half")) return { status: "2H", minute };
-  if (pl.includes("extra")) return { status: "ET", minute };
   if (pl.includes("penalt")) return { status: "PEN", minute };
   // The break itself: some games carry "Half-time" as the period
   // name while the status line says something else — normalise it
   // to HT (the page shows a ticking clock otherwise, and the
   // detail panel keys off "HT"), same for a finished game.
-  if (pl.includes("half-time") || pl.includes("half time") || pl.includes("break")) return { status: "HT", minute };
+  if (pl.includes("half-time") || pl.includes("half time")) return { status: "HT", minute };
   if (pl.includes("full-time") || pl.includes("full time") || pl.includes("finished")) return { status: "FT", minute };
   if (pname) return { status: pname, minute };
   if (period === 1) return { status: "1H", minute };
@@ -409,9 +408,9 @@ function addCricketTarget(out) {
     fmt.includes("ODI") ||
     fmt.includes("One Day") ||
     fmt.includes("Hundred");
-  if (!limited || c.team !== 2) return;
-  const first = parseRuns(out.homeScore);
-  const second = parseRuns(out.awayScore);
+  if (!limited || (c.team !== 2 && c.team !== 1)) return;
+  const first = parseRuns(c.team===2?out.homeScore:out.awayScore);
+  const second = parseRuns(c.team===2?out.awayScore:out.homeScore);
   if (first == null || second == null) return;
   c.target = first + 1;
   c.need = Math.max(0, c.target - second);
@@ -630,14 +629,14 @@ async function topGames(base) {
     const key =
       g.sportId != null
         ? String(g.sportId)
-        : g.sportName || "other";
+        : g.sport || "other";
     perSport[key] = (perSport[key] || 0) + 1;
     if (perSport[key] <= TOP_PER_SPORT) picked.push(g);
     if (picked.length >= TOP_MAX_GAMES) break;
   }
   const out = [];
   const seen = new Set();
-  for (const g of [...picked, ...featGames]) {
+  for (const g of [...picked, ...featGames.filter(g=>g && (g.status==="live"||g.status==="HT"||g.status==="1H"||g.status==="2H"))]) {
     if (!g || seen.has(g.id)) continue;
     seen.add(g.id);
     out.push(g);
@@ -1157,12 +1156,12 @@ const SEARCH_ALIASES = {
   "rossoneri": "milan", "ac milan": "milan",
   "bayern": "bayern munich",
   "dortmund": "borussia dortmund", "bvb": "borussia dortmund",
-  "psg": "paris saint-germain", "paris": "paris saint-germain",
+  "psg": "paris saint germain", "paris": "paris saint germain", "gunners":"arsenal", "red devils":"manchester united", "laliga":"la liga", "epl":"premier league", "ucl":"champions league", "npl":"nepal premier league", "leicester city":"leicester city", "real sociedad":"real sociedad", "real betis":"real betis", "sporting gijon":"sporting gijon",
   "psv": "psv eindhoven", "sporting": "sporting cp",
 };
 
 function expandSearchAliases(text) {
-  const words = String(text || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const words = String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9 ]+/g," ").split(/\s+/).filter(Boolean);
   const entries = Object.entries(SEARCH_ALIASES);
   const multi = entries
     .filter(([k]) => k.includes(" "))
@@ -1253,7 +1252,7 @@ async function gameDetail(base, g) {
   } catch (e) {
     extra = {};
   }
-  const merged = Object.assign({}, g, extra);
+  Object.keys(extra).forEach(k=>{if(extra[k]==null)delete extra[k];}); const merged = Object.assign({}, g, extra);
   // The raw live entry is the authority for the stream id —
   // never let gameInfo's copy replace it.
   if (g.videoId) merged.videoId = g.videoId;
@@ -1405,7 +1404,7 @@ async function searchGames(base, q, dbg) {
       String(g.away || "") +
       " " +
       String(g.league || "")
-    ).toLowerCase();
+    ).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9 ]+/g," ");
     return words.length > 0 && words.every((w) => hay.includes(w));
   };
   const out = [];
@@ -1444,8 +1443,7 @@ async function searchGames(base, q, dbg) {
   // Live games first, then upcoming soonest-first (so "barca"
   // leads with Sunday's Deportivo game, not a December one).
   out.sort((a, b) => {
-    const ra = a.status === "live" ? 0 : 1;
-    const rb = b.status === "live" ? 0 : 1;
+    const rank=s=>["live","HT","1H","2H","ET","PEN"].includes(s)?0:(s==="FT"||s==="finished")?2:1; const ra=rank(a.status), rb=rank(b.status);
     if (ra !== rb) return ra - rb;
     return (a.startTs || 0) - (b.startTs || 0);
   });

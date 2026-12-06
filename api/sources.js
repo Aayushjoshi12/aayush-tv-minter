@@ -528,7 +528,7 @@ function json(res, status, obj) {
   cors(res);
   res.setHeader(
     "Cache-Control",
-    "public, s-maxage=30, stale-while-revalidate=60"
+    status>=400?"no-store":"public, s-maxage=30, stale-while-revalidate=60"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -2270,7 +2270,7 @@ async function collectDaddy() {
     if (!vsm) continue;
     // A dash before the "vs" is a tournament label, not a team
     // ("Copa Libertadores final – Palmeiras vs Estudiantes").
-    const home = vsm[1].split(/[–—-]/).pop().trim();
+    let home = vsm[1].trim(); { const parts=home.split(/\s+[–—-]\s+/); if(parts.length>1 && /(cup|final|league|liga|championship|trophy|playoff)/i.test(parts[0])) home=parts.pop().trim(); }
     const away = vsm[2].trim();
     if (!home || !away || home.length > 60 || away.length > 60) continue;
     // Sport/league from the title prefix ("🏀 turkey süper ligi :")
@@ -2662,7 +2662,7 @@ function isChannelFeed(src) {
   if (src.kind === "iframe") {
     const ref = String(src.ref || "");
     if (isDaddy(src)) return false; // daddy event-title listing
-    if (/youtube(-nocookie)?\.com\/embed\/|player\.vimeo\.com|player\.twitch\.tv|dailymotion\.com\/embed/.test(ref)) return false;
+    try{const u=new URL(ref);const h=u.hostname.toLowerCase();if(((/(^|\.)youtube(-nocookie)?\.com$/.test(h)&&/^\/embed\//.test(u.pathname))||h==="player.vimeo.com"||h==="player.twitch.tv"||(/(^|\.)dailymotion\.com$/.test(h)&&/^\/embed/.test(u.pathname))))return false;}catch(e){}
     return true; // every other iframe is a channel-slug embed
   }
   return false;
@@ -2763,6 +2763,9 @@ function namesMatch(a, b) {
   const aw = coreWords(a);
   const bw = coreWords(b);
   if (!aw.length || !bw.length) return false;
+  const qual=["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+  const qa=qual.filter(q=>norm(a).split(" ").includes(q)).join(","), qb=qual.filter(q=>norm(b).split(" ").includes(q)).join(",");
+  if(qa!==qb)return false;
   const side = (short, long) =>
     short.every((w) => long.some((v) => wordMatch(w, v)));
   return side(aw, bw) || side(bw, aw);
