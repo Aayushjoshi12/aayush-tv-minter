@@ -753,10 +753,32 @@ function timed(promise) {
 // the end (or +3h when the end is unknown); upcoming when the
 // kickoff is within the next 12h; null otherwise (too far out,
 // or finished) — the caller skips the entry.
-function statusFor(startTs, endsAt) {
+// Realistic live-window caps by sport (6 Dec 2026): upstream
+// endsAt is a padded slot (basketball start+3h), and the channel
+// feed rolls to the NEXT programme once the game ends — Sydney
+// Kings vs Perth Wildcats (NBL, 11:45 NPT start) was still
+// listed live at ~14:30 showing ESPN American football. Cap the
+// live window at a generous real duration; past it the match is
+// treated as finished (honest no-stream) rather than showing
+// whatever the channel moved on to. Cricket/other long sports
+// are uncapped.
+const LIVE_CAP_SEC = [
+  [/basketball|nba|nbl/i, 2.5 * 3600],
+  [/american[- ]football|nfl|ncaa football/i, 3.75 * 3600],
+  [/hockey|nhl/i, 3 * 3600],
+  [/football|soccer|laliga|premier|serie|bundesliga|ligue/i, 2.75 * 3600],
+];
+function liveCapSec(sportHint) {
+  const h = String(sportHint || "");
+  for (const [re, cap] of LIVE_CAP_SEC) if (re.test(h)) return cap;
+  return null;
+}
+function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
   const now = Math.floor(Date.now() / 1000);
-  const end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
+  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
+  const cap = liveCapSec(sportHint);
+  if (cap) end = Math.min(end, startTs + cap);
   if (now >= startTs && now < end) return "live";
   if (startTs > now && startTs <= now + 12 * 3600) return "upcoming";
   return null;
@@ -1507,7 +1529,7 @@ async function collectTvapp(home, away, listMode) {
       if (!teams) continue;
       let startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
       const endsAt = typeof m.endsAt === "number" ? Math.floor(m.endsAt / 1000) : null;
-      let status = startTs ? statusFor(startTs, endsAt) : "live";
+      let status = startTs ? statusFor(startTs, endsAt, m.category || m.tagLeague) : "live";
       if (startTs && !status) continue; // too far out or finished
       if (status === "live") {
         // TVApp's endsAt is a padded window (NFL +4h), so a
@@ -1540,9 +1562,14 @@ async function collectTvapp(home, away, listMode) {
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
   const data = await fetchJson(TVAPP_API + "/find" + q);
   if (!data || !data.id) return [];
+  // Never trust /find blindly (6 Dec 2026): its fuzzy match can
+  // return a different fixture's id. The response carries the
+  // title — both teams must be in it (either orientation).
+  if (data.title && !titleMatches(data.title, home, away) &&
+      !titleMatches(data.title, away, home)) return [];
   let startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
   const endsAt = typeof data.endsAt === "number" ? Math.floor(data.endsAt / 1000) : null;
-  let status = startTs ? statusFor(startTs, endsAt) : "live";
+  let status = startTs ? statusFor(startTs, endsAt, data.category || data.tagLeague) : "live";
   if (startTs && !status) return [];
   if (status === "live") {
     // Same ESPN guard as list mode (TVApp's endsAt is padded).
@@ -1794,7 +1821,7 @@ async function collectFootybite(home, away, listMode) {
       const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
       if (startTs) {
         // A dated entry is honoured by its kickoff window.
-        const status = statusFor(startTs, null);
+        const status = statusFor(startTs, null, "football");
         if (status) dated.push({ ...teams, startTs, status, id: m.id });
         continue;
       }
@@ -1820,9 +1847,11 @@ async function collectFootybite(home, away, listMode) {
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
   const data = await fetchJson(FB_API + "/find" + q);
   if (!data || !data.id) return [];
+  if (data.title && !titleMatches(clean(data.title), home, away) &&
+      !titleMatches(clean(data.title), away, home)) return [];
   const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
   if (startTs) {
-    const status = statusFor(startTs, null);
+    const status = statusFor(startTs, null, "football");
     if (!status) return [];
     return [fbEntry(home, away, startTs, status, data.id)];
   }
@@ -1844,7 +1873,7 @@ async function collectStreamfree() {
     const key = String(s.stream_key || "").trim();
     if (!key) continue;
     const startTs = typeof s.match_timestamp === "number" ? s.match_timestamp : null;
-    const status = startTs ? statusFor(startTs, null) : "live";
+    const status = startTs ? statusFor(startTs, null, s.category) : "live";
     if (startTs && !status) continue;
     out.push({
       home: t1,
@@ -1872,7 +1901,7 @@ async function collectPpv() {
       if (!teams) continue;
       const startsAt = typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null;
       const endsAt = typeof s.ends_at === "number" && s.ends_at > 0 ? s.ends_at : null;
-      const status = startsAt ? statusFor(startsAt, endsAt) : "live";
+      const status = startsAt ? statusFor(startsAt, endsAt, (g.category || "") + " " + (s.tag || "")) : "live";
       if (startsAt && !status) continue;
       out.push({
         home: teams.home,
@@ -1924,7 +1953,7 @@ async function collectPitsport() {
       String(p.subtitle || "").toUpperCase().startsWith("UHD") ? "UHD" : "HD";
     const startTs = typeof p.sessionStart === "number" ? p.sessionStart : null;
     const status = startTs
-      ? statusFor(startTs, null)
+      ? statusFor(startTs, null, (p.competitionSlug || "") + " " + (p.footer || ""))
       : p.liveState === "live"
         ? "live"
         : "upcoming";
@@ -1983,11 +2012,11 @@ async function collectBintv() {
       const st = String(ev.Status || "").toLowerCase();
       let status = null;
       if (st === "live") {
-        // Listed live but the kickoff was over 3h ago — finished.
-        if (startTs && Math.floor(Date.now() / 1000) >= startTs + 3 * 3600) continue;
+        // Listed live but the past the sport live window — finished.
+        if (startTs && !statusFor(startTs, null, ev.Category)) continue;
         status = "live";
       } else if (startTs) {
-        status = statusFor(startTs, null);
+        status = statusFor(startTs, null, ev.Category);
         if (!status) continue;
       } else {
         status = st === "upcoming" ? "upcoming" : "live";
@@ -2029,7 +2058,7 @@ async function collectDaddy() {
       const now = Math.floor(Date.now() / 1000);
       if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
     }
-    const status = startTs ? statusFor(startTs, null) : "live";
+    const status = startTs ? statusFor(startTs, null, "football") : "live";
     if (startTs && !status) continue;
     const noTime = rawTitle.replace(/\s+\d{1,2}:\d{2}\s*$/, "").trim();
     const afterColon = noTime.includes(":")
@@ -2086,7 +2115,7 @@ async function collectLivetv() {
       const now = Math.floor(Date.now() / 1000);
       if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
     }
-    const status = startTs ? statusFor(startTs, null) : "live";
+    const status = startTs ? statusFor(startTs, null, "football") : "live";
     if (startTs && !status) continue;
     out.push({
       home: teams.home,
@@ -2145,7 +2174,7 @@ async function collectCdnlivetv() {
           sp.length === 2 ? parseUtcDateTime(sp[0], sp[1]) : null;
         const endsAt =
           ep.length === 2 ? parseUtcDateTime(ep[0], ep[1]) : null;
-        const status = startTs ? statusFor(startTs, endsAt) : "live";
+        const status = startTs ? statusFor(startTs, endsAt, cat) : "live";
         if (startTs && !status) continue;
         // Cap at 3 channels per event: an NFL game maps 15+
         // channels (every broadcaster carrying it), and each
@@ -2229,7 +2258,7 @@ async function collectZicotv() {
       typeof e.start_time === "string"
         ? Math.floor(Date.parse(e.start_time) / 1000)
         : null;
-    const status = startTs ? statusFor(startTs, null) : "live";
+    const status = startTs ? statusFor(startTs, null, e.sport_category) : "live";
     if (startTs && !status) continue;
     const kept = [];
     for (const s of Array.isArray(e.sources) ? e.sources : []) {
@@ -2360,6 +2389,25 @@ function hideAdServer(sources) {
   if (!sources.some((s) => DIRECT_KINDS[s.kind])) return sources;
   const kept = sources.filter((s) => !isDaddy(s));
   return kept.length ? kept : sources;
+}
+
+// Same-feed dedupe (6 Dec 2026): a ppv embed and its taifood
+// native twin are the SAME channel feed (Sydney Kings: Server 2
+// native + Server 3 embed, identical picture). Listing both
+// wastes a server slot and the embed form refuses sandboxed
+// iframes. The native entry already carries the embed as its
+// click-time fallback, so drop the ppv twin when the native
+// twin is present.
+function dropSameFeedEmbed(sources) {
+  const nativeSlugs = new Set(
+    sources.filter((s) => s.kind === "taifood").map((s) => String(s.ref || ""))
+  );
+  if (!nativeSlugs.size) return sources;
+  return sources.filter((s) => {
+    if (s.kind !== "ppv") return true;
+    const m = String(s.ref || "").match(/\/embed\/(.+?)\/?(?:[?#].*)?$/);
+    return !(m && nativeSlugs.has(m[1]));
+  });
 }
 
 // Two team names refer to the same team when one normalized form
@@ -2578,7 +2626,7 @@ module.exports = async (req, res) => {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        const sources = hideAdServer(dropDeadHosts(dedupeSources(order), deadHosts));
+        const sources = hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(order), deadHosts)));
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -2589,13 +2637,15 @@ module.exports = async (req, res) => {
     out = { matches: outMatches, fetchedAt: new Date().toISOString() };
   } else {
     const hits = all.filter((e) => {
-      const title = e.home + " vs " + e.away;
-      if (titleMatches(title, home, away)) return true;
-      // Also match on the normalized pair directly (covers
-      // "Deportivo" vs "Deportivo La Coruna" style differences).
+      // Both teams must match as a PAIR (either orientation).
+      // The old filter also accepted a candidate whose short
+      // home name was merely a substring of the query home
+      // (titleHasTeam(eh, e.home)) — "Sydney" alone matched
+      // "Sydney Kings" — letting wrong-match sources through
+      // when the other side happened to share a word.
       return (
-        (norm(e.home) === eh || titleHasTeam(norm(e.home), home) || titleHasTeam(eh, e.home)) &&
-        (norm(e.away) === ea || titleHasTeam(norm(e.away), away) || titleHasTeam(ea, e.away))
+        (namesMatch(e.home, home) && namesMatch(e.away, away)) ||
+        (namesMatch(e.home, away) && namesMatch(e.away, home))
       );
     });
     const ordered = hits
@@ -2608,7 +2658,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: hideAdServer(dropDeadHosts(dedupeSources(ordered), deadHosts)),
+      sources: hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(ordered), deadHosts))),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
