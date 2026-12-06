@@ -1751,8 +1751,20 @@ async function collectTvapp(home, away, listMode) {
   }
   const q =
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
-  const data = await fetchJson(TVAPP_API + "/find" + q);
-  if (!data || !data.id) return [];
+  let data = await fetchJson(TVAPP_API + "/find" + q);
+  if (!data || !data.id) {
+    // /find misses name variants ("rennes" for its own
+    // "Stade Rennais vs Brest") — scan the catalogue with the
+    // variant-aware pair matcher instead of returning nothing.
+    const list = await fetchJson(TVAPP_API + "/matches");
+    const arr = Array.isArray(list) ? list : (list && list.matches) || [];
+    data = arr.find((m) => {
+      const t = splitVs(m.title || "");
+      return t && ((namesMatch(t.home, home) && namesMatch(t.away, away)) ||
+        (namesMatch(t.home, away) && namesMatch(t.away, home)));
+    }) || null;
+    if (!data || !data.id) return [];
+  }
   // Never trust /find blindly (6 Dec 2026): its fuzzy match can
   // return a different fixture's id. The response carries the
   // title — both teams must be in it (either orientation).
