@@ -3224,7 +3224,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   // slow leg stretched builds past 10s and starved rebuilds.
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
-  const LEG_TIMEOUT_MS = 5000;
+  const LEG_TIMEOUT_MS = 4000;
   const add = (tag, fn) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
