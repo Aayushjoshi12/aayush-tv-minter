@@ -605,6 +605,13 @@ function titleHasTeam(titleNorm, team) {
 function titleMatches(title, home, away) {
   const tn = norm(title);
   if (!tn) return false;
+  // Variant-aware pair match first: "Stade Rennais vs Brest"
+  // must verify a "rennes vs brest" query (demonym alias), and
+  // "Sale Sharks vs Exeter Chiefs" a "sal vs exe" query
+  // (3-letter codes) — substring checks miss both.
+  const parts = splitVs(title);
+  if (parts && ((namesMatch(parts.home, home) && namesMatch(parts.away, away)) ||
+      (namesMatch(parts.home, away) && namesMatch(parts.away, home)))) return true;
   return titleHasTeam(tn, home) && titleHasTeam(tn, away);
 }
 
