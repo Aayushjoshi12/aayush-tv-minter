@@ -871,6 +871,47 @@ function statusFor(startTs, endsAt, sportHint) {
   return null;
 }
 
+// Final LIVE gate (6 Dec 2026 tap-test): a match is only listed
+// LIVE when (a) kickoff has actually passed — collectors that
+// trust an upstream "live" flag (bintv/tvapp state) labelled
+// Preston/San Jose LIVE before start, player said starting
+// soon — and (b) at least one source is proven playable: a
+// native/resolvable kind (tvapp/footybite/sf/pit/taifood/ppv/
+// livetv/cdnlivetv/zico/bintv/hls/dash) or a known-good dembed
+// channel (id=60 Sky Sports F1, tap-tested playing). Daddy-only
+// matches (lowercase schedule rows, dembed ids 1,2,3…) served
+// "Not allowed to stream this video. Please use correct embed
+// code" in the user's Chrome on every sampled match (shamakhi,
+// niki volos, batman, arda, radomiak, fakel, st pauli) with no
+// server-side signature to tell dead from live, so they are
+// downgraded to upcoming: future ones show opens-time, past
+// ones drop off the live list (client hides past upcoming).
+// Sources are still returned, so single-match/player manual
+// play is unaffected if a channel does work.
+const PROVEN_KINDS = new Set([
+  "tvapp", "footybite", "sf", "pit", "taifood", "ppv",
+  "livetv", "cdnlivetv", "zico", "bintv", "hls", "dash",
+]);
+const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
+function hasProvenSource(sources) {
+  return (sources || []).some((s) => {
+    if (!s) return false;
+    if (PROVEN_KINDS.has(s.kind)) return true;
+    const m = String(s.ref || "").match(/dembed\.st\/premiumtv\/daddy\.php\?id=(\d+)/);
+    return !!m && KNOWN_GOOD_DEMBED_IDS.has(m[1]);
+  });
+}
+function finalStatus(status, startTs, sources, sportHint) {
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof startTs === "number" && startTs > now) return "upcoming";
+  if (status !== "live") return status;
+  if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
+    return "upcoming"; // past live window: finished, not live
+  }
+  if (!hasProvenSource(sources)) return "upcoming";
+  return "live";
+}
+
 // "2026-11-29" + "21:00" as UTC -> unix seconds (or null).
 function parseUtcDateTime(dateStr, timeStr) {
   const dm = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -2931,6 +2972,7 @@ module.exports = async (req, res) => {
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
         const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
+        m.status = finalStatus(m.status, m.startTs, sources, m.sport || m.league);
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -2972,16 +3014,23 @@ module.exports = async (req, res) => {
     const startTsList = hits
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
+    const singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
+    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
       away,
-      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts)))),
-      startTs: startTsList.length ? Math.min(...startTsList) : null,
-      status: hits.some((e) => e.status === "live")
-        ? "live"
-        : hits.some((e) => e.status === "upcoming")
-          ? "upcoming"
-          : "",
+      sources: singleSources,
+      startTs: singleStartTs,
+      status: finalStatus(
+        hits.some((e) => e.status === "live")
+          ? "live"
+          : hits.some((e) => e.status === "upcoming")
+            ? "upcoming"
+            : "",
+        singleStartTs,
+        singleSources,
+        ""
+      ),
       fetchedAt: new Date().toISOString(),
     };
   }
