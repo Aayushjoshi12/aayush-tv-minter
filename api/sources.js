@@ -1866,20 +1866,28 @@ function espnDates() {
 // so several entries sharing a board share one fetch round.
 // Returns only boards that actually loaded (events array).
 const espnCache = {};
+const espnInFlight = {};
 async function espnBoards(path) {
   const now = Date.now();
   const hit = espnCache[path];
-  if (hit && now - hit.at < 60000) return hit.boards;
-  const boards = await Promise.all(
-    espnDates().map((dt) =>
-      fetchJson(`${ESPN_API}/${path}/scoreboard?dates=${dt}`, 3000).catch(
-        () => null
+  // 30s (was 60s): serve-time FT revalidation must see a
+  // full-time flip within one snapshot TTL, not two.
+  if (hit && now - hit.at < 30000) return hit.boards;
+  if (espnInFlight[path]) return espnInFlight[path];
+  const p = (async () => {
+    const boards = await Promise.all(
+      espnDates().map((dt) =>
+        fetchJson(`${ESPN_API}/${path}/scoreboard?dates=${dt}`, 3000).catch(
+          () => null
+        )
       )
-    )
-  );
-  const ok = boards.filter((b) => b && Array.isArray(b.events));
-  espnCache[path] = { at: now, boards: ok };
-  return ok;
+    );
+    const ok = boards.filter((b) => b && Array.isArray(b.events));
+    espnCache[path] = { at: Date.now(), boards: ok };
+    return ok;
+  })();
+  espnInFlight[path] = p;
+  try { return await p; } finally { delete espnInFlight[path]; }
 }
 
 // Find an ESPN event for home vs away across fetched boards.
@@ -3002,7 +3010,7 @@ function legMemo(tag, result) {
 // Revalidate a snapshot at serve time: recompute every status
 // from kickoff + cap + proven source against the current clock
 // and drop finished rows, however old the snapshot is.
-function revalidateSnapshot(data, listMode, builtAt) {
+async function revalidateSnapshot(data, listMode, builtAt) {
   const now = Date.now();
   const ageSec = Math.max(0, Math.round((now - builtAt) / 1000));
   const stamp = {
@@ -3013,13 +3021,35 @@ function revalidateSnapshot(data, listMode, builtAt) {
     stale: ageSec * 1000 >= CACHE_TTL_MS,
   };
   if (listMode && data && Array.isArray(data.matches)) {
-    const matches = data.matches
-      .map((m) => ({ ...m, status: finalStatus(m.status, m.startTs, m.sources, m.sport || m.league) }))
-      .filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
+    // Status recompute on EVERY serve (6 Dec 2026 stale fix):
+    // cap/proven via finalStatus, plus ESPN FT cross-check for
+    // live rows in known leagues — a snapshot built before FT
+    // must not keep Schalke/Luton LIVE (channel rolled to
+    // Tottenham) just because the rebuild has not landed yet.
+    // Parallel, 1.5s race, fail-open keep on timeout/outage.
+    const matches = (await Promise.all(data.matches.map(async (m) => {
+      let status = finalStatus(m.status, m.startTs, m.sources, m.sport || m.league);
+      if (status === "live") {
+        const v = await Promise.race([
+          verifyMergedLive(m.home, m.away, m.league, m.sport),
+          new Promise((r) => setTimeout(() => r("keep"), 1500)),
+        ]).catch(() => "keep");
+        if (v !== "keep") status = v;
+      }
+      return { ...m, status };
+    }))).filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
     return { ...data, matches, ...stamp };
   }
   if (data && Array.isArray(data.sources)) {
-    return { ...data, status: finalStatus(data.status, data.startTs, data.sources, ""), ...stamp };
+    let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
+    if (status === "live") {
+      const v = await Promise.race([
+        verifyMergedLive(data.home, data.away, data.league, data.sport),
+        new Promise((r) => setTimeout(() => r("keep"), 1500)),
+      ]).catch(() => "keep");
+      if (v !== "keep") status = v;
+    }
+    return { ...data, status, ...stamp };
   }
   return { ...data, ...stamp };
 }
@@ -3102,46 +3132,47 @@ module.exports = async (req, res) => {
   const cacheKey = listMode
     ? "list"
     : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away));
-  // Snapshot serving (6 Dec 2026): fresh <30s, stale-while-
-  // revalidate 30-120s (single-flight background rebuild), inline
-  // rebuild past that; a failed rebuild serves the last snapshot
-  // revalidated (finished still filtered) up to 10 min.
+  // Snapshot serving (6 Dec 2026 stale fix): fresh <30s served
+  // as-is; past 30s rebuild INLINE (single-flight) and serve
+  // the fresh snapshot. The old stale-while-revalidate branch
+  // fired the rebuild after responding — Vercel freezes the
+  // function on response, so the rebuild starved until some
+  // later invocation thawed it: ageSec climbed past 150s,
+  // finished matches stayed LIVE, and different instances
+  // flipped the live count 7<->8. Legs are hard-capped at 5s
+  // in parallel (buildOut), so an inline rebuild is bounded
+  // ~6-8s, inside the client's 15s bulk timeout; a failed
+  // rebuild serves the last snapshot revalidated (cap + FT
+  // filtered) up to 10 min.
   if (!debug) {
     const entry = cacheEntry(cacheKey);
-    if (entry) {
-      const age = Date.now() - entry.ts;
-      if (age < CACHE_TTL_MS) {
-        json(res, 200, revalidateSnapshot(entry.data, listMode, entry.ts));
-        return;
-      }
-      if (age < SNAPSHOT_STALE_MS) {
-        if (!buildsInFlight.has(cacheKey)) {
-          const bp = buildOut(listMode, home, away, false, cacheKey)
-            .then((r) => { cacheSet(cacheKey, r.out); })
-            .catch(() => {})
-            .then(() => { buildsInFlight.delete(cacheKey); });
-          buildsInFlight.set(cacheKey, bp);
-        }
-        json(res, 200, revalidateSnapshot(entry.data, listMode, entry.ts));
-        return;
-      }
+    if (entry && Date.now() - entry.ts < CACHE_TTL_MS) {
+      json(res, 200, await revalidateSnapshot(entry.data, listMode, entry.ts));
+      return;
     }
   }
   let built;
   try {
     if (!debug && buildsInFlight.has(cacheKey)) {
-      await buildsInFlight.get(cacheKey);
+      await buildsInFlight.get(cacheKey).catch(() => {});
       const entry2 = cacheEntry(cacheKey);
-      if (entry2 && Date.now() - entry2.ts < SNAPSHOT_STALE_MS) {
-        json(res, 200, revalidateSnapshot(entry2.data, listMode, entry2.ts));
+      if (entry2 && Date.now() - entry2.ts < CACHE_TTL_MS) {
+        json(res, 200, await revalidateSnapshot(entry2.data, listMode, entry2.ts));
         return;
       }
     }
-    built = await buildOut(listMode, home, away, debug, cacheKey);
+    if (debug) {
+      built = await buildOut(listMode, home, away, debug, cacheKey);
+    } else {
+      const bp = buildOut(listMode, home, away, false, cacheKey)
+        .then((r) => { cacheSet(cacheKey, r.out); return r; });
+      buildsInFlight.set(cacheKey, bp);
+      try { built = await bp; } finally { buildsInFlight.delete(cacheKey); }
+    }
   } catch (e) {
     const entry3 = !debug && cacheEntry(cacheKey);
     if (entry3 && Date.now() - entry3.ts < SNAPSHOT_MAX_MS) {
-      json(res, 200, revalidateSnapshot(entry3.data, listMode, entry3.ts));
+      json(res, 200, await revalidateSnapshot(entry3.data, listMode, entry3.ts));
       return;
     }
     json(res, 502, { error: "Aggregator failed." });
@@ -3149,7 +3180,7 @@ module.exports = async (req, res) => {
   }
   if (!debug) cacheSet(cacheKey, built.out);
   const entryNow = cacheEntry(cacheKey);
-  let payload = revalidateSnapshot(built.out, listMode, entryNow ? entryNow.ts : Date.now());
+  let payload = await revalidateSnapshot(built.out, listMode, entryNow ? entryNow.ts : Date.now());
   if (debug) payload = { ...payload, debug: built.dbg };
   json(res, 200, payload);
 };
@@ -3159,8 +3190,25 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   const jobs = [];
   // Dead-host probes start here and run alongside the
   // collectors (Promise.all below) — no added latency.
-  const healthP = probeEmbedHosts();
-  const add = (tag, fn) => jobs.push(timed(fn()).then((r) => ({ tag, ...r })));
+  // Dead-host probes capped at 2.5s; a slow probe must not
+  // hold the whole build (fail-open: no hosts marked dead).
+  const healthP = Promise.race([
+    probeEmbedHosts().catch(() => new Set()),
+    new Promise((r) => setTimeout(() => r(new Set()), 2500)),
+  ]);
+  // Hard 5s cap per collector leg (6 Dec 2026): collectors chain
+  // sequential fetches (livetv p2p, daddy, zico...), each fetch
+  // individually timed but the leg as a whole unbounded — one
+  // slow leg stretched builds past 10s and starved rebuilds.
+  // A capped leg answers ok:false and legMemo reuses its
+  // last-good answer inside the new snapshot.
+  const LEG_TIMEOUT_MS = 5000;
+  const add = (tag, fn) => jobs.push(Promise.race([
+    timed(fn()),
+    new Promise((r) => setTimeout(
+      () => r({ ok: false, ms: LEG_TIMEOUT_MS, error: "leg timeout" }),
+      LEG_TIMEOUT_MS)),
+  ]).then((r) => ({ tag, ...r })));
   if (listMode) {
     add("tvapp", () => collectTvapp("", "", true));
     add("footybite", () => collectFootybite("", "", true));
@@ -3319,6 +3367,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
     out = {
       home,
       away,
+      league: (hits.find((e) => e.league) || {}).league || "",
+      sport: (hits.find((e) => e.sport) || {}).sport || "",
       sources: singleSources,
       startTs: singleStartTs,
       status: await (async () => {
