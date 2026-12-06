@@ -282,10 +282,13 @@ function isDeadPage(status, body, finalUrl) {
   const text = raw.length > 400000 ? raw.slice(0, 200000) + raw.slice(-200000) : raw;
   // Demembed player shell without a playable SRC/CHAL/TSITE set
   // (null/empty globals) can never start: dead.
-  if (/dembed|premiumtv\/daddy/.test(String(finalUrl || "")) || /const CHANNEL = "premium\d+"/.test(text)) {
-    if (!/const SRC = "https?:\/\/[^"]+\/premium\d+\/index\.m3u8"/.test(text)) return true;
-    if (!/const CHAL = \{"n":"[0-9a-f]+"/.test(text)) return true;
-    if (!/const TSITE = "[^"]+"/.test(text)) return true;
+  // Only when the dembed shell itself served (CHANNEL global
+  // present): a datacentre block/challenge page without the
+  // shell fails OPEN — browsers may still get the real player.
+  if (/const CHANNEL = "premium\d+"/.test(text)) {
+    if (/const SRC = (null|"")/.test(text)) return true;
+    if (/const CHAL = (null|\{\})/.test(text)) return true;
+    if (/const TSITE = (null|"")/.test(text)) return true;
   }
   // ZicoTV player refusal (Fenerbahce, 6 Dec 2026): the page
   // shell loads 200 with the match title, but every stream URL
