@@ -527,11 +527,33 @@ async function checkPlayable(epUrl) {
       const linkRe = new RegExp(
         'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
       );
-      const catHtml = await get404(DESISERIALS_WATCH + "/category/" + variant + "/");
-      if (catHtml && linkRe.test(catHtml)) return "vkspeed";
       const q = encodeURIComponent(variant.replace(/-/g, " "));
-      const searchHtml = await get404(DESISERIALS_WATCH + "/?s=" + q);
-      if (searchHtml && linkRe.test(searchHtml)) return "vkspeed";
+      let epLink = null;
+      for (const u of [
+        DESISERIALS_WATCH + "/category/" + variant + "/",
+        DESISERIALS_WATCH + "/?s=" + q,
+      ]) {
+        const html = await get404(u);
+        const lm = html && html.match(linkRe);
+        if (lm) { epLink = lm[1].replace(/&amp;/g, "&"); break; }
+      }
+      if (epLink) {
+        // Link existence is not enough here: older episodes' players
+        // migrated to sibling hosts whose files are dead (no_video),
+        // while working episodes embed vkspeed.com directly
+        // (6 Dec audit: 10 newest episodes checked playable but
+        // could not resolve). Verify the live embed pattern.
+        const epHtml = await get404(epLink);
+        const emb = epHtml && epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
+        if (emb) {
+          // Dead files serve a shell with no packed player setup;
+          // working embeds carry it. Verify before listing.
+          const embHtml = await get404("https://vkspeed.com/embed-" + emb[1] + ".html");
+          if (embHtml && embHtml.includes("eval(function(p,a,c,k,e,d)")) {
+            return "vkspeed";
+          }
+        }
+      }
     }
   } catch (_) { inconclusive = true; }
   if (inconclusive) return "unknown";
