@@ -625,7 +625,7 @@ async function topGames(base) {
   const perSport = {};
   const picked = [];
   for (const g of liveGames) {
-    if (g.status !== "live") continue;
+    if (g.status !== "live" && g.status !== "HT") continue;
     const key =
       g.sportId != null
         ? String(g.sportId)
@@ -636,7 +636,7 @@ async function topGames(base) {
   }
   const out = [];
   const seen = new Set();
-  for (const g of [...picked, ...featGames.filter(g=>g && (g.status==="live"||g.status==="HT"||g.status==="1H"||g.status==="2H"))]) {
+  for (const g of [...picked, ...featGames.filter(g=>g && (g.status==="live"||g.status==="HT"))]) {
     if (!g || seen.has(g.id)) continue;
     seen.add(g.id);
     out.push(g);
@@ -1497,6 +1497,9 @@ function debugAllowed(req) {
   return diff === 0;
 }
 
+// Last-good payloads per mode/query on this warm instance.
+const LAST_GOOD = new Map();
+
 // --- handler -------------------------------------------------------
 
 export default async function handler(req, res) {
@@ -1526,75 +1529,79 @@ export default async function handler(req, res) {
   const scoreboard = mode === "scoreboard";
   const search = mode === "search";
   const raw = mode === "raw";
-  const tried = [];
-  let lastError = "";
-  for (const base of MIRRORS) {
-    tried.push(base);
-    try {
-      if (raw) {
-        const r = await rawLive(base);
-        json(res, 200, {
-          source: "1xbet",
-          league: "Raw",
-          mirror: base,
-          fetchedAt: new Date().toISOString(),
-          games1x2: r.games1x2,
-          top: r.top,
-        });
-        return;
-      }
-      if (search) {
-        const dbg = debug ? { line: [], stages: {} } : null;
-        const r = await searchGames(base, (req.query && req.query.q) || "", dbg);
-        const out = {
-          source: "1xbet",
-          league: "Search",
-          mirror: base,
-          fetchedAt: new Date().toISOString(),
-          games: r.games,
-          detail: r.detail,
-          q: (req.query && req.query.q) || "",
-        };
-        if (debug) {
-          out.tried = tried;
-          out.lineDebug = dbg.line;
-          out.stages = dbg.stages;
-        }
-        json(res, 200, out);
-        return;
-      }
-      const result = featured
-        ? { games: await topGames(base), usedOfficial: false }
-        : await nplGames(base);
-      const games = result.games;
-      const out = {
-        source: result.usedOfficial ? "1xbet+npl" : "1xbet",
-        league: featured ? "featured" : "Nepal Premier League",
-        mirror: base,
+  const cacheKey = mode + "|" + String((req.query && req.query.q) || "").toLowerCase();
+  async function attempt(base) {
+    if (raw) {
+      const r = await rawLive(base);
+      return {
+        source: "1xbet", league: "Raw", mirror: base,
         fetchedAt: new Date().toISOString(),
-        games: games.slice(0, MAX_GAMES),
+        games1x2: r.games1x2, top: r.top,
       };
-      if (scoreboard) {
-        // Scoreboard section: NPL + UEFA side by side. UEFA must
-        // never break the NPL half, so it is fetched separately.
-        let uefa = [];
-        try {
-          uefa = await uefaGames(base);
-        } catch (e) {
-          uefa = [];
-        }
-        out.npl = out.games;
-        out.uefa = uefa;
-        out.league = "Scoreboard";
-      }
-      if (debug) out.tried = tried;
-      json(res, 200, out);
-      return;
-    } catch (e) {
-      lastError = String((e && e.message) || e);
     }
+    if (search) {
+      const dbg = debug ? { line: [], stages: {} } : null;
+      const r = await searchGames(base, (req.query && req.query.q) || "", dbg);
+      const out = {
+        source: "1xbet", league: "Search", mirror: base,
+        fetchedAt: new Date().toISOString(),
+        games: r.games, detail: r.detail,
+        q: (req.query && req.query.q) || "",
+      };
+      if (debug) { out.tried = MIRRORS.slice(); out.lineDebug = dbg.line; out.stages = dbg.stages; }
+      return out;
+    }
+    const result = featured
+      ? { games: await topGames(base), usedOfficial: false }
+      : await nplGames(base);
+    const out = {
+      source: result.usedOfficial ? "1xbet+npl" : "1xbet",
+      league: featured ? "featured" : "Nepal Premier League",
+      mirror: base, fetchedAt: new Date().toISOString(),
+      games: result.games.slice(0, MAX_GAMES),
+    };
+    if (scoreboard) {
+      let uefa = [];
+      try { uefa = await uefaGames(base); } catch (e) { uefa = []; }
+      out.npl = out.games; out.uefa = uefa; out.league = "Scoreboard";
+    }
+    if (debug) out.tried = MIRRORS.slice();
+    return out;
   }
-
+  let lastError = "";
+  try {
+    // Featured/search race both mirrors: sequential mirrors each
+    // with 5s legs ate the client's whole 8s budget when the
+    // first mirror hung, so a healthy second mirror never got
+    // used and scores showed unavailable (6 Dec 2026).
+    let out;
+    if (featured || search) {
+      out = await Promise.any(MIRRORS.map((base) => attempt(base)));
+    } else {
+      let err = null;
+      for (const base of MIRRORS) {
+        try { out = await attempt(base); err = null; break; }
+        catch (e) { err = e; }
+      }
+      if (err) throw err;
+    }
+    if (!raw) LAST_GOOD.set(cacheKey, { at: Date.now(), out });
+    json(res, 200, out);
+    return;
+  } catch (e) {
+    lastError = String((e && e.message) || e);
+    const errs = e && Array.isArray(e.errors) ? e.errors : [];
+    if (errs.length) lastError = errs.map((x) => String((x && x.message) || x)).join("; ");
+  }
+  // Last-good stale serving: a warm instance that answered
+  // recently returns that payload marked stale with its ORIGINAL
+  // fetchedAt, instead of a 502 that blanks scores/clocks. The
+  // client labels it stale and keeps ticking clocks locally.
+  const stale = LAST_GOOD.get(cacheKey);
+  if (!raw && stale && Date.now() - stale.at < 30 * 60 * 1000) {
+    json(res, 200, { ...stale.out, stale: true, error: undefined });
+    return;
+  }
   const out = {
     source: "1xbet",
     league: featured ? "featured" : search ? "Search" : raw ? "Raw" : "Nepal Premier League",
@@ -1604,6 +1611,6 @@ export default async function handler(req, res) {
     error: "1xbet unreachable from this server",
     detail: lastError,
   };
-  if (debug) out.tried = tried;
+  if (debug) out.tried = MIRRORS.slice();
   json(res, 502, out);
 }

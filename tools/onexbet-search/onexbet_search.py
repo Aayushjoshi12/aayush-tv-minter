@@ -783,6 +783,80 @@ async def health():
     return {"ok": True, "service": "onexbet-search"}
 
 
+@app.get("/featured")
+async def featured():
+    """Top live games (same shape as Vercel ?mode=featured).
+
+    The site races this VM leg against the Vercel leg: whichever
+    egress the mirror answers first supplies scores/clocks, so
+    one blocked route no longer means "scores unavailable".
+    Cached 5s; last good served stale (original fetchedAt)
+    while the mirror is down."""
+    key = "featured"
+    cached = _cache_get(key, 5)
+    if cached is not None:
+        return cached
+    async with httpx.AsyncClient(trust_env=False) as client:
+        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
+            live_data, feat_data = await asyncio.gather(
+                _safe_fetch(client, base,
+                    "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
+                    "/en/live/football"),
+                _safe_fetch(client, base,
+                    "/service-api/main-live-feed/v3/topGamesByStat?" + TOP_PARAMS,
+                    "/en/live/football"),
+            )
+            if not isinstance(live_data, list) and not isinstance(feat_data, list):
+                continue
+            games = []
+            if isinstance(live_data, list):
+                games.extend(x for x in (normalize_featured(g) for g in live_data) if x)
+            if isinstance(feat_data, list):
+                for g in feat_data:
+                    fg = normalize_featured(g)
+                    if fg and not any(x["id"] == fg["id"] for x in games):
+                        games.append(fg)
+            live = [g for g in games if g.get("status") in ("live", "HT")]
+            per_sport = {}
+            picked = []
+            for g in live:
+                k = str(g.get("sportId") if g.get("sportId") is not None else g.get("sport") or "other")
+                per_sport[k] = per_sport.get(k, 0) + 1
+                if per_sport[k] <= 2:
+                    picked.append(g)
+                if len(picked) >= 12:
+                    break
+            out = []
+            seen = set()
+            for g in picked + live:
+                if g["id"] in seen:
+                    continue
+                seen.add(g["id"])
+                out.append(g)
+                if len(out) >= 12:
+                    break
+            payload = {
+                "source": "1xbet",
+                "league": "featured",
+                "mirror": base,
+                "fetchedAt": datetime.now(timezone.utc).isoformat(),
+                "games": out,
+            }
+            _cache_put(key, payload)
+            return payload
+    stale = _cache_stale(key)
+    if stale is not None:
+        return {**stale, "stale": True}
+    return JSONResponse(
+        status_code=502,
+        content={
+            "source": "1xbet", "league": "featured", "mirror": None,
+            "fetchedAt": datetime.now(timezone.utc).isoformat(),
+            "games": [], "error": "1xbet unreachable from this server",
+        },
+    )
+
+
 @app.get("/upcoming")
 async def upcoming():
     """All upcoming fixtures for the known leagues (the same line leg

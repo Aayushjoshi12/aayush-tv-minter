@@ -863,7 +863,7 @@ const LIVE_CAP_SEC = [
   [/basketball|nba|nbl/i, 2.5 * 3600],
   [/american[- ]football|nfl|ncaa football/i, 3.75 * 3600],
   [/hockey|nhl/i, 3 * 3600],
-  [/football|soccer|laliga|premier|serie|bundesliga|ligue/i, 2.75 * 3600],
+  [/football|soccer|laliga|premier|serie|bundesliga|ligue/i, 2.5 * 3600],
 ];
 function liveCapSec(sportHint) {
   const h = String(sportHint || "");
@@ -898,15 +898,31 @@ function statusFor(startTs, endsAt, sportHint) {
 // ones drop off the live list (client hides past upcoming).
 // Sources are still returned, so single-match/player manual
 // play is unaffected if a channel does work.
+// Event-specific kinds only. Channel-feed natives
+// (livetv/cdnlivetv/zico/bintv/fly) and Daddy channel embeds
+// can roll to the next programme, so they never make a match
+// LIVE by themselves (Everton/Newcastle/Troyes wrong matches,
+// 6 Dec 2026). They are dropped when an event source exists;
+// channel-only past kickoff is finished, not "upcoming".
 const PROVEN_KINDS = new Set([
-  "tvapp", "footybite", "sf", "pit", "taifood", "ppv",
-  "livetv", "cdnlivetv", "zico", "bintv", "hls", "dash",
+  "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
+function isDirectPlayerEmbed(src) {
+  if (!src || src.kind !== "iframe") return false;
+  try {
+    const u = new URL(String(src.ref || ""));
+    const h = u.hostname.toLowerCase();
+    return ((/(^|\.)youtube(-nocookie)?\.com$/.test(h) && /^\/embed\//.test(u.pathname)) ||
+      h === "player.vimeo.com" || h === "player.twitch.tv" ||
+      (/(^|\.)dailymotion\.com$/.test(h) && /^\/embed/.test(u.pathname)));
+  } catch (e) { return false; }
+}
 function hasProvenSource(sources) {
   return (sources || []).some((s) => {
     if (!s) return false;
     if (PROVEN_KINDS.has(s.kind)) return true;
+    if (isDirectPlayerEmbed(s)) return true;
     const m = String(s.ref || "").match(/dembed\.st\/premiumtv\/daddy\.php\?id=(\d+)/);
     return !!m && KNOWN_GOOD_DEMBED_IDS.has(m[1]);
   });
@@ -914,11 +930,19 @@ function hasProvenSource(sources) {
 function finalStatus(status, startTs, sources, sportHint) {
   const now = Math.floor(Date.now() / 1000);
   if (typeof startTs === "number" && startTs > now) return "upcoming";
-  if (status !== "live") return status;
-  if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
-    return "upcoming"; // past live window: finished, not live
+  if (status === "finished" || status === "FT") return "finished";
+  if (status !== "live") {
+    // A past-kickoff "upcoming" row is a concluded fixture whose
+    // channel has rolled on; never resurrect it as playable.
+    if (status === "upcoming" && typeof startTs === "number" && startTs && startTs <= now) return "finished";
+    return status;
   }
-  if (!hasProvenSource(sources)) return "upcoming";
+  if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
+    return "finished"; // past live window
+  }
+  if (!hasProvenSource(sources)) {
+    return (typeof startTs === "number" && startTs && startTs <= now) ? "finished" : "upcoming";
+  }
   return "live";
 }
 
@@ -953,7 +977,7 @@ async function sfStreamStarted(key) {
 async function gateSfOnlyLive(status, sources) {
   if (status !== "live") return status;
   const proven = (sources || []).filter(
-    (x) => x && PROVEN_KINDS.has(x.kind) && x.kind !== "sf");
+    (x) => x && ((PROVEN_KINDS.has(x.kind) && x.kind !== "sf") || isDirectPlayerEmbed(x)));
   if (proven.length) return status;
   const sf = (sources || []).filter((x) => x && x.kind === "sf");
   if (!sf.length) return status;
@@ -1950,7 +1974,7 @@ function tvappEspnPaths(category, tagLeague) {
     const fb = TVAPP_COLLEGE_FALLBACK[pro];
     return fb ? [pro, fb] : [pro];
   }
-  if (cat === "football") {
+  if (cat === "football" || cat === "soccer") {
     const tag = String(tagLeague || "").toLowerCase();
     const names = Object.keys(TVAPP_SOCCER_LEAGUE_TO_ESPN).sort(
       (a, b) => b.length - a.length
@@ -1989,6 +2013,41 @@ async function verifyTvapp(home, away, category, tagLeague) {
   return "keep"; // not found on any tried board — fail open
 }
 
+const LEAGUE_TO_ESPN = [
+  [/premier league/i, "soccer/eng.1"],
+  [/laliga|la liga/i, "soccer/esp.1"],
+  [/serie a/i, "soccer/ita.1"],
+  [/bundesliga/i, "soccer/ger.1"],
+  [/ligue 1/i, "soccer/fra.1"],
+  [/eredivisie/i, "soccer/ned.1"],
+  [/primeira/i, "soccer/por.1"],
+  [/champions league/i, "soccer/uefa.champions"],
+  [/europa league/i, "soccer/uefa.europa"],
+  [/fa cup/i, "soccer/eng.fa"],
+  [/mls/i, "soccer/usa.1"],
+];
+// Full-time cross-check for a merged LIVE football match in a
+// known league, whatever collector supplied the source. Event
+// feeds roll to the next programme after FT (concluded
+// Everton/Newcastle/Troyes still listed live, 6 Dec 2026), and
+// the 2.5h cap alone cannot catch a match that ended at ~2h.
+// Fail-open when ESPN is unreachable or cannot find the fixture
+// (name variants); only a positive post/pre state changes it.
+async function verifyMergedLive(home, away, league, sport) {
+  const hint = String(league || "") + " " + String(sport || "");
+  const hit = LEAGUE_TO_ESPN.find(([re]) => re.test(hint));
+  if (!hit) return "keep";
+  const boards = await espnBoards(hit[1]);
+  if (!boards.length) return "keep";
+  const ev = espnFindEvent(boards, home, away);
+  if (!ev) return "keep";
+  const state = ((ev.status || {}).type || {}).state || "";
+  if (state === "post") return "finished";
+  if (state === "pre") return "upcoming";
+  if (state === "in") return "live";
+  return "keep";
+}
+
 function fbEntry(home, away, startTs, status, id) {
   return {
     home,
@@ -2023,9 +2082,12 @@ async function collectFootybite(home, away, listMode) {
       if (!teams) continue;
       const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
       if (startTs) {
-        // A dated entry is honoured by its kickoff window.
+        // A dated entry is honoured by its kickoff window, but a
+        // live one still needs the ESPN FT guard: the feed is a
+        // rolling channel after full-time.
         const status = statusFor(startTs, null, "football");
-        if (status) dated.push({ ...teams, startTs, status, id: m.id });
+        if (status === "live") dateless.push({ ...teams, title: m.title || "", id: m.id, startTs });
+        else if (status) dated.push({ ...teams, startTs, status, id: m.id });
         continue;
       }
       // No kickoff time: the homepage goes stale (it kept
@@ -2041,8 +2103,8 @@ async function collectFootybite(home, away, listMode) {
     verified.forEach((v, i) => {
       if (v === null) return; // finished / not a real near-term fixture
       const e = dateless[i];
-      if (v === "keep") out.push(fbEntry(e.home, e.away, null, "live", e.id));
-      else out.push(fbEntry(e.home, e.away, v.startTs, v.status, e.id));
+      if (v === "keep") out.push(fbEntry(e.home, e.away, e.startTs || null, "live", e.id));
+      else out.push(fbEntry(e.home, e.away, v.startTs || e.startTs || null, v.status, e.id));
     });
     return out;
   }
@@ -2056,7 +2118,11 @@ async function collectFootybite(home, away, listMode) {
   if (startTs) {
     const status = statusFor(startTs, null, "football");
     if (!status) return [];
-    return [fbEntry(home, away, startTs, status, data.id)];
+    if (status !== "live") return [fbEntry(home, away, startTs, status, data.id)];
+    const v = await verifyFootybite(home, away, data.title || "");
+    if (v === null) return [];
+    if (v === "keep") return [fbEntry(home, away, startTs, "live", data.id)];
+    return [fbEntry(home, away, v.startTs || startTs, v.status, data.id)];
   }
   // Dateless single match: same ESPN guard as list mode.
   const v = await verifyFootybite(home, away, data.title || "");
@@ -2618,11 +2684,8 @@ function dedupeSources(list) {
 // match's ONLY source it is kept — a stream with ads beats no
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
-  tvapp: true, // native HLS via the TVApp minter
-  footybite: true, // native HLS via the Footybite minter
-  sf: true, // resolves to a signed .m3u8 at click time
-  pit: true, // resolves to a direct HLS URL at click time
-  taifood: true, // resolves to an Uppcoder-proxied native 1080p .m3u8 at click time
+  tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
+  ppv: true, hls: true, dash: true,
 };
 
 function isDaddy(src) {
@@ -2672,7 +2735,7 @@ function dropChannelFeeds(sources) {
 }
 
 function hideAdServer(sources) {
-  if (sources.some((s) => DIRECT_KINDS[s.kind])) {
+  if (sources.some((s) => DIRECT_KINDS[s.kind] || isDirectPlayerEmbed(s))) {
     const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
     if (kept.length) return kept;
   }
@@ -3095,13 +3158,17 @@ module.exports = async (req, res) => {
         const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
         m.status = await gateSfOnlyLive(
           finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
+        if (m.status === "live") {
+          const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
+          if (v !== "keep") m.status = v;
+        }
         delete m._rank;
         delete m._nh;
         delete m._na;
         delete m._ms;
         return { ...m, sources };
       })))
-      .filter((m) => m.sources.length > 0)
+      .filter((m) => m.sources.length > 0 && m.status !== "finished")
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
     out = { matches: outMatches, fetchedAt: new Date().toISOString() };
   } else {
@@ -3143,16 +3210,25 @@ module.exports = async (req, res) => {
       away,
       sources: singleSources,
       startTs: singleStartTs,
-      status: await gateSfOnlyLive(finalStatus(
-        hits.some((e) => e.status === "live")
-          ? "live"
-          : hits.some((e) => e.status === "upcoming")
-            ? "upcoming"
-            : "",
-        singleStartTs,
-        singleSources,
-        ""
-      ), singleSources),
+      status: await (async () => {
+        let st = await gateSfOnlyLive(finalStatus(
+          hits.some((e) => e.status === "live")
+            ? "live"
+            : hits.some((e) => e.status === "upcoming")
+              ? "upcoming"
+              : "",
+          singleStartTs,
+          singleSources,
+          hits.map((e) => (e.league || "") + " " + (e.sport || "")).join(" ")
+        ), singleSources);
+        if (st === "live") {
+          const v = await verifyMergedLive(home, away,
+            hits.map((e) => e.league || "").join(" "),
+            hits.map((e) => e.sport || "").join(" "));
+          if (v !== "keep") st = v;
+        }
+        return st;
+      })(),
       fetchedAt: new Date().toISOString(),
     };
   }
