@@ -261,7 +261,15 @@ const DEAD_PAGE_RE = /not allowed to stream|contact admin|domain (has )?expired|
 function isDeadPage(status, body, finalUrl) {
   if (status === 404 || status === 410) return true;
   if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
-  return DEAD_PAGE_RE.test(String(body || "").slice(0, 200000));
+  const text = String(body || "").slice(0, 200000);
+  // ZicoTV player refusal (Fenerbahce, 6 Dec 2026): the page
+  // shell loads 200 with the match title, but every stream URL
+  // is null (ZT_SOURCES all "url":null, ZT_STREAM_URL null) and
+  // "Not allowed to stream" is rendered client-side only — the
+  // text probe above can never see it. Null sources = dead.
+  const zt = text.match(/ZT_SOURCES\s*=\s*(\[[^\]]*\])/);
+  if (zt && !/"url"\s*:\s*"https?:/.test(zt[1])) return true;
+  return DEAD_PAGE_RE.test(text);
 }
 const HOST_HEALTH_TTL_MS = 5 * 60 * 1000;
 const HOST_PROBE_MS = 2500;
@@ -2440,8 +2448,8 @@ function rankKey(src) {
 
 function stripInternal(list) {
   return list.map((s) => {
-    if (!s || (!s._rankOverride && !s._keepAdServer)) return s;
-    const { _rankOverride, _keepAdServer, ...rest } = s;
+    if (!s || (!s._rankOverride && !s._keepAdServer && !s._keepChannel)) return s;
+    const { _rankOverride, _keepAdServer, _keepChannel, ...rest } = s;
     return rest;
   });
 }
@@ -2472,10 +2480,6 @@ const DIRECT_KINDS = {
   footybite: true, // native HLS via the Footybite minter
   sf: true, // resolves to a signed .m3u8 at click time
   pit: true, // resolves to a direct HLS URL at click time
-  bintv: true, // resolves to direct DASH/HLS at click time
-  livetv: true, // resolves to a direct .m3u8 at click time (tvope)
-  cdnlivetv: true, // resolves to a native 720p .m3u8 at click time
-  zico: true, // resolves to a browser-minted .m3u8 at click time
   taifood: true, // resolves to an Uppcoder-proxied native 1080p .m3u8 at click time
 };
 
@@ -2486,6 +2490,43 @@ function isDaddy(src) {
     (String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0 ||
       String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0)
   );
+}
+
+// --- Match-specific gate (6 Dec 2026, systemic wrong matches) --
+// Channel-feed sources caused wrong matches repeatedly: livetv
+// native channel (Bacau wrong Romanian feed, Erzurumspor played
+// CAI vs YNG), cdnlivetv channel, zico "own"/manual channel
+// players (Fenerbahce refusal, Movistar channel on 8 events),
+// bintv channel iframe, channel-slug embeds (tntsports1-uk,
+// dlhd stream-N, streamic dazn1...). A collector mapping a
+// channel to an event title is NOT programme proof — the
+// channel rolls to the next programme. Live listing/watch now
+// keeps only match-specific verified sources: tvapp/footybite
+// both-team find, sf event, pit event, ppv/taifood event slug
+// (sport/date/teams), daddy event-title listing, direct player
+// embeds (YouTube etc.), and the motorsport Sky F1 channel
+// exception (schedule-proven, _keepChannel). Honest smaller
+// live count over wrong match.
+function isChannelFeed(src) {
+  if (!src || src._keepChannel) return false;
+  if (["livetv", "cdnlivetv", "zico", "bintv", "fly"].includes(src.kind)) return true;
+  if (src.kind === "ppv" || src.kind === "taifood") {
+    const slug = String(src.ref || "").replace(/^https?:\/\/[^/]+\/embed\//, "");
+    // Event slug carries a date (nfl/2026-12-06/det-atl) or a
+    // dated session path (f1/2026/united-arab-emirates/race);
+    // a bare channel slug does not.
+    return !(/\d{4}-\d{2}-\d{2}/.test(slug) || /^f1\/\d{4}\//.test(slug));
+  }
+  if (src.kind === "iframe") {
+    const ref = String(src.ref || "");
+    if (isDaddy(src)) return false; // daddy event-title listing
+    if (/youtube(-nocookie)?\.com\/embed\/|player\.vimeo\.com|player\.twitch\.tv|dailymotion\.com\/embed/.test(ref)) return false;
+    return true; // every other iframe is a channel-slug embed
+  }
+  return false;
+}
+function dropChannelFeeds(sources) {
+  return sources.filter((s) => !isChannelFeed(s));
 }
 
 function hideAdServer(sources) {
@@ -2624,12 +2665,14 @@ function motorsportChannelSources(info) {
       quality: "HD",
       _rankOverride: 6.5,
       _keepAdServer: true,
+      _keepChannel: true, // schedule-proven F1/F2 session channel
     },
     {
       kind: "cdnlivetv",
       ref: name + "||",
       quality: "720p",
       iframe: CDNLIVE_PLAYER + encodeURIComponent(name) + "&code=&user=cdnlivetv&plan=free",
+      _keepChannel: true,
     },
   ];
 }
@@ -2849,7 +2892,7 @@ module.exports = async (req, res) => {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(order), deadHosts))));
+        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)), deadHosts))));
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -2894,7 +2937,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dedupeSources(ordered)), deadHosts)))),
+      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts)))),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
