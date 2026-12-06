@@ -83,6 +83,57 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
+
+  // Premium wrapper + native mint (6 Dec 2026, Eurosport ads):
+  // matchora.st/cdnlivetv.tv detect ANY ancestor sandbox (PDF-plugin
+  // test / document.domain throw), so a sandboxed outer iframe can
+  // never play them. Wrapper: fresh Vercel parent, inner iframe with
+  // NO sandbox attribute, 3-click shield + blur re-arm inside, plus
+  // the site's own outer shield = ad overlay clicks absorbed twice.
+  // Usage: /api/stream?pmwrap=<url-encoded matchora/cdnlivetv embed>
+  if (req.query.pmwrap) {
+    let target = "";
+    try {
+      const t = new URL(String(req.query.pmwrap));
+      if (t.protocol==="https:" && !t.username && !t.password && !t.port &&
+          ((t.hostname==="matchora.st" && t.pathname.startsWith("/embed/channel/")) ||
+           (t.hostname==="cdnlivetv.tv" && t.pathname.startsWith("/api/v1/channels/player")))) target = t.href;
+    } catch { /* bad url below */ }
+    if (!target) return res.status(400).json({ error: "bad pmwrap param" });
+    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe src=\"" + esc + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+      + "<script>var s=document.getElementById('s'),n=0,rearmed=false;"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();n++;if(n>=3){s.style.display='none';}});"
+      + "window.addEventListener('blur',function(){if(rearmed||n<3)return;rearmed=true;setTimeout(function(){n=2;s.style.display='block';},1200);});"
+      + "</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send(html);
+  }
+  // Native mint: matchora embed page carries a pass (var PP); its
+  // /api/play/<id>?pp= returns a signed HLS URL (ready=false +
+  // reason=capacity when the channel is busy/not started). Mint
+  // server-side so the site can play native (zero ads) when ready;
+  // token may be IP-bound, so the site falls back to the wrapped
+  // embed on any native error. Usage: /api/stream?pmnative=<id>
+  if (req.query.pmnative) {
+    const ch = String(req.query.pmnative);
+    if (!/^\d{1,12}$/.test(ch)) return res.status(400).json({ error: "bad pmnative param" });
+    const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36" };
+    try {
+      const page = await (await fetch("https://matchora.st/embed/channel/" + ch,
+        { headers: { ...H, Referer: "https://balenshah.tech/channels.html" } })).text();
+      const m = page.match(/var PP="([^"_][^"]*)"/);
+      if (!m) return res.status(502).json({ error: "no pass" });
+      const d = await (await fetch("https://matchora.st/api/play/" + ch + "?pp=" + encodeURIComponent(m[1]),
+        { headers: { ...H, Referer: "https://matchora.st/embed/channel/" + ch, Accept: "application/json" } })).json();
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).json({ ready: !!d.ready, reason: d.reason || null,
+        url: d.ready && typeof d.url === "string" && d.url.startsWith("https://") ? d.url : null });
+    } catch { return res.status(502).json({ error: "mint failed" }); }
+  }
   const id = req.query.id;
   if (!id || !/^\d+$/.test(id)) {
     return res.status(400).json({ error: "Invalid id" });
