@@ -1325,6 +1325,17 @@ async function resolveLivetv(ref) {
         // a YouTube embed, which means iframe only.
         const webHtml = await gowmP;
         if (webHtml) {
+          // YouTube event: extract the direct player instead of
+          // returning the gowm wrapper (6 Dec 2026). The wrapper
+          // carries its own ad overlay that intercepts the play
+          // tap and opens casino tabs even after our click shield
+          // absorbs the first click — proven in the user's Chrome
+          // (Champasak: tap1 shield, tap2 Stake tab, tap3 played).
+          // The direct youtube-nocookie embed has no such overlay
+          // and the player adds muted-autoplay params for it.
+          const ytM = webHtml.match(/youtube(?:-nocookie)?\.com\/(?:embed|live)\/([A-Za-z0-9_-]{6,20})/) ||
+            webHtml.match(/t(?:=|%3D)youtube(?:&|%26)c(?:=|%3D)([A-Za-z0-9_-]{6,20})/);
+          if (ytM) return { kind: "iframe", url: "https://www.youtube-nocookie.com/embed/" + ytM[1] };
           if (/youtube\.com\/embed\//.test(webHtml)) return { kind: "iframe", url: gowmUrl };
           const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
           if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
