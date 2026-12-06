@@ -2306,6 +2306,21 @@ async function collectZicotv() {
   // as the RAVEN/Eventos filter.
   const data = await fetchJson(ZICO_API);
   const arr = Array.isArray(data && data.data) ? data.data : [];
+  // Wrong-match guard (6 Dec 2026): an "own" source is a 24/7
+  // channel (channel_id), not a per-match feed. Channel 19
+  // (Movistar Deportes) was attached to 8 concurrent live events
+  // and channel 36 to 3 — one channel cannot carry them all, and
+  // Erzurumspor vs Kocaelispor played a different match. Count
+  // concurrent attachments; a reused channel is dropped unless
+  // its name proves this match (both teams named).
+  const ownChannelUse = new Map();
+  for (const e of arr) {
+    if (!e || ["finished","postponed","cancelled"].includes(String(e.status||"").toLowerCase())) continue;
+    for (const src of Array.isArray(e.sources) ? e.sources : []) {
+      if (src && src.source === "own" && src.channel_id != null)
+        ownChannelUse.set(src.channel_id, (ownChannelUse.get(src.channel_id)||0)+1);
+    }
+  }
   const out = [];
   const BLOCKED = [
     "google.com",
@@ -2349,6 +2364,10 @@ async function collectZicotv() {
       // across unrelated events. Drop them — a wrong feed is
       // worse than no server.
       if (/raven/i.test(nm) || /eventos/i.test(nm)) continue;
+      if (s.source === "own" && s.channel_id != null &&
+          (ownChannelUse.get(s.channel_id)||0) > 1 &&
+          !(titleHasTeam(norm(nm), home) && titleHasTeam(norm(nm), away)))
+        continue; // reused 24/7 channel, programme unproven
       const q = /UHD/i.test(nm)
         ? "UHD"
         : /FHD/i.test(nm)
@@ -2358,7 +2377,12 @@ async function collectZicotv() {
             : /SD/i.test(nm)
               ? "SD"
               : "";
-      kept.push({ url, q });
+      // Channel-slug embeds (exmxbxe/embed/tntsports1-uk,
+      // dlhd stream-N, streamic .../dazn1.php) are 24/7 channel
+      // feeds: programme can roll to another match. Rank below
+      // match-specific embeds (10), above ad-overlay dembed (12).
+      const channelSlug = /exmxbxe\.cfd\/embed\/|dlhd\.st\/stream\/stream-\d+|streamic\.st\/|xyzstreams\.st\/embed\?|lovecdn\.ru\//.test(url);
+      kept.push({ url, q, rank: channelSlug ? 11 : undefined });
     }
     const rankQ = (q) =>
       q === "UHD" ? 0 : q === "FHD" ? 1 : q === "HD" ? 2 : 3;
@@ -2379,7 +2403,7 @@ async function collectZicotv() {
         status,
         src: zm
           ? { kind: "zico", ref: zm[1], quality: k.q, iframe: k.url }
-          : { kind: "iframe", ref: k.url, quality: k.q },
+          : { kind: "iframe", ref: k.url, quality: k.q, ...(k.rank ? { _rankOverride: k.rank } : {}) },
       });
     }
   }
@@ -2397,7 +2421,7 @@ const RANK = {
   sf: 1,
   footybite: 2,
   bintv: 3,
-  livetv: 4,
+  livetv: 9, // native but channel-feed: programme can be another match (Erzurumspor played CAI vs YNG beIN2, 6 Dec 2026); below match-specific natives
   taifood: 4.5, // native 1080p via the Uppcoder minter+proxy (PPV/taifood)
   cdnlivetv: 5, // native 720p
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
@@ -2465,9 +2489,19 @@ function isDaddy(src) {
 }
 
 function hideAdServer(sources) {
-  if (!sources.some((s) => DIRECT_KINDS[s.kind])) return sources;
-  const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
-  return kept.length ? kept : sources;
+  if (sources.some((s) => DIRECT_KINDS[s.kind])) {
+    const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
+    if (kept.length) return kept;
+  }
+  // No direct source: dembed's persistent ad overlay (18+ centre
+  // dialog, MI Emirates 6 Dec 2026) ranks it last whenever any
+  // alternative embed exists. Only-source dembed stays Server 1.
+  if (sources.length > 1 && sources.some((s) => isDaddy(s) && !s._keepAdServer)) {
+    return sources
+      .map((s) => (isDaddy(s) && !s._keepAdServer ? { ...s, _rankOverride: 12 } : s))
+      .sort((a, b) => rankKey(a) - rankKey(b));
+  }
+  return sources;
 }
 
 // Same-feed dedupe (6 Dec 2026): a ppv embed and its taifood
