@@ -458,11 +458,11 @@ const BACKUPS = {
   // stays busy. No free native HLS found (aynaott/antik
   // patterns 404/timeout, probed 6 Dec 2026).
   "eurosport-1": [
-    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%201%20FHD%20UK&code=&user=cdnlivetv&plan=free" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%201%20FHD%20UK&code=&user=cdnlivetv&plan=free", first: true },
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913128" },
   ],
   "eurosport-2": [
-    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%202%20FHD%20UK&code=&user=cdnlivetv&plan=free" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eurosport%202%20FHD%20UK&code=&user=cdnlivetv&plan=free", first: true },
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913126" },
   ],
   "espn-3": [
@@ -1208,7 +1208,7 @@ export default async function handler(req, res) {
   const checkedP = Promise.all(
     backups.map(async (b) => {
       const ms = await pageLoads(b.url);
-      return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms, last: Boolean(b.last) };
+      return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms, last: Boolean(b.last), first: Boolean(b.first) };
     })
   );
   const restP = Promise.all([directP, checkedP]).then(
@@ -1241,7 +1241,10 @@ export default async function handler(req, res) {
     // pressing Play — MENA 2 and MENA 4, 2026-11-11). The fastest
     // source that actually plays should run first, not the fastest
     // page that opens on a dead screen.
-    const verified = checked.filter((s) => s.ok).sort((a, b) => a.ms - b.ms);
+    // Entries marked first:true (Eurosport CDNLiveTV, 6 Dec 2026)
+    // must stay ahead of a faster-loading but busy Matchora page:
+    // page-load speed is not playback, so declared order wins.
+    const verified = checked.filter((s) => s.ok).sort((a, b) => (b.first - a.first) || (a.ms - b.ms));
     // Entries marked last:true in BACKUPS are known-dead streams
     // behind a loading player page (e.g. Matchora beIN Sports,
     // 6 Dec 2026): page speed must not promote them, so they go
@@ -1259,10 +1262,10 @@ export default async function handler(req, res) {
     const rest = [
       ...(bintv ? [bintv] : []),
       ...directOk.map(({ ms, ...s }) => s),
-      ...verifiedPlayable.map(({ ms, last, ...s }) => s),
-      ...verified104.map(({ ms, last, ...s }) => s),
-      ...verifiedLast.map(({ ms, last, ...s }) => s),
-      ...(hasWorking ? unverified.map(({ ms, last, ...s }) => s) : []),
+      ...verifiedPlayable.map(({ ms, last, first, ...s }) => s),
+      ...verified104.map(({ ms, last, first, ...s }) => s),
+      ...verifiedLast.map(({ ms, last, first, ...s }) => s),
+      ...(hasWorking ? unverified.map(({ ms, last, first, ...s }) => s) : []),
     ];
     // A direct stream whose manifest failed the server check is
     // still worth one native try when it is the ONLY thing a
