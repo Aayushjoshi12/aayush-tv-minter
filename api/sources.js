@@ -244,15 +244,25 @@ const SF_KEY_API = "https://strmfree.st/get-stream-key";
 //   source: a match with only a dead server is not offered
 //   (same call as the RAVEN/Eventos ZicoTV filter, round 12).
 const EMBED_HOSTS = [
-  "strmfree.st", // StreamFree embed
-  "taifood-blog.asia", // ppv.st embed
-  "embdlol.st", // Pitsport embed (api.embdlol.st is only the watch API — its death kills the native path, not the embed, so it is not probed)
-  "thedaddy.li", // DaddyLive home (collector fetch)
-  "dembed.st", // DaddyLive direct player embed
-  "bp.zicotv.cc", // ZicoTV player page
-  "cdnlivetv.tv", // CDN Live TV manifest host
-  "flyembed.sbs", // FlyEmbed embed
+  "strmfree.st", "taifood-blog.asia", "embdlol.st", "thedaddy.li",
+  "dembed.st", "bp.zicotv.cc", "cdnlivetv.tv", "flyembed.sbs",
+  // ZicoTV-API iframe hosts seen live 6 Dec 2026 — probed for
+  // parked/refusal pages, not just DNS (tap-test: expired-domain
+  // parked page + "Not allowed to stream" served as Server 1/2).
+  "zicotvhd.xyz", "lovetier.bz", "exmxbxe.cfd", "streamic.st",
+  "dlhd.st", "antenasport.org", "xyzstreams.st", "bestembeds.buzz",
+  "sporrtsonline.top", "lovecdn.ru", "topembed.pw", "www.ksohls.ru",
+  "sportio.cc", "dlstreams.com", "streamvault.top", "glisco.link",
+  "latamvidzfy.org", "videocdn-4726.website", "livetv910.me",
 ];
+// Dead embed page signatures (6 Dec 2026 tap-test + probe):
+// refusal text, expired/parked-domain landers, CF blocked page.
+const DEAD_PAGE_RE = /not allowed to stream|contact admin|domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
+function isDeadPage(status, body, finalUrl) {
+  if (status === 404 || status === 410) return true;
+  if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
+  return DEAD_PAGE_RE.test(String(body || "").slice(0, 200000));
+}
 const HOST_HEALTH_TTL_MS = 5 * 60 * 1000;
 const HOST_PROBE_MS = 2500;
 let hostHealth = {}; // host -> {dead: bool, at: ms}
@@ -280,18 +290,56 @@ async function probeOneHost(host) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
   try {
-    await fetch("https://" + host + "/", {
-      method: "HEAD",
-      headers: { "User-Agent": UA },
+    const r = await fetch("https://" + host + "/", {
+      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
       signal: ctrl.signal,
     });
-    return false; // any HTTP answer -> alive
+    const body = await r.text().catch(() => "");
+    // Parked/refusal/blocked lander = dead even though DNS lives.
+    // Other HTTP answers (403 CF challenge etc.) fail open.
+    return isDeadPage(r.status, body, r.url);
   } catch (e) {
-    if (e && e.name === "AbortError") return false; // timeout -> unknown -> alive
+    if (e && e.name === "AbortError") return false;
     return isDnsDeadError(e);
   } finally {
     clearTimeout(t);
   }
+}
+// Per-URL embed probe (single-match + resolve): the exact embed
+// page the viewer would get. Dead = 404/410, refusal text
+// ("Not allowed to stream. Contact admin."), parked lander.
+// Timeout/other errors fail open (datacentre blocks != browser).
+const embedUrlHealth = new Map();
+async function probeEmbedUrl(url) {
+  const hit = embedUrlHealth.get(url);
+  if (hit && Date.now() - hit.at <= HOST_HEALTH_TTL_MS) return hit.dead;
+  let dead = false;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
+      signal: ctrl.signal,
+    });
+    const body = await r.text().catch(() => "");
+    dead = isDeadPage(r.status, body, r.url);
+  } catch (e) {
+    dead = isDnsDeadError(e);
+  } finally {
+    clearTimeout(t);
+  }
+  embedUrlHealth.set(url, { dead, at: Date.now() });
+  return dead;
+}
+async function dropDeadEmbedUrls(sources) {
+  const checks = await Promise.all(sources.map(async (s) => {
+    if ((s.kind === "iframe" || s.kind === "fly") && /^https?:\/\//i.test(String(s.ref || ""))) {
+      return (await probeEmbedUrl(String(s.ref))) ? null : s;
+    }
+    return s;
+  }));
+  const kept = checks.filter(Boolean);
+  return kept.length ? kept : sources.filter((s) => s.kind !== "iframe" && s.kind !== "fly");
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -308,7 +356,7 @@ async function probeEmbedHosts() {
   for (const h of EMBED_HOSTS) {
     if (hostHealth[h] && hostHealth[h].dead) dead.add(h);
   }
-  if (dead.size >= EMBED_HOSTS.length) return new Set();
+  if (dead.size >= Math.ceil(EMBED_HOSTS.length * 0.8)) return new Set();
   return dead;
 }
 // The host that serves one source entry: its embed URL when the
@@ -1510,6 +1558,7 @@ async function resolveSource(kind, ref, iframeUrl) {
     }
     case "fly":
     case "iframe":
+      if (ref && String(ref).startsWith("http") && (await probeEmbedUrl(String(ref)))) return null;
       // No direct link is exposed for these (see header notes) —
       // the embed is the only route. kind "iframe" ref IS the full
       // embed URL (DaddyLive family); without this case it fell to
@@ -2808,7 +2857,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(ordered), deadHosts)))),
+      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dedupeSources(ordered)), deadHosts)))),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
