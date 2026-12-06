@@ -485,7 +485,17 @@ async function resolveViaVkspeed(epUrl, part) {
 // cached per episode (positive 30 min, negative 3 min) and shared
 // in-flight, so a 50-card Latest grid + show page re-checks are
 // mostly cache hits instead of serial upstream probes.
-const CHECK_CACHE = new Map(); // epUrl -> { at, src|null }
+const CHECK_CACHE = new Map(); // canonical ep key -> { at, src|null }
+// Consistency (6 Dec 2026): same episode can arrive via Latest and
+// show page with different guid/domain; cache by canonical
+// show+date slug so check/resolve agree regardless of entry point.
+function canonicalEpKey(epUrl) {
+  const m = String(epUrl || "").match(/\/([^/]+?-\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
+  return m ? m[1].toLowerCase() : String(epUrl || "");
+}
+function normalizeEpUrl(epUrl) {
+  return String(epUrl || "").replace(/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//i, "https://www.desitashan.su/");
+}
 const CHECK_INFLIGHT = new Map();
 function withDeadline(promise, ms) {
   return Promise.race([
@@ -514,31 +524,33 @@ async function resolveFallbacks(epUrl, part) {
   }
 }
 async function checkPlayable(epUrl) {
-  const hit = CHECK_CACHE.get(epUrl);
+  epUrl = normalizeEpUrl(epUrl);
+  const cacheKey = canonicalEpKey(epUrl);
+  const hit = CHECK_CACHE.get(cacheKey);
   if (hit) {
     const ttl = hit.src ? 30 * 60 * 1000 : 3 * 60 * 1000;
     if (Date.now() - hit.at < ttl) {
       if (hit.src) return hit.src;
       throw new Error("not on any fallback");
     }
-    CHECK_CACHE.delete(epUrl);
+    CHECK_CACHE.delete(cacheKey);
   }
-  if (CHECK_INFLIGHT.has(epUrl)) return CHECK_INFLIGHT.get(epUrl);
+  if (CHECK_INFLIGHT.has(cacheKey)) return CHECK_INFLIGHT.get(cacheKey);
   const p = (async () => {
     try {
       const alt = await withDeadline(resolveFallbacks(epUrl, 1), 8000);
-      CHECK_CACHE.set(epUrl, { at: Date.now(), src: alt.source });
+      CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       return alt.source;
     } catch (e) {
       if (e && e.message === "deadline") return "unknown";
-      CHECK_CACHE.set(epUrl, { at: Date.now(), src: null });
+      CHECK_CACHE.set(cacheKey, { at: Date.now(), src: null });
       throw e;
     } finally {
-      CHECK_INFLIGHT.delete(epUrl);
+      CHECK_INFLIGHT.delete(cacheKey);
       if (CHECK_CACHE.size > 5000) CHECK_CACHE.clear();
     }
   })();
-  CHECK_INFLIGHT.set(epUrl, p);
+  CHECK_INFLIGHT.set(cacheKey, p);
   return p;
 }
 
@@ -820,15 +832,15 @@ module.exports = async (req, res) => {
       const src = await checkPlayable(checkUrl);
       if (src === "unknown") return json(res, 200, { playable: null });
       return json(res, 200, { playable: true, source: src },
-        { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600" });
+        { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=60" });
     } catch (e) {
       return json(res, 200, { playable: false },
-        { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300" });
+        { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=60" });
     }
   }
 
   // --- Episode resolve: ?url=<episode URL>&part=<1|2|3> ---
-  const epUrl = req.query.url;
+  const epUrl = normalizeEpUrl(req.query.url);
   if (!epUrl || !/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//.test(epUrl)) {
     return json(res, 400, { error: "Bad episode link" });
   }
@@ -921,10 +933,10 @@ module.exports = async (req, res) => {
     // function limit on dead episodes (6 Dec 2026).
     try {
       const alt = await withDeadline(resolveFallbacks(epUrl, part), 8500);
-      if (part === 1) CHECK_CACHE.set(epUrl, { at: Date.now(), src: alt.source });
+      if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: alt.source });
       return json(res, 200, alt);
     } catch (e2) {
-      if (part === 1) CHECK_CACHE.set(epUrl, { at: Date.now(), src: null });
+      if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: null });
       if (e2 && e2.parts) {
         return json(res, 404, { error: "part " + part + " not available", parts: e2.parts });
       }
