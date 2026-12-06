@@ -528,7 +528,12 @@ function json(res, status, obj) {
   cors(res);
   res.setHeader(
     "Cache-Control",
-    status>=400?"no-store":"public, s-maxage=30, stale-while-revalidate=60"
+    // Short CDN window (6 Dec 2026 stale-flip fix): s-maxage=30 +
+    // SWR=60 let different edges serve snapshots up to ~90s apart,
+    // so the live list alternated 5<->11 and finished matches
+    // reappeared. 10s fresh + 20s SWR, and the payload carries
+    // snapshotAt/ageSec so the client can drop an older snapshot.
+    status>=400?"no-store":"public, s-maxage=10, stale-while-revalidate=20"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -863,12 +868,16 @@ const LIVE_CAP_SEC = [
   [/basketball|nba|nbl/i, 2.5 * 3600],
   [/american[- ]football|nfl|ncaa football/i, 3.75 * 3600],
   [/hockey|nhl/i, 3 * 3600],
-  [/football|soccer|laliga|premier|serie|bundesliga|ligue/i, 2.5 * 3600],
+  // League names carry no "football" word (Luton FA Cup, ADO
+  // Eerste Divisie stayed LIVE after FT, 6 Dec 2026): match the
+  // competitions themselves, not just the sport name.
+  [/football|soccer|laliga|premier|serie|bundesliga|ligue|fa cup|eerste|eredivisie|championship|league one|league two|champions league|europa|conference league|primeira|super lig|ekstraklasa|allsvenskan|eliteserien|a-league|mls|liga mx|brasileir|copa/i, 2.5 * 3600],
 ];
 function liveCapSec(sportHint) {
   const h = String(sportHint || "");
+  if (/cricket|tennis|golf|baseball|mlb/i.test(h)) return null; // long sports uncapped
   for (const [re, cap] of LIVE_CAP_SEC) if (re.test(h)) return cap;
-  return null;
+  return 3 * 3600; // unknown hint: padded slot length, never forever
 }
 function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
@@ -2950,21 +2959,69 @@ function cleanName(s) {
 // the expensive collector build re-ran under mixed traffic).
 const cache = new Map();
 const CACHE_MAX_KEYS = 50;
-function cacheGet(key) {
-  const hit = cache.get(key);
-  if (!hit) return null;
-  if (Date.now() - hit.ts >= CACHE_TTL_MS) {
-    cache.delete(key);
-    return null;
-  }
-  return hit.data;
+// Single consistent snapshot (6 Dec 2026 stale-flip fix): one
+// snapshot per key, served fresh for CACHE_TTL_MS, then stale
+// while a single-flight rebuild runs (up to SNAPSHOT_STALE_MS),
+// then rebuilt inline. Every serve is revalidated against NOW
+// (finished filtered, status recomputed) and stamped with
+// snapshotAt/servedAt/ageSec/stale so no client ever merges an
+// old dataset into a new one or resurrects a finished match.
+const SNAPSHOT_STALE_MS = 120000;
+const SNAPSHOT_MAX_MS = 600000;
+const buildsInFlight = new Map();
+function cacheEntry(key) {
+  return cache.get(key) || null;
 }
 function cacheSet(key, data) {
-  if (cache.size >= CACHE_MAX_KEYS) {
+  if (cache.size >= CACHE_MAX_KEYS && !cache.has(key)) {
     const first = cache.keys().next().value;
     if (first) cache.delete(first);
   }
   cache.set(key, { ts: Date.now(), data });
+}
+// Per-collector last-good leg (list mode): when one upstream leg
+// fails or answers empty, reuse its last good answer (<=10 min)
+// inside the NEW snapshot instead of publishing a degraded list
+// that flips the live count 11 -> 5 -> 11 between polls. The
+// merged snapshot is still revalidated at serve time, so a
+// reused leg can never resurrect a finished match.
+const legLastGood = new Map();
+const LEG_MAX_AGE_MS = 600000;
+function legMemo(tag, result) {
+  const now = Date.now();
+  if (result && result.ok && Array.isArray(result.v) && result.v.length) {
+    legLastGood.set(tag, { ts: now, v: result.v });
+    return result;
+  }
+  const hit = legLastGood.get(tag);
+  if (hit && now - hit.ts < LEG_MAX_AGE_MS) {
+    return { ok: true, ms: result ? result.ms : 0, v: hit.v, staleLeg: true };
+  }
+  return result;
+}
+// Revalidate a snapshot at serve time: recompute every status
+// from kickoff + cap + proven source against the current clock
+// and drop finished rows, however old the snapshot is.
+function revalidateSnapshot(data, listMode, builtAt) {
+  const now = Date.now();
+  const ageSec = Math.max(0, Math.round((now - builtAt) / 1000));
+  const stamp = {
+    snapshotAt: new Date(builtAt).toISOString(),
+    fetchedAt: new Date(builtAt).toISOString(),
+    servedAt: new Date(now).toISOString(),
+    ageSec,
+    stale: ageSec * 1000 >= CACHE_TTL_MS,
+  };
+  if (listMode && data && Array.isArray(data.matches)) {
+    const matches = data.matches
+      .map((m) => ({ ...m, status: finalStatus(m.status, m.startTs, m.sources, m.sport || m.league) }))
+      .filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
+    return { ...data, matches, ...stamp };
+  }
+  if (data && Array.isArray(data.sources)) {
+    return { ...data, status: finalStatus(data.status, data.startTs, data.sources, ""), ...stamp };
+  }
+  return { ...data, ...stamp };
 }
 
 module.exports = async (req, res) => {
@@ -3045,12 +3102,59 @@ module.exports = async (req, res) => {
   const cacheKey = listMode
     ? "list"
     : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away));
-  // AUDIT-FIX 2026-12-05: read through the per-key cache map
-  const cached = cacheGet(cacheKey);
-  if (cached && !debug) {
-    json(res, 200, cached);
+  // Snapshot serving (6 Dec 2026): fresh <30s, stale-while-
+  // revalidate 30-120s (single-flight background rebuild), inline
+  // rebuild past that; a failed rebuild serves the last snapshot
+  // revalidated (finished still filtered) up to 10 min.
+  if (!debug) {
+    const entry = cacheEntry(cacheKey);
+    if (entry) {
+      const age = Date.now() - entry.ts;
+      if (age < CACHE_TTL_MS) {
+        json(res, 200, revalidateSnapshot(entry.data, listMode, entry.ts));
+        return;
+      }
+      if (age < SNAPSHOT_STALE_MS) {
+        if (!buildsInFlight.has(cacheKey)) {
+          const bp = buildOut(listMode, home, away, false, cacheKey)
+            .then((r) => { cacheSet(cacheKey, r.out); })
+            .catch(() => {})
+            .then(() => { buildsInFlight.delete(cacheKey); });
+          buildsInFlight.set(cacheKey, bp);
+        }
+        json(res, 200, revalidateSnapshot(entry.data, listMode, entry.ts));
+        return;
+      }
+    }
+  }
+  let built;
+  try {
+    if (!debug && buildsInFlight.has(cacheKey)) {
+      await buildsInFlight.get(cacheKey);
+      const entry2 = cacheEntry(cacheKey);
+      if (entry2 && Date.now() - entry2.ts < SNAPSHOT_STALE_MS) {
+        json(res, 200, revalidateSnapshot(entry2.data, listMode, entry2.ts));
+        return;
+      }
+    }
+    built = await buildOut(listMode, home, away, debug, cacheKey);
+  } catch (e) {
+    const entry3 = !debug && cacheEntry(cacheKey);
+    if (entry3 && Date.now() - entry3.ts < SNAPSHOT_MAX_MS) {
+      json(res, 200, revalidateSnapshot(entry3.data, listMode, entry3.ts));
+      return;
+    }
+    json(res, 502, { error: "Aggregator failed." });
     return;
   }
+  if (!debug) cacheSet(cacheKey, built.out);
+  const entryNow = cacheEntry(cacheKey);
+  let payload = revalidateSnapshot(built.out, listMode, entryNow ? entryNow.ts : Date.now());
+  if (debug) payload = { ...payload, debug: built.dbg };
+  json(res, 200, payload);
+};
+
+async function buildOut(listMode, home, away, debug, cacheKey) {
 
   const jobs = [];
   // Dead-host probes start here and run alongside the
@@ -3074,7 +3178,13 @@ module.exports = async (req, res) => {
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
 
-  const results = await Promise.all(jobs);
+  const rawResults = await Promise.all(jobs);
+  // List mode only: a failed/empty leg reuses its last-good
+  // answer inside this snapshot (see legMemo) so one flapping
+  // upstream cannot flip the whole live list between polls.
+  const results = listMode
+    ? rawResults.map((r) => ({ ...legMemo(r.tag, r), tag: r.tag }))
+    : rawResults;
   const deadHosts = await healthP;
   const dbg = {};
   const all = [];
@@ -3083,6 +3193,7 @@ module.exports = async (req, res) => {
       ok: r.ok,
       ms: r.ms,
       n: r.ok && Array.isArray(r.v) ? r.v.length : 0,
+      staleLeg: r.staleLeg || undefined,
       error: r.ok ? undefined : r.error,
     };
     if (r.ok && Array.isArray(r.v)) {
@@ -3232,13 +3343,7 @@ module.exports = async (req, res) => {
       fetchedAt: new Date().toISOString(),
     };
   }
-  // AUDIT-FIX 2026-12-05: store under this request's own key.
-  // Cache the clean payload only — a debug response must never be
-  // served from cache to a later non-debug caller (and vice versa
-  // a debug caller bypasses the cache above).
-  cacheSet(cacheKey, out);
-  if (debug) {
-    out = { ...out, debug: { ...dbg, deadHosts: [...deadHosts] } };
-  }
-  json(res, 200, out);
-};
+  // Clean payload only — the handler caches it as the snapshot;
+  // debug detail travels beside it, never inside the snapshot.
+  return { out, dbg: { ...dbg, deadHosts: [...deadHosts] } };
+}
