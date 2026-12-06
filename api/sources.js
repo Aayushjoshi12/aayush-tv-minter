@@ -311,6 +311,7 @@ async function probeOneHost(host) {
 // Timeout/other errors fail open (datacentre blocks != browser).
 const embedUrlHealth = new Map();
 async function probeEmbedUrl(url) {
+  if (/^https?:\/\/(sportio\.cc|bestembeds\.buzz)\//i.test(url)) return true; // proven parked/blocked
   const hit = embedUrlHealth.get(url);
   if (hit && Date.now() - hit.at <= HOST_HEALTH_TTL_MS) return hit.dead;
   let dead = false;
