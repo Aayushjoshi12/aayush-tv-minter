@@ -56,6 +56,32 @@ export default async function handler(req, res) {
     res.setHeader("Retry-After", "60");
     return res.status(429).json({ error: "Too many requests" });
   }
+  // Server 4 wrapper rotation (6 Dec 2026): VidRift gates playback
+  // on the PARENT host. balenshah.tech was flagged, then the
+  // vr-wrap Cloudflare Worker host accumulated probes and began
+  // showing "Remove sandboxing to enable playback" too. This
+  // Vercel host is the fresh parent: serve a minimal page embedding
+  // the player in a SANDBOXED iframe (allow-scripts+same-origin+
+  // presentation, NO allow-popups/top-navigation, so popup ad tabs
+  // are blocked by the browser) plus a first-click shield that
+  // absorbs the player's first-click ad and then removes itself.
+  // Usage: /api/stream?vrwrap=<url-encoded embed.vidrift.net/embed/...>
+  if (req.query.vrwrap) {
+    let target = "";
+    try {
+      const t = new URL(String(req.query.vrwrap));
+      if (t.hostname === "embed.vidrift.net" && t.pathname.startsWith("/embed/")) target = t.href;
+    } catch { /* bad url below */ }
+    if (!target) return res.status(400).json({ error: "bad vrwrap param" });
+    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe src=\"" + esc + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
+      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+      + "<script>var s=document.getElementById('s');function d(){if(s){s.remove();s=null}}s.addEventListener('pointerdown',function(e){e.preventDefault();d()});</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send(html);
+  }
   const id = req.query.id;
   if (!id || !/^\d+$/.test(id)) {
     return res.status(400).json({ error: "Invalid id" });
