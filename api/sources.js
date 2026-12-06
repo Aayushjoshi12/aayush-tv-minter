@@ -990,10 +990,11 @@ async function gateSfOnlyLive(status, sources) {
   if (proven.length) return status;
   const sf = (sources || []).filter((x) => x && x.kind === "sf");
   if (!sf.length) return status;
-  for (const x of sf) {
-    if (await sfStreamStarted(String(x.ref || ""))) return "live";
-  }
-  return "upcoming";
+  // Parallel: sequential probes (2.5s each) stretched list
+  // builds to ~17s when a match carried several sf sources.
+  const started = await Promise.all(
+    sf.map((x) => sfStreamStarted(String(x.ref || ""))));
+  return started.some(Boolean) ? "live" : "upcoming";
 }
 
 // "2026-11-29" + "21:00" as UTC -> unix seconds (or null).
@@ -3029,10 +3030,10 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     // Parallel, 1.5s race, fail-open keep on timeout/outage.
     const matches = (await Promise.all(data.matches.map(async (m) => {
       let status = finalStatus(m.status, m.startTs, m.sources, m.sport || m.league);
-      if (status === "live") {
+      if (status === "live" && ageSec >= 5) {
         const v = await Promise.race([
           verifyMergedLive(m.home, m.away, m.league, m.sport),
-          new Promise((r) => setTimeout(() => r("keep"), 1500)),
+          new Promise((r) => setTimeout(() => r("keep"), 1000)),
         ]).catch(() => "keep");
         if (v !== "keep") status = v;
       }
@@ -3042,10 +3043,10 @@ async function revalidateSnapshot(data, listMode, builtAt) {
   }
   if (data && Array.isArray(data.sources)) {
     let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
-    if (status === "live") {
+    if (status === "live" && ageSec >= 5) {
       const v = await Promise.race([
         verifyMergedLive(data.home, data.away, data.league, data.sport),
-        new Promise((r) => setTimeout(() => r("keep"), 1500)),
+        new Promise((r) => setTimeout(() => r("keep"), 1000)),
       ]).catch(() => "keep");
       if (v !== "keep") status = v;
     }
@@ -3315,12 +3316,24 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
         const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
-        m.status = await gateSfOnlyLive(
-          finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
-        if (m.status === "live") {
-          const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
-          if (v !== "keep") m.status = v;
-        }
+        // Whole verify step deadline-capped at 3.5s per match
+        // (parallel across matches): legs 5s + verify 3.5s keeps
+        // an inline rebuild inside the client's 15s timeout.
+        // On deadline, keep the cap/proven status (fail-open);
+        // serve-time revalidation re-checks FT on every serve.
+        m.status = await Promise.race([
+          (async () => {
+            let st = await gateSfOnlyLive(
+              finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
+            if (st === "live") {
+              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
+              if (v !== "keep") st = v;
+            }
+            return st;
+          })(),
+          new Promise((r) => setTimeout(
+            () => r(finalStatus(m.status, m.startTs, sources, m.sport || m.league)), 3500)),
+        ]);
         delete m._rank;
         delete m._nh;
         delete m._na;
