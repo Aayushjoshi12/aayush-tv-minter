@@ -1497,6 +1497,56 @@ function debugAllowed(req) {
   return diff === 0;
 }
 
+
+// Freshest-wins mirror race (6 Dec 2026): mirrors/instances
+// disagree — one answered Tottenham 45:20, another served a
+// stale 29:47 snapshot. Promise.any took the FIRST answer, so a
+// fast stale payload overwrote fresh scores/clocks. Race both
+// mirrors, grace 1.2s after first success, then pick the
+// fresher payload: common games' timerSec is the data clock
+// (fetchedAt is stamped at answer time either way).
+function dataFreshnessDiff(a, b) {
+  const byId = new Map((b.games || []).map((g) => [g.id, g]));
+  let diffs = [];
+  for (const g of a.games || []) {
+    const o = byId.get(g.id);
+    if (o && typeof g.timerSec === "number" && typeof o.timerSec === "number")
+      diffs.push(g.timerSec - o.timerSec);
+  }
+  if (!diffs.length) return 0;
+  diffs.sort((x, y) => x - y);
+  return diffs[Math.floor(diffs.length / 2)];
+}
+function pickFresher(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const d = dataFreshnessDiff(a, b);
+  if (Math.abs(d) > 30) return d > 0 ? a : b;
+  const fa = Date.parse(a.fetchedAt || "") || 0;
+  const fb = Date.parse(b.fetchedAt || "") || 0;
+  return fb > fa ? b : a;
+}
+function raceMirrorsFreshest(promises, graceMs = 1200) {
+  return new Promise((resolve, reject) => {
+    let best = null, settled = 0, timer = null, done = false;
+    const errors = [];
+    const finish = () => {
+      if (done) return; done = true;
+      if (timer) clearTimeout(timer);
+      if (best) resolve(best);
+      else { const e = new Error("all mirrors failed"); e.errors = errors; reject(e); }
+    };
+    promises.forEach((p) => Promise.resolve(p).then((r) => {
+      settled++; best = pickFresher(best, r);
+      if (settled === promises.length) finish();
+      else if (!timer) timer = setTimeout(finish, graceMs);
+    }, (e) => {
+      settled++; errors.push(e);
+      if (settled === promises.length) finish();
+    }));
+  });
+}
+
 // Last-good payloads per mode/query on this warm instance.
 const LAST_GOOD = new Map();
 
@@ -1576,7 +1626,7 @@ export default async function handler(req, res) {
     // used and scores showed unavailable (6 Dec 2026).
     let out;
     if (featured || search) {
-      out = await Promise.any(MIRRORS.map((base) => attempt(base)));
+      out = await raceMirrorsFreshest(MIRRORS.map((base) => attempt(base)));
     } else {
       let err = null;
       for (const base of MIRRORS) {
@@ -1585,7 +1635,12 @@ export default async function handler(req, res) {
       }
       if (err) throw err;
     }
-    if (!raw) LAST_GOOD.set(cacheKey, { at: Date.now(), out });
+    if (!raw) {
+      const prev = LAST_GOOD.get(cacheKey);
+      // Never let an older payload replace a fresher last-good.
+      if (!prev || pickFresher(prev.out, out) === out)
+        LAST_GOOD.set(cacheKey, { at: Date.now(), out });
+    }
     json(res, 200, out);
     return;
   } catch (e) {
@@ -1598,7 +1653,11 @@ export default async function handler(req, res) {
   // fetchedAt, instead of a 502 that blanks scores/clocks. The
   // client labels it stale and keeps ticking clocks locally.
   const stale = LAST_GOOD.get(cacheKey);
-  if (!raw && stale && Date.now() - stale.at < 30 * 60 * 1000) {
+  // Featured/search stale cap 3 min: an instance whose last-good
+  // is older must 502 so the client keeps its own fresher board
+  // instead of flipping clocks backwards (6 Dec 2026).
+  const staleCap = featured || search ? 3 * 60 * 1000 : 30 * 60 * 1000;
+  if (!raw && stale && Date.now() - stale.at < staleCap) {
     json(res, 200, { ...stale.out, stale: true, error: undefined });
     return;
   }
