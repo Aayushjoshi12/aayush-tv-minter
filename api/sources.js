@@ -912,6 +912,47 @@ function finalStatus(status, startTs, sources, sportHint) {
   return "live";
 }
 
+// sf-only LIVE gate (6 Dec 2026): an sf (StreamFree) entry alone
+// does not prove the stream started — Preston vs Burnley listed
+// LIVE on sf alone while its embed sat on "Stream starting
+// soon" (match itself was in play; the sf feed never started).
+// The embed's own live check is GET /api/v1/sources/<key> ->
+// sources[].live; probe it for sf-only live candidates. Empty
+// sources = not started -> upcoming (opens-time / hidden past
+// kickoff client-side). Matches with another proven kind keep
+// LIVE on that kind (Genoa/Osasuna via tvapp). Server-side the
+// sf sources API answers empty even for started feeds
+// (datacenter view), so sf-only effectively never lists LIVE
+// until a started feed is provable — honest over stuck-soon.
+const sfLiveCache = new Map();
+async function sfStreamStarted(key) {
+  const hit = sfLiveCache.get(key);
+  if (hit && Date.now() - hit.ts < 60000) return hit.live;
+  let live = false;
+  try {
+    const r = await fetchWithTimeout(
+      "https://strmfree.st/api/v1/sources/" + encodeURIComponent(key), 2500);
+    if (r.ok) {
+      const d = await r.json().catch(() => null);
+      live = !!d && Array.isArray(d.sources) && d.sources.some((x) => x && x.live);
+    }
+  } catch (e) {}
+  sfLiveCache.set(key, { ts: Date.now(), live });
+  return live;
+}
+async function gateSfOnlyLive(status, sources) {
+  if (status !== "live") return status;
+  const proven = (sources || []).filter(
+    (x) => x && PROVEN_KINDS.has(x.kind) && x.kind !== "sf");
+  if (proven.length) return status;
+  const sf = (sources || []).filter((x) => x && x.kind === "sf");
+  if (!sf.length) return status;
+  for (const x of sf) {
+    if (await sfStreamStarted(String(x.ref || ""))) return "live";
+  }
+  return "upcoming";
+}
+
 // "2026-11-29" + "21:00" as UTC -> unix seconds (or null).
 function parseUtcDateTime(dateStr, timeStr) {
   const dm = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -2643,16 +2684,43 @@ function dropSameFeedEmbed(sources) {
   });
 }
 
-// Two team names refer to the same team when one normalized form
-// contains the other ("deportivo" vs "deportivo la coruna") or
-// when every word of one appears in the other ("inter" vs
-// "internazionale milano"). Either direction counts.
+// Club-form tokens that vary between upstreams for the SAME team
+// ("SC Cambuur" vs "Cambuur", "Salisbury FC" vs "Salisbury",
+// "AC Milan" vs "Milan") — stripped before comparing, or one
+// match lists twice under title variants (Heerenveen vs Cambuur
+// AND vs SC Cambuur, 6 Dec 2026 tap-test).
+const CLUB_TOKENS = new Set([
+  "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
+  "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
+  "ifk", "bk", "de", "club",
+]);
+function coreWords(name) {
+  const words = String(name || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
+    .filter((w) => w && !CLUB_TOKENS.has(w));
+  return words.length ? words : [];
+}
+function wordMatch(w, v) {
+  if (w === v) return true;
+  // "inter"~"internazionale", "milan"~"milano": shared prefix of
+  // 4+; substring alone is NOT enough ("kansas" inside
+  // "arkansas" merged two different fixtures).
+  let i = 0;
+  while (i < w.length && i < v.length && w[i] === v[i]) i++;
+  return i >= 4 && i >= Math.min(w.length, v.length) - 1;
+}
+// Two team names refer to the same team when their core words
+// (club tokens stripped) match word-for-word as a subset either
+// way ("deportivo" vs "deportivo la coruna", "cambuur" vs
+// "sc cambuur", "inter milan" vs "internazionale milano").
 function namesMatch(a, b) {
-  const na = norm(a);
-  const nb = norm(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  return titleHasTeam(na, b) || titleHasTeam(nb, a);
+  const aw = coreWords(a);
+  const bw = coreWords(b);
+  if (!aw.length || !bw.length) return false;
+  const side = (short, long) =>
+    short.every((w) => long.some((v) => wordMatch(w, v)));
+  return side(aw, bw) || side(bw, aw);
 }
 
 
@@ -2927,8 +2995,9 @@ module.exports = async (req, res) => {
       const eMs = motorsportInfo(e.home, e.away, e.league, e.sport);
       let m = matches.find(
         (mm) =>
-          (namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
-          (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)) ||
+          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
+            ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
+              (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
             (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 5 * 3600))
       );
@@ -2956,8 +3025,8 @@ module.exports = async (req, res) => {
       m.sources.push(e.src);
       m._rank.push(rankKey(e.src));
     }
-    const outMatches = matches
-      .map((m) => {
+    const outMatches = (await Promise.all(matches
+      .map(async (m) => {
         for (const chSrc of motorsportChannelSources(m._ms)) {
           if (!m.sources.some((x) => x.kind === chSrc.kind && x.ref === chSrc.ref)) {
             m.sources.push(chSrc);
@@ -2972,13 +3041,14 @@ module.exports = async (req, res) => {
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
         const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
-        m.status = finalStatus(m.status, m.startTs, sources, m.sport || m.league);
+        m.status = await gateSfOnlyLive(
+          finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
         delete m._rank;
         delete m._nh;
         delete m._na;
         delete m._ms;
         return { ...m, sources };
-      })
+      })))
       .filter((m) => m.sources.length > 0)
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
     out = { matches: outMatches, fetchedAt: new Date().toISOString() };
@@ -3021,7 +3091,7 @@ module.exports = async (req, res) => {
       away,
       sources: singleSources,
       startTs: singleStartTs,
-      status: finalStatus(
+      status: await gateSfOnlyLive(finalStatus(
         hits.some((e) => e.status === "live")
           ? "live"
           : hits.some((e) => e.status === "upcoming")
@@ -3030,7 +3100,7 @@ module.exports = async (req, res) => {
         singleStartTs,
         singleSources,
         ""
-      ),
+      ), singleSources),
       fetchedAt: new Date().toISOString(),
     };
   }
