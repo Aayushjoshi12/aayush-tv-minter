@@ -258,10 +258,35 @@ const EMBED_HOSTS = [
 // Dead embed page signatures (6 Dec 2026 tap-test + probe):
 // refusal text, expired/parked-domain landers, CF blocked page.
 const DEAD_PAGE_RE = /not allowed to stream|contact admin|domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
+// Demembed channels proven dead client-side in the user's Chrome
+// (6 Dec 2026 tap-test: "Not allowed to stream. Contact admin."
+// on Fenerbahce id=1010, Erzurumspor id=63, Bacau id=400).
+// Server-side their pages are byte-identical (normalised) to a
+// playable channel (id=60): same SRC/CHANNEL/EDGE/CHAL/TSITE
+// globals, manifest + playlist-token 403 for every id (Turnstile
+// ticket is minted only in-browser). No server signature exists,
+// so these exact URLs are dropped until the expiry below; the
+// event's other channels (collectDaddy now takes all) remain.
+const DEAD_DEMBED_UNTIL = Date.UTC(2026, 11, 7, 12, 0, 0);
+const DEAD_DEMBED_IDS = new Set(["63", "400", "1010"]);
+function isDeadDembedUrl(url) {
+  if (Date.now() > DEAD_DEMBED_UNTIL) return false;
+  const m = String(url || "").match(/dembed\.st\/premiumtv\/daddy\.php\?id=(\d+)/);
+  return !!m && DEAD_DEMBED_IDS.has(m[1]);
+}
 function isDeadPage(status, body, finalUrl) {
   if (status === 404 || status === 410) return true;
   if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
-  const text = String(body || "").slice(0, 200000);
+  const raw = String(body || "");
+  // Demembed globals sit at the very end of a ~660KB page.
+  const text = raw.length > 400000 ? raw.slice(0, 200000) + raw.slice(-200000) : raw;
+  // Demembed player shell without a playable SRC/CHAL/TSITE set
+  // (null/empty globals) can never start: dead.
+  if (/dembed|premiumtv\/daddy/.test(String(finalUrl || "")) || /const CHANNEL = "premium\d+"/.test(text)) {
+    if (!/const SRC = "https?:\/\/[^"]+\/premium\d+\/index\.m3u8"/.test(text)) return true;
+    if (!/const CHAL = \{"n":"[0-9a-f]+"/.test(text)) return true;
+    if (!/const TSITE = "[^"]+"/.test(text)) return true;
+  }
   // ZicoTV player refusal (Fenerbahce, 6 Dec 2026): the page
   // shell loads 200 with the match title, but every stream URL
   // is null (ZT_SOURCES all "url":null, ZT_STREAM_URL null) and
@@ -319,6 +344,7 @@ async function probeOneHost(host) {
 // Timeout/other errors fail open (datacentre blocks != browser).
 const embedUrlHealth = new Map();
 async function probeEmbedUrl(url) {
+  if (isDeadDembedUrl(url)) return true; // proven dead client-side, exact URL
   if (/^https?:\/\/(sportio\.cc|bestembeds\.buzz)\//i.test(url)) return true; // proven parked/blocked
   const hit = embedUrlHealth.get(url);
   if (hit && Date.now() - hit.at <= HOST_HEALTH_TTL_MS) return hit.dead;
@@ -2128,8 +2154,6 @@ async function collectDaddy() {
       const now = Math.floor(Date.now() / 1000);
       if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
     }
-    const status = startTs ? statusFor(startTs, null, "football") : "live";
-    if (startTs && !status) continue;
     const noTime = rawTitle.replace(/\s+\d{1,2}:\d{2}\s*$/, "").trim();
     const afterColon = noTime.includes(":")
       ? noTime.slice(noTime.lastIndexOf(":") + 1)
@@ -2142,28 +2166,39 @@ async function collectDaddy() {
     const home = vsm[1].split(/[–—-]/).pop().trim();
     const away = vsm[2].trim();
     if (!home || !away || home.length > 60 || away.length > 60) continue;
+    // Sport/league from the title prefix ("🏀 turkey süper ligi :")
+    // so the live-window cap is per-sport, not football for all.
+    const league = noTime.includes(":") ? noTime.slice(0, noTime.lastIndexOf(":")).replace(/^[^\p{L}\p{N}]+/u, "").trim() : "";
+    const sport = /🏀/.test(rawTitle) ? "basketball" : /🏒/.test(rawTitle) ? "hockey" : /🎾/.test(rawTitle) ? "tennis" : /🏏/.test(rawTitle) ? "cricket" : "football";
+    const status = startTs ? statusFor(startTs, null, sport) : "live";
+    if (startTs && !status) continue;
+    // ALL channels showing the event (cap 6), not just the first:
+    // the first channel is often dead client-side ("Not allowed
+    // to stream", Fenerbahce id=1010) while Arena/Sportklub
+    // alternatives on the same event play. Bound the scan to this
+    // event's channels div so ids never bleed from the next event.
     const tail = html.slice(m.index, m.index + 6000);
-    const idm = tail.match(/\/watch\.php\?id=(\d+)/);
-    if (!idm) continue;
-    out.push({
-      home,
-      away,
-      league: "",
-      sport: "",
-      startTs,
-      status,
-      src: {
-        kind: "iframe",
-        // Direct player embed, skipping the thedaddy.li outer page
-        // (ad blob + histats): dembed.st/premiumtv/daddy.php?id=N is
-        // the exact iframe that page loads (verified 6 Dec 2026,
-        // ids 51/60/100/200/300 all serve SRC premium<N>). The
-        // player page itself is ad-script laden; stream.html puts
-        // a CSP on this iframe that blocks the ad script hosts.
-        ref: "https://dembed.st/premiumtv/daddy.php?id=" + idm[1],
-        quality: "",
-      },
-    });
+    const chanDiv = tail.match(/schedule__channels">([\s\S]*?)<\/div>/);
+    const ids = [...new Set([...(chanDiv ? chanDiv[1] : tail).matchAll(/\/watch\.php\?id=(\d+)/g)].map((x) => x[1]))].slice(0, 6);
+    if (!ids.length) continue;
+    for (const id of ids) {
+      out.push({
+        home,
+        away,
+        league,
+        sport,
+        startTs,
+        status,
+        src: {
+          kind: "iframe",
+          // Direct player embed, skipping the thedaddy.li outer page
+          // (ad blob + histats): dembed.st/premiumtv/daddy.php?id=N is
+          // the exact iframe that page loads (verified 6 Dec 2026).
+          ref: "https://dembed.st/premiumtv/daddy.php?id=" + id,
+          quality: "",
+        },
+      });
+    }
   }
   return out;
 }
@@ -2892,7 +2927,7 @@ module.exports = async (req, res) => {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)), deadHosts))));
+        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
         delete m._rank;
         delete m._nh;
         delete m._na;
