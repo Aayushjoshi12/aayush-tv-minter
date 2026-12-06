@@ -173,6 +173,19 @@ async function followRedirect(url, timeoutMs) {
   }
 }
 
+// Slug aliases (6 Dec 2026 audit): some shows are filed under a
+// different slug on the fallback sources than on the listing feed.
+// Verified live: Ganga Maiya Ki Betiyan episodes exist on the
+// Vkspeed index as ganga-mayi-ki-betiyan (5+6 Dec 2026 present),
+// while every source 404s the maiya spelling.
+const SHOW_ALIASES = {
+  "ganga-maiya-ki-betiyan": ["ganga-mayi-ki-betiyan"],
+};
+function slugVariants(showSlug) {
+  return [showSlug, ...(SHOW_ALIASES[showSlug] || [])];
+}
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // --- YoDesi / MegaPlays fallback (30 Nov 2026) ---
 // Desi Tashan put its episode pages behind a Cloudflare Turnstile gate
 // (stream-access.js v=20261130-1): the static page no longer carries any
@@ -201,19 +214,27 @@ const YODESI = "https://yodesi.com.co";
 const MEGAPLAYS_PROXY = "https://proxy.megaplays.se";
 
 async function findYoDesiEpisode(showSlug, dateSlug) {
-  const esc = dateSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const linkRe = new RegExp('href="(/[^"]*' + esc + '[^"]*)"');
-  // 1) Category page: /category/<show>/ lists the show's episodes.
-  try {
-    const html = await fetchText(YODESI + "/category/" + showSlug + "/", {}, 5000);
-    const m = html.match(linkRe);
-    if (m) return YODESI + m[1].replace(/&amp;/g, "&");
-  } catch (_) { /* fall through to search */ }
-  // 2) Search: /search/?s=<show> — newest episodes first.
-  const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-  const html = await fetchText(YODESI + "/search/?s=" + q, {}, 5000);
-  const m = html.match(linkRe);
-  if (m) return YODESI + m[1].replace(/&amp;/g, "&");
+  // The episode link must carry the show slug, not just the date:
+  // category/search pages list other shows' episodes in sidebars, and
+  // a date-only match could resolve to the wrong show (6 Dec audit).
+  for (const variant of slugVariants(showSlug)) {
+    const linkRe = new RegExp(
+      'href="(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'
+    );
+    // 1) Category page: /category/<show>/ lists the show's episodes.
+    try {
+      const html = await fetchText(YODESI + "/category/" + variant + "/", {}, 5000);
+      const m = html.match(linkRe);
+      if (m) return YODESI + m[1].replace(/&amp;/g, "&");
+    } catch (_) { /* fall through to search */ }
+    // 2) Search: /search/?s=<show> — newest episodes first.
+    try {
+      const q = encodeURIComponent(variant.replace(/-/g, " "));
+      const html = await fetchText(YODESI + "/search/?s=" + q, {}, 5000);
+      const m = html.match(linkRe);
+      if (m) return YODESI + m[1].replace(/&amp;/g, "&");
+    } catch (_) { /* try next variant */ }
+  }
   throw new Error("YoDesi: episode not found");
 }
 
@@ -304,10 +325,18 @@ async function resolveViaSerialHub(epUrl, part) {
   const linkRe = new RegExp(
     'href="(https?://serialhub\\.live/' + escShow + '-episode-[^"]*' + escDate + '[^"]*)"'
   );
-  const showHtml = await fetchText(SERIALHUB + "/" + showSlug + "/", {}, 5000);
-  const lm = showHtml.match(linkRe);
-  if (!lm) throw new Error("SerialHub: episode not found");
-  const epPageUrl = lm[1].replace(/&amp;/g, "&");
+  let epPageUrl = null;
+  for (const variant of slugVariants(showSlug)) {
+    const vRe = new RegExp(
+      'href="(https?://serialhub\\.live/' + escRe(variant) + '-episode-[^"]*' + escRe(dateSlug) + '[^"]*)"'
+    );
+    try {
+      const showHtml = await fetchText(SERIALHUB + "/" + variant + "/", {}, 5000);
+      const lm = showHtml.match(vRe);
+      if (lm) { epPageUrl = lm[1].replace(/&amp;/g, "&"); break; }
+    } catch (_) { /* try next variant */ }
+  }
+  if (!epPageUrl) throw new Error("SerialHub: episode not found");
   const epHtml = await fetchText(epPageUrl, {}, 5000);
   const emb = epHtml.match(/player\.mediadelivery\.net\/embed\/(\d+)\/([a-f0-9-]+)/);
   if (!emb) throw new Error("SerialHub: no Bunny player on episode page");
@@ -379,17 +408,27 @@ async function resolveViaVkspeed(epUrl, part) {
   if (!m) throw new Error("Vkspeed: cannot parse show/date from episode URL");
   const showSlug = m[1];
   const dateSlug = m[2].toLowerCase();
-  // 1) WordPress search for the show; find this date's episode link.
-  const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-  const searchHtml = await fetchText(DESISERIALS_WATCH + "/?s=" + q, {}, 4000);
-  const escShow = showSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const escDate = dateSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const linkRe = new RegExp(
-    'href="(https?://desiserials\\.watch/' + escShow + "-" + escDate + '-full-episode-[^"#]*)"'
-  );
-  const lm = searchHtml.match(linkRe);
-  if (!lm) throw new Error("Vkspeed: episode not found");
-  const epPageUrl = lm[1].replace(/&amp;/g, "&");
+  // 1) Category page, then WordPress search, per slug variant
+  // (alias spellings included — see SHOW_ALIASES).
+  let epPageUrl = null;
+  for (const variant of slugVariants(showSlug)) {
+    const vRe = new RegExp(
+      'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
+    );
+    const q = encodeURIComponent(variant.replace(/-/g, " "));
+    for (const u of [
+      DESISERIALS_WATCH + "/category/" + variant + "/",
+      DESISERIALS_WATCH + "/?s=" + q,
+    ]) {
+      try {
+        const html = await fetchText(u, {}, 4000);
+        const lm = html.match(vRe);
+        if (lm) { epPageUrl = lm[1].replace(/&amp;/g, "&"); break; }
+      } catch (_) { /* try next page/variant */ }
+    }
+    if (epPageUrl) break;
+  }
+  if (!epPageUrl) throw new Error("Vkspeed: episode not found");
   // 2) Episode page -> Vkspeed embed id.
   const epHtml = await fetchText(epPageUrl, {}, 4000);
   const emb = epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
@@ -443,42 +482,57 @@ async function checkPlayable(epUrl) {
   if (!m) throw new Error("cannot parse show/date from episode URL");
   const showSlug = m[1];
   const dateSlug = m[2].toLowerCase();
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const variants = slugVariants(showSlug);
   let inconclusive = false;
+  // One retry on a thrown fetch (timeout/5xx): a single slow answer
+  // must not leave the check "unknown", because unknown keeps a
+  // broken episode listed (Bigg Boss Telugu, 6 Dec 2026). A 404
+  // still returns null immediately — that is a clean miss.
+  const get404 = async (url) => {
+    try {
+      return await fetchTextOr404(url, {}, 2500);
+    } catch (_) {
+      return await fetchTextOr404(url, {}, 4000);
+    }
+  };
   // SerialHub: show page -> episode link for this date (no ordinal).
-  // A 404 here means SerialHub doesn't carry this show at all — a
-  // clean miss, not inconclusive (fetchTextOr404 returns null).
   try {
     const shDate = dateSlug.replace(/^(\d+)(st|nd|rd|th)-/, "$1-");
-    const linkRe = new RegExp(
-      'href="(https?://serialhub\\.live/' + esc(showSlug) + '-episode-[^"]*' + esc(shDate) + '[^"]*)"'
-    );
-    const showHtml = await fetchTextOr404(SERIALHUB + "/" + showSlug + "/", {}, 2500);
-    if (showHtml && linkRe.test(showHtml)) return "serialhub";
-  } catch (_) { inconclusive = true; }
-  // YoDesi: category page, then search, for this date's link.
-  try {
-    const linkRe = new RegExp('href="(/[^"]*' + esc(dateSlug) + '[^"]*)"');
-    let found = false;
-    try {
-      const html = await fetchTextOr404(YODESI + "/category/" + showSlug + "/", {}, 2500);
-      if (html && linkRe.test(html)) found = true;
-    } catch (_) { inconclusive = true; }
-    if (!found) {
-      const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-      const html = await fetchTextOr404(YODESI + "/search/?s=" + q, {}, 2500);
-      if (html && linkRe.test(html)) found = true;
+    for (const variant of variants) {
+      const linkRe = new RegExp(
+        'href="(https?://serialhub\\.live/' + escRe(variant) + '-episode-[^"]*' + escRe(shDate) + '[^"]*)"'
+      );
+      const showHtml = await get404(SERIALHUB + "/" + variant + "/");
+      if (showHtml && linkRe.test(showHtml)) return "serialhub";
     }
-    if (found) return "yodesi";
   } catch (_) { inconclusive = true; }
-  // Vkspeed (desiserials.watch): search for this date's link.
+  // YoDesi: category page, then search, per variant. The link must
+  // carry the show slug — a date-only match hits other shows'
+  // sidebar episodes and kept broken episodes listed (6 Dec audit).
   try {
-    const q = encodeURIComponent(showSlug.replace(/-/g, " "));
-    const searchHtml = await fetchTextOr404(DESISERIALS_WATCH + "/?s=" + q, {}, 2500);
-    const linkRe = new RegExp(
-      'href="(https?://desiserials\\.watch/' + esc(showSlug) + "-" + esc(dateSlug) + '-full-episode-[^"#]*)"'
-    );
-    if (searchHtml && linkRe.test(searchHtml)) return "vkspeed";
+    for (const variant of variants) {
+      const linkRe = new RegExp(
+        'href="(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'
+      );
+      const catHtml = await get404(YODESI + "/category/" + variant + "/");
+      if (catHtml && linkRe.test(catHtml)) return "yodesi";
+      const q = encodeURIComponent(variant.replace(/-/g, " "));
+      const searchHtml = await get404(YODESI + "/search/?s=" + q);
+      if (searchHtml && linkRe.test(searchHtml)) return "yodesi";
+    }
+  } catch (_) { inconclusive = true; }
+  // Vkspeed (desiserials.watch): category page, then search, per variant.
+  try {
+    for (const variant of variants) {
+      const linkRe = new RegExp(
+        'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
+      );
+      const catHtml = await get404(DESISERIALS_WATCH + "/category/" + variant + "/");
+      if (catHtml && linkRe.test(catHtml)) return "vkspeed";
+      const q = encodeURIComponent(variant.replace(/-/g, " "));
+      const searchHtml = await get404(DESISERIALS_WATCH + "/?s=" + q);
+      if (searchHtml && linkRe.test(searchHtml)) return "vkspeed";
+    }
   } catch (_) { inconclusive = true; }
   if (inconclusive) return "unknown";
   throw new Error("not on any fallback");
@@ -555,7 +609,7 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(vtt);
     } catch (e) {
-      return json(res, 502, { error: "subtitle fetch failed: " + e.message });
+      return json(res, 502, { error: "Subtitles unavailable" });
     }
   }
 
@@ -620,7 +674,7 @@ module.exports = async (req, res) => {
       res.setHeader("Cache-Control", "no-store");
       return res.end(buf);
     } catch (e) {
-      return json(res, 502, { error: "video proxy failed: " + e.message });
+      return json(res, 502, { error: "Video unavailable" });
     }
   }
 
@@ -676,7 +730,7 @@ module.exports = async (req, res) => {
         source: "https://www.desitashan.su/feed.xml",
       });
     } catch (e) {
-      return json(res, 502, { error: "latest fetch failed: " + e.message });
+      return json(res, 502, { error: "Could not load latest episodes" });
     }
   }
 
@@ -739,7 +793,7 @@ module.exports = async (req, res) => {
       });
       return json(res, 200, { show: slug, page: pageNum, episodes, hasMore });
     } catch (e) {
-      return json(res, 502, { error: "show fetch failed: " + e.message });
+      return json(res, 502, { error: "Could not load episodes" });
     }
   }
 
@@ -752,7 +806,7 @@ module.exports = async (req, res) => {
   if (req.query.check) {
     const checkUrl = req.query.url;
     if (!checkUrl || !/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//.test(checkUrl)) {
-      return json(res, 400, { error: "url must be a Desi Tashan episode page" });
+      return json(res, 400, { error: "Bad episode link" });
     }
     try {
       const src = await checkPlayable(checkUrl);
@@ -765,7 +819,7 @@ module.exports = async (req, res) => {
   // --- Episode resolve: ?url=<episode URL>&part=<1|2|3> ---
   const epUrl = req.query.url;
   if (!epUrl || !/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//.test(epUrl)) {
-    return json(res, 400, { error: "url must be a Desi Tashan episode page" });
+    return json(res, 400, { error: "Bad episode link" });
   }
   const part = Math.max(1, Number(req.query.part) || 1);
 
@@ -869,15 +923,7 @@ module.exports = async (req, res) => {
             return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
           }
           return json(res, 502, {
-            error:
-              "resolve failed: " +
-              e.message +
-              "; serialhub failed: " +
-              e2.message +
-              "; yodesi failed: " +
-              e3.message +
-              "; vkspeed failed: " +
-              e4.message,
+            error: "Could not play this episode yet. Please try again later.",
           });
         }
       }
