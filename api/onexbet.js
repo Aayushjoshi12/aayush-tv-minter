@@ -1520,13 +1520,16 @@ function dataFreshnessDiff(a, b) {
 function pickFresher(a, b) {
   if (!a) return b;
   if (!b) return a;
+  const ga = (a.games || []).length, gb = (b.games || []).length;
+  if (!ga && gb) return b;
+  if (!gb && ga) return a;
   const d = dataFreshnessDiff(a, b);
   if (Math.abs(d) > 30) return d > 0 ? a : b;
   const fa = Date.parse(a.fetchedAt || "") || 0;
   const fb = Date.parse(b.fetchedAt || "") || 0;
   return fb > fa ? b : a;
 }
-function raceMirrorsFreshest(promises, graceMs = 1200) {
+function raceMirrorsFreshest(promises, graceMs = 800) {
   return new Promise((resolve, reject) => {
     let best = null, settled = 0, timer = null, done = false;
     const errors = [];
