@@ -256,12 +256,14 @@ const BACKUPS = {
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139027" },
   ],
   "bein-sports": [
-    // CDNLiveTV beIN Sports HD US added 6 Dec 2026: the Matchora
-    // channel below loads its player but the stream behind it is
-    // dead ("Stream unavailable" in the user's Chrome), so it is
-    // demoted to last. CDNLiveTV verified same day: player page
-    // 200 and the HLS manifest + a segment behind it answered 200.
-    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20HD%20US&code=&user=cdnlivetv&plan=free" },
+    // Both embeds demoted to last 6 Dec 2026 (evening tap-test):
+    // CDNLiveTV player loads but its stream errors, Matchora
+    // loads but stays busy/dead, and both unsandboxed embeds
+    // opened ad tabs (Google/1xBet/BC.Game) on overlay click.
+    // The working source is the direct beIN USA native HLS in
+    // DIRECT below (manifest 200 + CORS *, probed 6 Dec 2026
+    // 23:40 NPT) — native first, no embed, no ads.
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20HD%20US&code=&user=cdnlivetv&plan=free", last: true },
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1836244", last: true },
   ],
   "canal-sport-2-pl": [
@@ -778,6 +780,12 @@ const BACKUPS = {
 // (TulaWatch needs a login for every channel, so it cannot be
 // used; DamiTV's API answered 403 on 11 Nov 2026.)
 const DIRECT = {
+  // beIN Sports tile = beIN USA feed: direct native HLS, probed
+  // 6 Dec 2026 23:40 NPT (manifest 200, CORS *). Replaces the
+  // dead/ad-opening CDNLiveTV + Matchora embeds as first source.
+  "bein-sports": [
+    { source: "beIN USA (direct)", url: "https://tvsen6.aynaott.com/beinsports/index.m3u8" },
+  ],
   "bein-mena-1": [
     { source: "beIN USA (direct)", url: "https://tvsen6.aynaott.com/beinsports/index.m3u8" },
   ],
