@@ -256,7 +256,13 @@ const BACKUPS = {
     { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139027" },
   ],
   "bein-sports": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1836244" },
+    // CDNLiveTV beIN Sports HD US added 6 Dec 2026: the Matchora
+    // channel below loads its player but the stream behind it is
+    // dead ("Stream unavailable" in the user's Chrome), so it is
+    // demoted to last. CDNLiveTV verified same day: player page
+    // 200 and the HLS manifest + a segment behind it answered 200.
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20HD%20US&code=&user=cdnlivetv&plan=free" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1836244", last: true },
   ],
   "canal-sport-2-pl": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Canal%2B%20Sport%202%20FHD%20PL&code=&user=cdnlivetv&plan=free" },
@@ -1184,7 +1190,7 @@ export default async function handler(req, res) {
   const checkedP = Promise.all(
     backups.map(async (b) => {
       const ms = await pageLoads(b.url);
-      return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms };
+      return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms, last: Boolean(b.last) };
     })
   );
   const restP = Promise.all([directP, checkedP]).then(
@@ -1218,8 +1224,13 @@ export default async function handler(req, res) {
     // source that actually plays should run first, not the fastest
     // page that opens on a dead screen.
     const verified = checked.filter((s) => s.ok).sort((a, b) => a.ms - b.ms);
-    const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "TVNow247");
-    const verified104 = verified.filter((s) => s.source === "104game" || s.source === "TVNow247");
+    // Entries marked last:true in BACKUPS are known-dead streams
+    // behind a loading player page (e.g. Matchora beIN Sports,
+    // 6 Dec 2026): page speed must not promote them, so they go
+    // after every other verified embed, kept only as a fallback.
+    const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "TVNow247" && !s.last);
+    const verified104 = verified.filter((s) => (s.source === "104game" || s.source === "TVNow247") && !s.last);
+    const verifiedLast = verified.filter((s) => s.last);
     const unverified = checked.filter((s) => !s.ok);
     // Unverified embeds are only offered as extra fallbacks behind
     // a source that answered. When nothing answered, return empty
@@ -1230,9 +1241,10 @@ export default async function handler(req, res) {
     const rest = [
       ...(bintv ? [bintv] : []),
       ...directOk.map(({ ms, ...s }) => s),
-      ...verifiedPlayable.map(({ ms, ...s }) => s),
-      ...verified104.map(({ ms, ...s }) => s),
-      ...(hasWorking ? unverified.map(({ ms, ...s }) => s) : []),
+      ...verifiedPlayable.map(({ ms, last, ...s }) => s),
+      ...verified104.map(({ ms, last, ...s }) => s),
+      ...verifiedLast.map(({ ms, last, ...s }) => s),
+      ...(hasWorking ? unverified.map(({ ms, last, ...s }) => s) : []),
     ];
     // A direct stream whose manifest failed the server check is
     // still worth one native try when it is the ONLY thing a
