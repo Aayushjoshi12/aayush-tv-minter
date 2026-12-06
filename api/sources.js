@@ -2802,8 +2802,15 @@ const CLUB_TOKENS = new Set([
 // ("Stade Rennais" = Rennes, "Stade Brestois" = Brest) and
 // initialisms ("OB" = Odense Boldklub, listed as "Odense").
 const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense" };
+// Memoized: merge is O(entries x matches) namesMatch calls and
+// coreWords/norm regex chains dominated build CPU on Vercel
+// (mergeVerify 11.4s of a 17s build, 6 Dec 2026).
+const _coreCache = new Map();
 function coreWords(name) {
-  const words = String(name || "")
+  const key = String(name || "");
+  const hit = _coreCache.get(key);
+  if (hit) return hit;
+  const words = key
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
     .replace(/ß/g, "ss")
@@ -2811,7 +2818,22 @@ function coreWords(name) {
     .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
     .filter((w) => w && !CLUB_TOKENS.has(w))
     .map((w) => CORE_ALIASES[w] || w);
-  return words.length ? words : [];
+  const out = words.length ? words : [];
+  if (_coreCache.size > 5000) _coreCache.clear();
+  _coreCache.set(key, out);
+  return out;
+}
+const _qualCache = new Map();
+function qualKey(name) {
+  const key = String(name || "");
+  let v = _qualCache.get(key);
+  if (v === undefined) {
+    const qual = ["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+    v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
+    if (_qualCache.size > 5000) _qualCache.clear();
+    _qualCache.set(key, v);
+  }
+  return v;
 }
 // Richest display title wins on merge: full names beat 3-letter
 // codes ("Sale Sharks vs Exeter Chiefs" over "sal vs exe") and
@@ -2844,9 +2866,7 @@ function namesMatch(a, b) {
   const aw = coreWords(a);
   const bw = coreWords(b);
   if (!aw.length || !bw.length) return false;
-  const qual=["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
-  const qa=qual.filter(q=>norm(a).split(" ").includes(q)).join(","), qb=qual.filter(q=>norm(b).split(" ").includes(q)).join(",");
-  if(qa!==qb)return false;
+  if (qualKey(a) !== qualKey(b)) return false;
   const side = (short, long) =>
     short.every((w) => long.some((v) => wordMatch(w, v)));
   return side(aw, bw) || side(bw, aw);
