@@ -214,6 +214,7 @@ async function fetchLivetvWidget() {
 }
 const SF_EMBED = "https://strmfree.st/embed";
 const SF_KEY_API = "https://strmfree.st/get-stream-key";
+const SF_PROXY = "https://mret.balenshah.tech/sf-api/playlist";
 
 // --- dead embed-host guard (round 14) ---------------------------
 // Standing rule (30 Nov 2026): "if a server is not working,
@@ -1162,6 +1163,14 @@ function validateResolveInput(kind, ref, iframeUrl) {
 // plays. The one exception kept is is_external: an
 // external_url is a plain link to another provider, not a
 // minter-bound token.
+// 6 Dec 2026 (later): a second exception — the VM sf-proxy.
+// It runs the embed's own flow from the VM's single static IP
+// (fetch page, mint tokens, fetch playlist, proxy segments)
+// and re-serves it with open CORS, so the tokens are bound to
+// the one IP that also fetches everything else. The resolver
+// probes it per click and only hands out the native link when
+// the proxy answers with a real playlist right now; any doubt
+// keeps the embed below.
 async function resolveStreamfree(ref, iframeUrl) {
   const key = String(ref || "").trim();
   if (!key) return null;
@@ -1183,6 +1192,17 @@ async function resolveStreamfree(ref, iframeUrl) {
   ) {
     return { kind: "hls", url: String(keyInfo.external_url) };
   }
+  try {
+    const qm = String(embedUrl).replace(/\/+$/, "").match(/(\d{3,4}p)$/);
+    const plUrl = SF_PROXY + "?key=" + encodeURIComponent(key) +
+      "&q=" + (qm ? qm[1] : "1080p");
+    const pl = await fetchWithTimeout(plUrl, 4500)
+      .then((r) => (r.ok ? r.text() : ""))
+      .catch(() => "");
+    if (pl && pl.indexOf("#EXTM3U") !== -1) {
+      return { kind: "hls", url: plUrl };
+    }
+  } catch (e) {}
   return { kind: "iframe", url: embedUrl };
 }
 
