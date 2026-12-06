@@ -2350,10 +2350,18 @@ const RANK = {
 
 function rankKey(src) {
   if (!src) return 10;
+  if (typeof src._rankOverride === "number") return src._rankOverride;
   if (src.kind === "pit") return src.quality === "UHD" ? 6 : 7;
   return RANK[src.kind] != null ? RANK[src.kind] : 10;
 }
 
+function stripInternal(list) {
+  return list.map((s) => {
+    if (!s || (!s._rankOverride && !s._keepAdServer)) return s;
+    const { _rankOverride, _keepAdServer, ...rest } = s;
+    return rest;
+  });
+}
 function dedupeSources(list) {
   const seen = new Set();
   const out = [];
@@ -2398,7 +2406,7 @@ function isDaddy(src) {
 
 function hideAdServer(sources) {
   if (!sources.some((s) => DIRECT_KINDS[s.kind])) return sources;
-  const kept = sources.filter((s) => !isDaddy(s));
+  const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
   return kept.length ? kept : sources;
 }
 
@@ -2498,16 +2506,38 @@ function motorsportCompatible(a, b) {
 // Attach it to F1/F2 sessions so a pit-only event still has a
 // native server that plays in Chrome. Rank 5 puts it ahead of
 // pit HD (7), behind tvapp/taifood.
-function motorsportChannelSource(info) {
-  if (!info || (info.series !== "f1" && info.series !== "f2" && info.session !== "feature")) return null;
-  if (!["race", "feature", "sprint", "qualifying"].includes(info.session)) return null;
+function motorsportChannelSources(info) {
+  if (!info || (info.series !== "f1" && info.series !== "f2" && info.session !== "feature")) return [];
+  if (!["race", "feature", "sprint", "qualifying"].includes(info.session)) return [];
   const name = "Sky Sports F1 FHD UK";
-  return {
-    kind: "cdnlivetv",
-    ref: name + "||",
-    quality: "720p",
-    iframe: CDNLIVE_PLAYER + encodeURIComponent(name) + "&code=&user=cdnlivetv&plan=free",
-  };
+  // Evidence 6 Dec 2026 (Yas Marina F2): the cdnlivetv native
+  // manifest is 1080p H.264 + EAC3 5.1 audio (ffprobe) — Chrome
+  // MSE rejects EAC3 (bufferIncompatibleCodecsError), and the
+  // pit natives are likewise codec-dead in Chrome, so every
+  // native server failed. DAZN F1 FHD segments 503. The proven
+  // playable form is the DaddyLive Sky Sports F1 UK channel
+  // embed (stream-60, listed by DaddyLive for both the F2 Yas
+  // Marina race and the F1 Abu Dhabi GP; page 200, no
+  // X-Frame-Options; sandboxed popup-blocked pattern already
+  // proven for 353 daddy sources). Rank it ahead of pit (6.5)
+  // and keep it past hideAdServer: the direct natives it would
+  // be hidden behind cannot play in Chrome. The cdnlivetv
+  // native stays as a racer for browsers that decode EAC3.
+  return [
+    {
+      kind: "iframe",
+      ref: "https://thedaddy.li/stream/stream-60.php",
+      quality: "HD",
+      _rankOverride: 6.5,
+      _keepAdServer: true,
+    },
+    {
+      kind: "cdnlivetv",
+      ref: name + "||",
+      quality: "720p",
+      iframe: CDNLIVE_PLAYER + encodeURIComponent(name) + "&code=&user=cdnlivetv&plan=free",
+    },
+  ];
 }
 
 // Strip emoji / flags from a team name for display
@@ -2712,10 +2742,11 @@ module.exports = async (req, res) => {
     }
     const outMatches = matches
       .map((m) => {
-        const chSrc = motorsportChannelSource(m._ms);
-        if (chSrc && !m.sources.some((x) => x.kind === chSrc.kind && x.ref === chSrc.ref)) {
-          m.sources.push(chSrc);
-          m._rank.push(rankKey(chSrc));
+        for (const chSrc of motorsportChannelSources(m._ms)) {
+          if (!m.sources.some((x) => x.kind === chSrc.kind && x.ref === chSrc.ref)) {
+            m.sources.push(chSrc);
+            m._rank.push(rankKey(chSrc));
+          }
         }
         const order = m.sources
           .map((s, i) => ({ s, r: m._rank[i] }))
@@ -2724,7 +2755,7 @@ module.exports = async (req, res) => {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        const sources = hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(order), deadHosts)));
+        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(order), deadHosts))));
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -2749,13 +2780,15 @@ module.exports = async (req, res) => {
         (namesMatch(e.home, away) && namesMatch(e.away, home))
       );
     });
-    const qCh = motorsportChannelSource(
+    const qChs = motorsportChannelSources(
       qMs && !qMs.series && hits.length
         ? motorsportInfo(hits[0].home, hits[0].away, hits[0].league, hits[0].sport) || qMs
         : qMs
     );
-    if (qCh && !hits.some((e) => e.src.kind === qCh.kind && e.src.ref === qCh.ref)) {
-      hits.push({ src: qCh, startTs: null, status: "" });
+    for (const qCh of qChs) {
+      if (!hits.some((e) => e.src.kind === qCh.kind && e.src.ref === qCh.ref)) {
+        hits.push({ src: qCh, startTs: null, status: "" });
+      }
     }
     const ordered = hits
       .map((e) => ({ src: e.src, r: rankKey(e.src) }))
@@ -2767,7 +2800,7 @@ module.exports = async (req, res) => {
     out = {
       home,
       away,
-      sources: hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(ordered), deadHosts))),
+      sources: stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dedupeSources(ordered), deadHosts)))),
       startTs: startTsList.length ? Math.min(...startTsList) : null,
       status: hits.some((e) => e.status === "live")
         ? "live"
