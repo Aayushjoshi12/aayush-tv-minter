@@ -77,11 +77,12 @@ function cors(res) {
   res.setHeader("Access-Control-Allow-Headers", "*");
 }
 
-function json(res, status, obj) {
+function json(res, status, obj, headers) {
   cors(res);
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
+  if (headers) for (const k in headers) res.setHeader(k, headers[k]);
   res.end(JSON.stringify(obj));
 }
 
@@ -475,89 +476,70 @@ async function resolveViaVkspeed(epUrl, part) {
 // `inconclusive`, and the caller then keeps the episode (assumes
 // playable) instead of hiding it. Only a clean "link absent on all
 // three, every fetch succeeded" is a definitive not-playable.
+// Deep check (6 Dec 2026): link existence is NOT playable. BB Telugu
+// Ep83-85 had a YoDesi link (check said playable) but the MegaPlays
+// qualities endpoint 502s for every part, so resolve failed after
+// Play-latest enabled. Check now races the SAME deep resolvers
+// resolve uses (SerialHub + YoDesi at once, Vkspeed staggered 1.5s
+// for quality/load), first success wins, 8s deadline. Results are
+// cached per episode (positive 30 min, negative 3 min) and shared
+// in-flight, so a 50-card Latest grid + show page re-checks are
+// mostly cache hits instead of serial upstream probes.
+const CHECK_CACHE = new Map(); // epUrl -> { at, src|null }
+const CHECK_INFLIGHT = new Map();
+function withDeadline(promise, ms) {
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("deadline")), ms)),
+  ]);
+}
+async function resolveFallbacks(epUrl, part) {
+  // Staggered race: 720p sources first, 360p Vkspeed joins after
+  // 1.5s if neither has answered. First success wins; if all fail,
+  // rethrow YoDesi's parts error when it carried one.
+  const attempts = [
+    resolveViaSerialHub(epUrl, part),
+    resolveViaYoDesi(epUrl, part),
+    new Promise((res) => setTimeout(res, 1500)).then(() =>
+      resolveViaVkspeed(epUrl, part)
+    ),
+  ];
+  try {
+    return await Promise.any(attempts);
+  } catch (agg) {
+    const errs = (agg && agg.errors) || [];
+    const withParts = errs.find((e) => e && e.parts);
+    if (withParts) throw withParts;
+    throw new Error("not on any fallback");
+  }
+}
 async function checkPlayable(epUrl) {
-  const m = epUrl.match(
-    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
-  );
-  if (!m) throw new Error("cannot parse show/date from episode URL");
-  const showSlug = m[1];
-  const dateSlug = m[2].toLowerCase();
-  const variants = slugVariants(showSlug);
-  let inconclusive = false;
-  // One retry on a thrown fetch (timeout/5xx): a single slow answer
-  // must not leave the check "unknown", because unknown keeps a
-  // broken episode listed (Bigg Boss Telugu, 6 Dec 2026). A 404
-  // still returns null immediately — that is a clean miss.
-  const get404 = async (url) => {
+  const hit = CHECK_CACHE.get(epUrl);
+  if (hit) {
+    const ttl = hit.src ? 30 * 60 * 1000 : 3 * 60 * 1000;
+    if (Date.now() - hit.at < ttl) {
+      if (hit.src) return hit.src;
+      throw new Error("not on any fallback");
+    }
+    CHECK_CACHE.delete(epUrl);
+  }
+  if (CHECK_INFLIGHT.has(epUrl)) return CHECK_INFLIGHT.get(epUrl);
+  const p = (async () => {
     try {
-      return await fetchTextOr404(url, {}, 2500);
-    } catch (_) {
-      return await fetchTextOr404(url, {}, 4000);
+      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 8000);
+      CHECK_CACHE.set(epUrl, { at: Date.now(), src: alt.source });
+      return alt.source;
+    } catch (e) {
+      if (e && e.message === "deadline") return "unknown";
+      CHECK_CACHE.set(epUrl, { at: Date.now(), src: null });
+      throw e;
+    } finally {
+      CHECK_INFLIGHT.delete(epUrl);
+      if (CHECK_CACHE.size > 5000) CHECK_CACHE.clear();
     }
-  };
-  // SerialHub: show page -> episode link for this date (no ordinal).
-  try {
-    const shDate = dateSlug.replace(/^(\d+)(st|nd|rd|th)-/, "$1-");
-    for (const variant of variants) {
-      const linkRe = new RegExp(
-        'href="(https?://serialhub\\.live/' + escRe(variant) + '-episode-[^"]*' + escRe(shDate) + '[^"]*)"'
-      );
-      const showHtml = await get404(SERIALHUB + "/" + variant + "/");
-      if (showHtml && linkRe.test(showHtml)) return "serialhub";
-    }
-  } catch (_) { inconclusive = true; }
-  // YoDesi: category page, then search, per variant. The link must
-  // carry the show slug — a date-only match hits other shows'
-  // sidebar episodes and kept broken episodes listed (6 Dec audit).
-  try {
-    for (const variant of variants) {
-      const linkRe = new RegExp(
-        'href="(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'
-      );
-      const catHtml = await get404(YODESI + "/category/" + variant + "/");
-      if (catHtml && linkRe.test(catHtml)) return "yodesi";
-      const q = encodeURIComponent(variant.replace(/-/g, " "));
-      const searchHtml = await get404(YODESI + "/search/?s=" + q);
-      if (searchHtml && linkRe.test(searchHtml)) return "yodesi";
-    }
-  } catch (_) { inconclusive = true; }
-  // Vkspeed (desiserials.watch): category page, then search, per variant.
-  try {
-    for (const variant of variants) {
-      const linkRe = new RegExp(
-        'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
-      );
-      const q = encodeURIComponent(variant.replace(/-/g, " "));
-      let epLink = null;
-      for (const u of [
-        DESISERIALS_WATCH + "/category/" + variant + "/",
-        DESISERIALS_WATCH + "/?s=" + q,
-      ]) {
-        const html = await get404(u);
-        const lm = html && html.match(linkRe);
-        if (lm) { epLink = lm[1].replace(/&amp;/g, "&"); break; }
-      }
-      if (epLink) {
-        // Link existence is not enough here: older episodes' players
-        // migrated to sibling hosts whose files are dead (no_video),
-        // while working episodes embed vkspeed.com directly
-        // (6 Dec audit: 10 newest episodes checked playable but
-        // could not resolve). Verify the live embed pattern.
-        const epHtml = await get404(epLink);
-        const emb = epHtml && epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
-        if (emb) {
-          // Dead files serve a shell with no packed player setup;
-          // working embeds carry it. Verify before listing.
-          const embHtml = await get404("https://vkspeed.com/embed-" + emb[1] + ".html");
-          if (embHtml && embHtml.includes("eval(function(p,a,c,k,e,d)")) {
-            return "vkspeed";
-          }
-        }
-      }
-    }
-  } catch (_) { inconclusive = true; }
-  if (inconclusive) return "unknown";
-  throw new Error("not on any fallback");
+  })();
+  CHECK_INFLIGHT.set(epUrl, p);
+  return p;
 }
 
 // Parse a category page into episode objects. The page carries the
@@ -607,8 +589,12 @@ module.exports = async (req, res) => {
   // requests per episode + seek bursts): generous scoped bucket.
   // Resolve/list/sub calls are one-per-tap: 60/min, burst 30.
   const isVideoProxy = !!(req.query && req.query.video);
-  if (isVideoProxy
-    ? rateLimited(req, 600, 120, "video")
+  const isCheck = !!(req.query && req.query.check);
+  // Checks: a Latest grid (50) + show page (20+) verify in one burst;
+  // the old shared 60/min bucket 429'd them, and the page retried
+  // into stuck Checking / wrongly hidden episodes (6 Dec 2026).
+  if (isVideoProxy || isCheck
+    ? rateLimited(req, 600, 120, isVideoProxy ? "video" : "check")
     : rateLimited(req, 60, 30)) {
     res.setHeader("Retry-After", "60");
     return json(res, 429, { error: "Too many requests" });
@@ -832,9 +818,12 @@ module.exports = async (req, res) => {
     }
     try {
       const src = await checkPlayable(checkUrl);
-      return json(res, 200, { playable: true, source: src });
+      if (src === "unknown") return json(res, 200, { playable: null });
+      return json(res, 200, { playable: true, source: src },
+        { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600" });
     } catch (e) {
-      return json(res, 200, { playable: false });
+      return json(res, 200, { playable: false },
+        { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300" });
     }
   }
 
@@ -847,7 +836,7 @@ module.exports = async (req, res) => {
 
   try {
     // 1. Episode page -> getlink.php URL with v/part2/.../partN tokens.
-    const page = await fetchText(epUrl, {});
+    const page = await fetchText(epUrl, {}, 3500);
     const glMatch = page.match(
       /freezod\.searchping\.com\/desitashan\/getlink\.php\?[^"'<>\s]+/
     );
@@ -926,29 +915,22 @@ module.exports = async (req, res) => {
     });
   } catch (e) {
     // Desi Tashan is gated (Turnstile) since 30 Nov 2026, so step 1
-    // fails for every episode — fall back through SerialHub/Bunny
-    // (plain CDN HLS, 720p), then YoDesi/MegaPlays (720p), then
-    // Vkspeed via desiserials.watch (360p, widest show coverage).
+    // fails for every episode — race the fallbacks (SerialHub/Bunny
+    // + YoDesi/MegaPlays 720p, Vkspeed 360p staggered) instead of
+    // trying them serially, which stacked their timeouts past the
+    // function limit on dead episodes (6 Dec 2026).
     try {
-      const alt = await resolveViaSerialHub(epUrl, part);
+      const alt = await withDeadline(resolveFallbacks(epUrl, part), 8500);
+      if (part === 1) CHECK_CACHE.set(epUrl, { at: Date.now(), src: alt.source });
       return json(res, 200, alt);
     } catch (e2) {
-      try {
-        const alt = await resolveViaYoDesi(epUrl, part);
-        return json(res, 200, alt);
-      } catch (e3) {
-        try {
-          const alt = await resolveViaVkspeed(epUrl, part);
-          return json(res, 200, alt);
-        } catch (e4) {
-          if (e3.parts) {
-            return json(res, 404, { error: "part " + part + " not available", parts: e3.parts });
-          }
-          return json(res, 502, {
-            error: "Could not play this episode yet. Please try again later.",
-          });
-        }
+      if (part === 1) CHECK_CACHE.set(epUrl, { at: Date.now(), src: null });
+      if (e2 && e2.parts) {
+        return json(res, 404, { error: "part " + part + " not available", parts: e2.parts });
       }
+      return json(res, 502, {
+        error: "Could not play this episode yet. Please try again later.",
+      });
     }
   }
 };
