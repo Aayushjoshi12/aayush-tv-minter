@@ -47,7 +47,9 @@
 //      last resort (same as before).
 // None of the backup hosts sends X-Frame-Options, and matchora
 // sends `frame-ancestors *`, so their player pages can be embedded
-// in the site's iframe (verified 11 Nov 2026).
+// in the site's iframe (verified 11 Nov 2026; matchora moved
+// .to -> .st with the same embed ids, re-verified 6 Dec 2026
+// after matchora.to went NXDOMAIN).
 //
 // ENDPOINT: GET /api/resolve?ch=<key>
 //   -> 200 {"url", "expires", "kind", "source", "sources": [
@@ -222,7 +224,7 @@ const CHANNELS = {
 const BACKUPS = {
   "dazn-laliga": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/51" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2139024" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139024" },
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/52" },
   ],
   "movistar-laliga": [
@@ -243,7 +245,7 @@ const BACKUPS = {
   ],
   "bein-mena-1": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/1" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/49226" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/49226" },
   ],
   "espn": [
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=espn" },
@@ -251,10 +253,10 @@ const BACKUPS = {
   ],
   "dazn-1-es": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/56" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2139027" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139027" },
   ],
   "bein-sports": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1836244" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1836244" },
   ],
   "canal-sport-2-pl": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Canal%2B%20Sport%202%20FHD%20PL&code=&user=cdnlivetv&plan=free" },
@@ -272,70 +274,70 @@ const BACKUPS = {
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Canal%2B%20Sport%20FHD%20PL&code=&user=cdnlivetv&plan=free" },
   ],
   "dazn-f1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2139025" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139025" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=DAZN%20F1%20FHD&code=&user=cdnlivetv&plan=free" },
   ],
   "espn-deportes": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/71" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1921358" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1921358" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/375/" },
   ],
   "espn2": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/88" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1356493" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1356493" },
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=espn2" },
   ],
   "espnews": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/45578" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/45578" },
   ],
   "espnu": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/90958" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/90958" },
   ],
   "fox-deportes": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/70" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/90292" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/90292" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/643/" },
   ],
   "fox-sports-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1520176" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1520176" },
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=fox1ar" },
   ],
   "fox-sports-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1520171" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1520171" },
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=fox2ar" },
   ],
   "fox-sports-507": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/646965" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/646965" },
   ],
   "go3-sport-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917657" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917657" },
   ],
   "go3-sport-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917656" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917656" },
   ],
   "go3-sport-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917655" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917655" },
   ],
   "golf-channel": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2151721" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2151721" },
   ],
   "mlb-network": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2138998" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2138998" },
   ],
   "movistar-deportes": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/25355" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/25355" },
   ],
   "movistar-deportes-2": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Movistar%20Deportes%202%20FHD&code=&user=cdnlivetv&plan=free" },
   ],
   "nba-tv": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1920053" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1920053" },
   ],
   "nfl-network": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2139001" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2139001" },
   ],
   "nhl-network": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2151620" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2151620" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/663/" },
   ],
   "sky-sport-1-nz": [
@@ -347,7 +349,7 @@ const BACKUPS = {
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/589/" },
   ],
   "sky-sport-24": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692437" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692437" },
   ],
   "sky-sport-3-nz": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sky%20Sport%203%20NZ&code=&user=cdnlivetv&plan=free" },
@@ -373,146 +375,146 @@ const BACKUPS = {
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/596/" },
   ],
   "sky-sport-bundesliga": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917532" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917532" },
   ],
   "sky-sport-select-nz": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sky%20Sport%20Select%20NZ&code=&user=cdnlivetv&plan=free" },
   ],
   "sky-sport-uno": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692391" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692391" },
   ],
   "sky-sports": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/79481" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/79481" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/36/" },
   ],
   "sky-sports-action": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917635" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917635" },
   ],
   "sky-sports-cricket": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917637" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917637" },
   ],
   "sky-sports-f1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917634" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917634" },
   ],
   "sky-sports-football": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917622" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917622" },
   ],
   "sky-sports-golf": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917633" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917633" },
   ],
   "sky-sports-mix": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917632" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917632" },
   ],
   "sky-sports-news": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917638" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917638" },
   ],
   "sky-sports-racing": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917629" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917629" },
   ],
   "sky-sports-tennis": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917628" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917628" },
   ],
   "sportdigital-fussball": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1697000" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1697000" },
   ],
   "tennis-channel": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/811667" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/811667" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/40/" },
   ],
   "tnt-sports-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1047261" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1047261" },
   ],
   "tnt-sports-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1047262" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1047262" },
   ],
   "tnt-sports-4": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1047263" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1047263" },
   ],
   "tsn1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/904216" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/904216" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/111/" },
   ],
   "tyc-sports-internacional": [
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=tycinternacional" },
   ],
   "willow-cricket": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/45463" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/45463" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/346/" },
   ],
   "eurosport-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1913128" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913128" },
   ],
   "eurosport-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1913126" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1913126" },
   ],
   "espn-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/890657" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/890657" },
     { kind: "embed", source: "StreamTP", url: "https://streamtp-golden1.click/global1.php?stream=espn3" },
   ],
   "dazn-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317037" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317037" },
   ],
   "dazn-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317038" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317038" },
   ],
   "dazn-4": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317039" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317039" },
   ],
   "dazn-5": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317040" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317040" },
   ],
   "dazn-combat": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917694" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917694" },
   ],
   "bein-sports-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1660411" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660411" },
   ],
   "bein-sports-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1660409" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660409" },
   ],
   "cbs-sports-golazo-network": [
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/308/" },
   ],
   "premier-sports-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1032487" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1032487" },
   ],
   "premier-sports-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1032486" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1032486" },
   ],
   "star-sports-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/282677" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282677" },
   ],
   "star-sports-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/282673" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282673" },
   ],
   "star-sports-select-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/282675" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282675" },
   ],
   "star-sports-select-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/282676" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282676" },
   ],
   "supersport-premier-league": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/833281" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/833281" },
   ],
   "supersport-football": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/144417" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/144417" },
   ],
   "tsn-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/177345" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/177345" },
   ],
   "sportsnet-one": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1920740" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1920740" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/411/" },
   ],
   "sportsnet-360": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1920742" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1920742" },
   ],
   "tnt-sports-5": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1004550" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1004550" },
   ],
 
   "arena-sport-1-bih": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2011095" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2011095" },
   ],
   "bein-max-4-francais": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20Max%204%20HD%20FR&code=&user=cdnlivetv&plan=free" },
@@ -529,17 +531,17 @@ const BACKUPS = {
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20Max%207%20HD%20FR&code=&user=cdnlivetv&plan=free" },
   ],
   "bein-sports-francais-1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1660413" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660413" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20SPORTS%201%20FR%20HD&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/116/" },
   ],
   "bein-sports-francais-2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1660411" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660411" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20SPORTS%202%20FR%20HD&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/117/" },
   ],
   "bein-sports-francais-3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1660409" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660409" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%203%20HD%20FR&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/118/" },
   ],
@@ -547,31 +549,31 @@ const BACKUPS = {
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=beIN%20Sports%20Xtra%20FHD%20US&code=&user=cdnlivetv&plan=free" },
   ],
   "canal-sport-6-pl": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2011083" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2011083" },
   ],
   "dazn-1-germany": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/123" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317036" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317036" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=DAZN%201%20FHD%20DE&code=&user=cdnlivetv&plan=free" },
   ],
   "dazn-1-italia": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317036" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317036" },
   ],
   "dazn-1-portugal": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317036" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317036" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=DAZN%201%20FHD%20PT&code=&user=cdnlivetv&plan=free" },
   ],
   "dazn-1-usa": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317036" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317036" },
   ],
   "dazn-2-germany": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/124" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317037" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317037" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=DAZN%202%20FHD%20DE&code=&user=cdnlivetv&plan=free" },
   ],
   "dazn-2-spain": [
     { kind: "embed", source: "104game", url: "https://104game.click/player/1/57" },
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/317037" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/317037" },
   ],
   "eleven-sports-1": [
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Eleven%20Sports%201%20FHD%20PL&code=&user=cdnlivetv&plan=free" },
@@ -601,19 +603,19 @@ const BACKUPS = {
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=FOX%20Sports%20506%20HD%20AU&code=&user=cdnlivetv&plan=free" },
   ],
   "hub-sports-1-singapore": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2065811" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2065811" },
   ],
   "hub-sports-2-singapore": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2065810" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2065810" },
   ],
   "hub-sports-3-singapore": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2065809" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2065809" },
   ],
   "hub-sports-4-singapore": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2065808" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2065808" },
   ],
   "hub-sports-5-singapore": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/2065807" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/2065807" },
   ],
   "polsat-sport-1": [
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/47/" },
@@ -626,49 +628,49 @@ const BACKUPS = {
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/129/" },
   ],
   "premier-sports-1-ie": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1032487" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1032487" },
   ],
   "premier-sports-2-ie": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1032486" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1032486" },
   ],
   "sky-sport-arena-it": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692434" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692434" },
   ],
   "sky-sport-calcio-it": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692415" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692415" },
   ],
   "sky-sport-f1-italia": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692427" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692427" },
   ],
   "sky-sport-max-it": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/1917708" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1917708" },
   ],
   "sky-sport-motogp-it": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692421" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692421" },
   ],
   "sky-sport-tennis-it": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/692432" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/692432" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/576/" },
   ],
   "sport-tv1": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/148671" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/148671" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sport%20TV%201%20FHD%20PT&code=&user=cdnlivetv&plan=free" },
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/49/" },
   ],
   "sport-tv2": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/148670" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/148670" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sport%20TV%202%20FHD%20PT&code=&user=cdnlivetv&plan=free" },
   ],
   "sport-tv3": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/148669" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/148669" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sport%20TV%203%20HD%20PT&code=&user=cdnlivetv&plan=free" },
   ],
   "sport-tv4": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/148668" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/148668" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sport%20TV%204%20HD%20PT&code=&user=cdnlivetv&plan=free" },
   ],
   "sport-tv5": [
-    { kind: "embed", source: "Matchora", url: "https://matchora.to/embed/channel/148667" },
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/148667" },
     { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Sport%20TV%205%20HD%20PT&code=&user=cdnlivetv&plan=free" },
   ],
   "tudn": [
@@ -678,7 +680,83 @@ const BACKUPS = {
   ],
   "willow-cricket-2": [
     { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/598/" },
-  ],};
+  ],
+  // Added 6 Dec 2026: channels that had no backup at all (native
+  // upstream manifest 404s), from DaddyLive player5/10/19 JSONs
+  // and CDNLiveTV name probes (bogus names 404 there, so a 200
+  // means the channel exists). Every URL below answered 200.
+  "bein-sports-mena-2": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660411" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%202%20FHD%20KSA&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-3": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660409" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%203%20FHD%20KSA&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-4": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660407" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%204%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-5": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660405" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%205%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-6": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660403" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%206%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-7": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1660401" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%207%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-8": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1330464" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%208%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "bein-sports-mena-9": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1330465" },
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=VIP%20beIN%20SPORTS%209%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "cbs-sports-network": [
+    { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/308/" },
+  ],
+  "motogp-channel": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=MotoGP%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "movistar-deportes-3": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Movistar%20Deportes%203%20FHD&code=&user=cdnlivetv&plan=free" },
+  ],
+  "movistar-plus": [
+    { kind: "embed", source: "TVNow247", url: "https://tvnow247.top/embed/437/" },
+  ],
+  "nbc-sports-bay-area": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=NBC%20Sports%20Bay%20Area&code=&user=cdnlivetv&plan=free" },
+  ],
+  "nbc-sports-philadelphia": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=NBC%20Sports%20Philadelphia&code=&user=cdnlivetv&plan=free" },
+  ],
+  "polsat-sport-fight": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Polsat%20Sport%20Fight%20FHD%20PL&code=&user=cdnlivetv&plan=free" },
+  ],
+  "sony-sports-network": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282670" },
+  ],
+  "sony-sports-network-2": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282671" },
+  ],
+  "sony-sports-network-3": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/282672" },
+  ],
+  "sony-sports-network-4": [
+    { kind: "embed", source: "Matchora", url: "https://matchora.st/embed/channel/1114579" },
+  ],
+  "ufc-fight-pass-24-7": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=UFC%20Fight%20Pass&code=&user=cdnlivetv&plan=free" },
+  ],
+  "unite8-sports-1-zee-caf": [
+    { kind: "embed", source: "CDNLiveTV", url: "https://cdnlivetv.tv/api/v1/channels/player/?name=Zee%20CAF&code=&user=cdnlivetv&plan=free" },
+  ],
+};
 
 // Direct native streams (added 2026-11-11): DaddyLive's
 // player9.json DOES list direct https .m3u8 feeds for two of the
@@ -948,14 +1026,23 @@ async function resolveBintv(path) {
   if (!page.ok) throw new Error(`Player page ${page.status}`);
   const html = await page.text();
 
-  const decoded = decodePlayerScript(html);
-  // Ticket URL, two shapes (26 Nov 2026): the player now puts it in
-  // a plain CFG object — {"ticketUrl":"https://tims-001.../p/<hex>"} —
-  // where it used to call loadStreamUrl("..."). Try the new shape
-  // first, keep the old one as a fallback in case it comes back.
-  const cfgTicket = decoded.match(/"ticketUrl"\s*:\s*"(https?:\/\/[^"]+)"/);
-  const oldTicket = decoded.match(/loadStreamUrl\("(https?:\/\/[^"]+)"/);
-  const ticket = (cfgTicket && cfgTicket[1]) || (oldTicket && oldTicket[1]);
+  // Ticket URL, three shapes. Current (6 Dec 2026): the player
+  // page is a small shell carrying <meta name="tk" content="<hex>">
+  // and the external bundle builds
+  // https://tims-001.servehttp.com/p/<tk> from it. Before that the
+  // decoded inline script held a CFG {"ticketUrl":".../p/<hex>"}
+  // (26 Nov 2026), and before that a loadStreamUrl("...") call.
+  // Try newest first, keep the older shapes as fallbacks.
+  let ticket = null;
+  const metaTk = html.match(/<meta name="tk" content="([0-9a-fA-F]+)"/);
+  if (metaTk) {
+    ticket = "https://tims-001.servehttp.com/p/" + metaTk[1];
+  } else {
+    const decoded = decodePlayerScript(html);
+    const cfgTicket = decoded.match(/"ticketUrl"\s*:\s*"(https?:\/\/[^"]+)"/);
+    const oldTicket = decoded.match(/loadStreamUrl\("(https?:\/\/[^"]+)"/);
+    ticket = (cfgTicket && cfgTicket[1]) || (oldTicket && oldTicket[1]);
+  }
   if (!ticket) throw new Error("Ticket URL not found");
 
   const ticketRes = await fetchWithTimeout(
@@ -1134,12 +1221,18 @@ export default async function handler(req, res) {
     const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "TVNow247");
     const verified104 = verified.filter((s) => s.source === "104game" || s.source === "TVNow247");
     const unverified = checked.filter((s) => !s.ok);
+    // Unverified embeds are only offered as extra fallbacks behind
+    // a source that answered. When nothing answered, return empty
+    // (site shows OFFLINE) instead of handing the browser a dead
+    // embed page — that is how the matchora.to DNS-error page
+    // reached the user on 6 Dec 2026.
+    const hasWorking = Boolean(bintv) || directOk.length > 0 || verified.length > 0;
     const rest = [
       ...(bintv ? [bintv] : []),
       ...directOk.map(({ ms, ...s }) => s),
       ...verifiedPlayable.map(({ ms, ...s }) => s),
       ...verified104.map(({ ms, ...s }) => s),
-      ...unverified.map(({ ms, ...s }) => s),
+      ...(hasWorking ? unverified.map(({ ms, ...s }) => s) : []),
     ];
     // A direct stream whose manifest failed the server check is
     // still worth one native try when it is the ONLY thing a
