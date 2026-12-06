@@ -1751,7 +1751,7 @@ async function collectTvapp(home, away, listMode) {
   }
   const q =
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
-  let data = await fetchJson(TVAPP_API + "/find" + q);
+  let data = await fetchJson(TVAPP_API + "/find" + q).catch(() => null); // 404 = variant miss, fall through to catalogue scan
   if (!data || !data.id) {
     // /find misses name variants ("rennes" for its own
     // "Stade Rennais vs Brest") — scan the catalogue with the
