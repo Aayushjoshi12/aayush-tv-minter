@@ -547,6 +547,9 @@ function jsonNoStore(res, status, obj) {
 // Lowercase, strip accents, keep letters+digits only.
 function norm(s) {
   return String(s || "")
+    .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
+    .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
+    .replace(/ß/g, "ss")
     .normalize("NFD")
     .replace(/[̀-ͯ]/g, "")
     .toLowerCase()
@@ -2692,17 +2695,40 @@ function dropSameFeedEmbed(sources) {
 const CLUB_TOKENS = new Set([
   "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
   "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
-  "ifk", "bk", "de", "club",
+  "ifk", "bk", "de", "club", "stade",
 ]);
+// Name variants upstreams use for the SAME team that no prefix
+// rule bridges (6 Dec 2026 upcoming catalogue): demonym forms
+// ("Stade Rennais" = Rennes, "Stade Brestois" = Brest) and
+// initialisms ("OB" = Odense Boldklub, listed as "Odense").
+const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense" };
 function coreWords(name) {
   const words = String(name || "")
+    .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
+    .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
+    .replace(/ß/g, "ss")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
-    .filter((w) => w && !CLUB_TOKENS.has(w));
+    .filter((w) => w && !CLUB_TOKENS.has(w))
+    .map((w) => CORE_ALIASES[w] || w);
   return words.length ? words : [];
+}
+// Richest display title wins on merge: full names beat 3-letter
+// codes ("Sale Sharks vs Exeter Chiefs" over "sal vs exe") and
+// proper-case beats all-lowercase catalogue spellings.
+function titleRichness(home, away) {
+  const t = cleanName(home) + " " + cleanName(away);
+  let score = t.replace(/[^A-Za-zÀ-ÿ]/g, "").length;
+  if (/[A-ZÀ-Þ]/.test(t)) score += 4;
+  return score;
 }
 function wordMatch(w, v) {
   if (w === v) return true;
+  // 3-letter catalogue codes are the first 3 letters of the
+  // team word ("sal" = Sale Sharks, "exe" = Exeter Chiefs).
+  // Pair matching (both sides must match) keeps this safe.
+  if (w.length === 3 && v.length > 3 && v.startsWith(w)) return true;
+  if (v.length === 3 && w.length > 3 && w.startsWith(v)) return true;
   // "inter"~"internazionale", "milan"~"milano": shared prefix of
   // 4+; substring alone is NOT enough ("kansas" inside
   // "arkansas" merged two different fixtures).
@@ -3018,7 +3044,11 @@ module.exports = async (req, res) => {
         matches.push(m);
       }
       if (eMs && (!m._ms || (!m._ms.series && eMs.series))) m._ms = eMs;
-      if (!m.league && e.league) m.league = e.league;
+      if (titleRichness(e.home, e.away) > titleRichness(m.home, m.away)) {
+        m.home = cleanName(e.home);
+        m.away = cleanName(e.away);
+      }
+      if (e.league && String(e.league).length > String(m.league || "").length) m.league = e.league;
       if (!m.sport && e.sport) m.sport = e.sport;
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
       if (e.status === "live") m.status = "live";
