@@ -2312,6 +2312,8 @@ async function collectZicotv() {
     "dlhd.pk",
     "thedaddy.li",
     "vcdn-4758.website",
+    "sportio.cc", // parked for-sale lander, proven 6 Dec 2026 (probe from Vercel times out, so hard-block)
+    "bestembeds.buzz", // CF Website Access Blocked, proven 6 Dec 2026
   ];
   for (const e of arr) {
     if (!e || typeof e !== "object") continue;
