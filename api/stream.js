@@ -183,7 +183,7 @@ export default async function handler(req, res) {
         "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
         "setInterval(function(){clean();try{var pl=document.body;" +
-        "if(pl)parent.postMessage('DDDOM:'+Array.from(pl.querySelectorAll('*')).slice(0,60).map(function(e){" +
+        "if(pl)parent.postMessage('DDDOM:'+Array.from(pl.querySelectorAll('*')).filter(function(e){return e.shadowRoot||e.tagName==='IFRAME'||e.tagName==='CANVAS'}).map(function(e){" +
         "return e.tagName+(e.id?'#'+e.id:'')+(e.className&&typeof e.className==='string'?'.'+e.className.split(' ').join('.'):'')}).join(' | ').slice(0,900),'*')}catch(e){}},2000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
