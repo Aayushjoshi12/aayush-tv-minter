@@ -163,9 +163,12 @@ export default async function handler(req, res) {
       // Strip inline ad calls (aclib popunder / overlay zones).
       html = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, (m) =>
         /aclib|runPop|runBanner|zoneId/.test(m) && m.length < 5000 ? "" : m);
-      const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st blob: data:; " +
-        "connect-src * blob: data:; media-src * blob: data:; img-src * data: blob:; style-src 'unsafe-inline' *; " +
-        "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src * data:";
+      // Block JW ad system hosts (connatix/usrpubtrck/jwplatform
+      // VAST) while allowing player + manifest edge (*.top).
+      const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st https://ssl.p.jwpcdn.com blob: data:; " +
+        "connect-src https://dembed.st https://challenges.cloudflare.com https://cdn.jsdelivr.net https://entitlements.jwplayer.com https://ssl.p.jwpcdn.com https://*.top blob: data:; " +
+        "media-src https://*.top https://dembed.st blob: data:; img-src https://dembed.st https://ssl.p.jwpcdn.com data: blob:; style-src 'unsafe-inline' https://dembed.st https://ssl.p.jwpcdn.com; " +
+        "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://ssl.p.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
         '<meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
@@ -182,7 +185,7 @@ export default async function handler(req, res) {
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
         "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
-        "setInterval(function(){clean();try{parent.postMessage('DDNET:'+performance.getEntriesByType('resource').map(function(r){try{return new URL(r.name).hostname}catch(e){return ''}}).filter(function(v,i,a){return v&&a.indexOf(v)===i}).join(','),'*')}catch(e){}},3000);})();</" + "script>");
+        "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
