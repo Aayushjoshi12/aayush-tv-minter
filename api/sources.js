@@ -2420,10 +2420,12 @@ async function collectDaddy() {
         status,
         src: {
           kind: "iframe",
-          // Direct player embed, skipping the thedaddy.li outer page
-          // (ad blob + histats): dembed.st/premiumtv/daddy.php?id=N is
-          // the exact iframe that page loads (verified 6 Dec 2026).
-          ref: "https://dembed.st/premiumtv/daddy.php?id=" + id,
+          // dlhd stream page (7 Dec 2026): dembed.st direct embed
+          // now serves "Not allowed to stream" in the user's Chrome
+          // for most ids, while dlhd.st/stream/stream-N.php (same
+          // channel id, redirects to thedaddy player) plays picture
+          // tap-tested same night. Sandbox in player blocks its ads.
+          ref: "https://dlhd.st/stream/stream-" + id + ".php",
           quality: "",
         },
       });
@@ -3012,7 +3014,7 @@ function motorsportChannelSources(info) {
   return [
     {
       kind: "iframe",
-      ref: "https://dembed.st/premiumtv/daddy.php?id=60", // direct player, see collectDaddy
+      ref: "https://dlhd.st/stream/stream-60.php", // see collectDaddy (7 Dec 2026 dlhd switch)
       quality: "HD",
       _rankOverride: 6.5,
       _keepAdServer: true,
