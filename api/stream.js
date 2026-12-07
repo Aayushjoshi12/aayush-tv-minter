@@ -180,7 +180,7 @@ export default async function handler(req, res) {
         "document.querySelectorAll('div').forEach(function(d){var t=(d.innerText||'').trim();" +
         "if(t.length<90&&/Reward Zone|Is your browser Firefox/.test(t)&&!d.querySelector('video'))d.remove()});" +
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
-        "document.querySelectorAll('button').forEach(function(b){var t=(b.innerText||'').trim();" +
+        "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
         "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
