@@ -192,11 +192,14 @@ async function fetchLivetvWidget() {
     return livetvMemo.html;
   }
   let html = "";
+  // Mirror first (7 Dec 2026): 910 hangs from datacentre IPs and
+  // ate the whole 4s leg cap before the mirror was tried; 902
+  // answers in ~1s with the same widget.
   try {
-    html = await fetchText(LIVETV_WIDGET, 3000);
+    html = await fetchText(LIVETV_WIDGET_MIRROR, 2500);
   } catch (e) {
     try {
-      html = await fetchText(LIVETV_WIDGET_MIRROR, 3000);
+      html = await fetchText(LIVETV_WIDGET, 1200);
     } catch (e2) {
       html = "";
     }
@@ -275,8 +278,11 @@ function isDeadDembedUrl(url) {
   const m = String(url || "").match(/dembed\.st\/premiumtv\/daddy\.php\?id=(\d+)/);
   return !!m && DEAD_DEMBED_IDS.has(m[1]);
 }
-function isDeadPage(status, body, finalUrl) {
-  if (status === 404 || status === 410) return true;
+function isDeadPage(status, body, finalUrl, rootProbe) {
+  // Root-path probe: a 404 on "/" proves the host serves (taifood
+  // root answers 404 "Cannot GET /" while its embeds play) — only
+  // a per-URL embed probe may treat 404/410 as dead (7 Dec 2026).
+  if (!rootProbe && (status === 404 || status === 410)) return true;
   if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
   const raw = String(body || "");
   // Demembed globals sit at the very end of a ~660KB page.
@@ -334,7 +340,7 @@ async function probeOneHost(host) {
     const body = await r.text().catch(() => "");
     // Parked/refusal/blocked lander = dead even though DNS lives.
     // Other HTTP answers (403 CF challenge etc.) fail open.
-    return isDeadPage(r.status, body, r.url);
+    return isDeadPage(r.status, body, r.url, true);
   } catch (e) {
     if (e && e.name === "AbortError") return false;
     return isDnsDeadError(e);
@@ -887,7 +893,7 @@ function statusFor(startTs, endsAt, sportHint) {
   const cap = liveCapSec(sportHint);
   if (cap) end = Math.min(end, startTs + cap);
   if (now >= startTs && now < end) return "live";
-  if (startTs > now && startTs <= now + 12 * 3600) return "upcoming";
+  if (startTs > now && startTs <= now + 24 * 3600) return "upcoming"; // 24h window (7 Dec 2026: 12h hid tomorrow's slate, list fell 426 -> 107)
   return null;
 }
 
@@ -951,7 +957,15 @@ function finalStatus(status, startTs, sources, sportHint) {
     return "finished"; // past live window
   }
   if (!hasProvenSource(sources)) {
-    return (typeof startTs === "number" && startTs && startTs <= now) ? "finished" : "upcoming";
+    // Channel-only live match (7 Dec 2026): list it live with its
+    // Channel servers last instead of hiding it as finished —
+    // hiding them left 0 live listed while matches were playing.
+    // The ESPN FT verify in list mode still drops concluded ones,
+    // and the player never auto-plays a channel feed for a
+    // finished match (manual tap only there).
+    if (typeof startTs === "number" && startTs && startTs <= now &&
+        (sources || []).length) return "live";
+    return "upcoming";
   }
   return "live";
 }
@@ -2297,7 +2311,11 @@ async function collectFlyembed() {
 }
 
 async function collectBintv() {
-  const data = await fetchJson(BINTV_API);
+  // Referer + 2.5s cap (7 Dec 2026): the API host hangs; without
+  // a cap below the 4s leg timeout every build paid the full cap.
+  const data = await fetchGuarded(BINTV_API,
+    { headers: { "User-Agent": UA, Referer: BINTV_REFERER } }, 2500)
+    .then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return JSON.parse(await r.text()); });
   const out = [];
   for (const key of ["Live Events", "Upcoming Events"]) {
     for (const ev of (data && data[key]) || []) {
@@ -2769,7 +2787,24 @@ function isChannelFeed(src) {
   return false;
 }
 function dropChannelFeeds(sources) {
-  return sources.filter((s) => !isChannelFeed(s));
+  // Demote, do not drop (7 Dec 2026): dropping every channel feed
+  // cut the list from 426 to 107 and removed whole legs (zico,
+  // livetv, cdnlivetv, bintv). Channel servers stay as the last
+  // servers (rank 11, labelled Channel in the player, never race
+  // while an event source exists); cap 4 per match so they cannot
+  // flood the server list. Dead hosts are still dropped after.
+  let channelKept = 0;
+  const out = [];
+  for (const s of sources) {
+    if (isChannelFeed(s)) {
+      if (channelKept >= 4) continue;
+      channelKept++;
+      out.push({ ...s, _rankOverride: 11 });
+    } else {
+      out.push(s);
+    }
+  }
+  return out.sort((a, b) => rankKey(a) - rankKey(b));
 }
 
 function hideAdServer(sources) {
