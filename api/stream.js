@@ -134,6 +134,43 @@ export default async function handler(req, res) {
         url: d.ready && typeof d.url === "string" && d.url.startsWith("https://") ? d.url : null });
     } catch { return res.status(502).json({ error: "mint failed" }); }
   }
+
+  // Daddy channel ad-strip wrapper (7 Dec 2026): Channel embeds
+  // (dlhd/thedaddy -> dembed player) inject fake popup ads
+  // (Firefox/Attention boxes, gift overlay) from an ad-network
+  // script tag in the player page. Fetch the player page
+  // server-side, remove every external script except the player's
+  // own (pako, turnstile, relative player bundles), add a CSP
+  // that only allows those script hosts, and serve it from here.
+  // Picture + Turnstile ticket flow unchanged; ad script never
+  // loads. Usage: /api/stream?ddwrap=<channel id>
+  if (req.query.ddwrap) {
+    const ch = String(req.query.ddwrap);
+    if (!/^\d{1,6}$/.test(ch)) return res.status(400).json({ error: "bad ddwrap param" });
+    const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36" };
+    try {
+      const r = await fetch("https://dembed.st/premiumtv/daddy.php?id=" + ch,
+        { headers: { ...H, Referer: "https://thedaddy.li/stream/stream-" + ch + ".php" } });
+      let html = await r.text();
+      if (!r.ok || html.length < 10000) return res.status(502).json({ error: "player page failed" });
+      // Drop external scripts not on the player allowlist.
+      html = html.replace(/<script[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (m, src) => {
+        const ok = src.startsWith("https://cdn.jsdelivr.net/") ||
+          src.startsWith("https://challenges.cloudflare.com/") ||
+          (!src.includes("://") && !src.startsWith("//"));
+        return ok ? m : "";
+      });
+      const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st blob: data:; " +
+        "connect-src * blob: data:; media-src * blob: data:; img-src * data: blob:; style-src 'unsafe-inline' *; " +
+        "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src * data:";
+      html = html.replace(/<head[^>]*>/i, (m) => m +
+        '<base href="https://dembed.st/premiumtv/">' +
+        '<meta http-equiv="Content-Security-Policy" content="' + csp + '">');
+      res.setHeader("Content-Type", "text/html; charset=UTF-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(html);
+    } catch { return res.status(502).json({ error: "ddwrap failed" }); }
+  }
   const id = req.query.id;
   if (!id || !/^\d+$/.test(id)) {
     return res.status(400).json({ error: "Invalid id" });
