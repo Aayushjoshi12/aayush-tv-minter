@@ -160,6 +160,9 @@ export default async function handler(req, res) {
           (!src.includes("://") && !src.startsWith("//"));
         return ok ? m : "";
       });
+      // Strip inline ad calls (aclib popunder / overlay zones).
+      html = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, (m) =>
+        /aclib|runPop|runBanner|zoneId/.test(m) && m.length < 5000 ? "" : m);
       const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st blob: data:; " +
         "connect-src * blob: data:; media-src * blob: data:; img-src * data: blob:; style-src 'unsafe-inline' *; " +
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src * data:";
