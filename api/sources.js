@@ -1599,7 +1599,16 @@ async function resolveLivetv(ref) {
     }
     if (!p2pHosts.length) {
       if (attempt === 0 && Date.now() - t0 < 6000) { p2pHosts = null; continue; }
-      return { kind: "iframe", url: gowmUrl };
+      // No direct stream and no YouTube player: do NOT fall back
+      // to the gowm webplayer embed (7 Dec 2026, Hajer tap-test in
+      // the user's Chrome: the t=ifr webplayer carried ESPN/NHL
+      // instead of the match, behind fake bot-check dialogs --
+      // "I'm not a robot", "Chrome Alert", "Is your browser
+      // Firefox?" -- that are the player's ad gates). A server
+      // that can show the wrong match behind ad gates is worse
+      // than no server: LiveTV is offered only when it plays
+      // natively (tvope .m3u8) or as a direct YouTube player.
+      return null;
     }
     // The emb.tvp hosts are mirrors: one may block an IP
     // ("Website Access Blocked") while a sibling answers — race
@@ -1617,9 +1626,9 @@ async function resolveLivetv(ref) {
     );
     if (stream && parsePublicUrl(stream, false)) return { kind: "hls", url: stream };
     if (attempt === 0 && Date.now() - t0 < 8000) { p2pHosts = null; continue; }
-    return { kind: "iframe", url: gowmUrl };
+    return null; // no gowm embed fallback (see note above)
   }
-  return { kind: "iframe", url: gowmUrl };
+  return null;
 }
 
 // CDN Live TV: the channel player page carries no manifest
