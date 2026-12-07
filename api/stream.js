@@ -178,8 +178,10 @@ export default async function handler(req, res) {
         "if(document.body)Array.from(document.body.children).forEach(function(el){" +
         "if(!['player','ts','unmute','msg'].includes(el.id)&&el.tagName!=='SCRIPT')el.remove()});" +
         "document.querySelectorAll('div').forEach(function(d){var t=(d.innerText||'').trim();" +
-        "if(t.length<90&&/Attention|Please confirm to continue|Is your browser Firefox/.test(t)&&!d.querySelector('video'))d.remove()});" +
+        "if(t.length<90&&/Reward Zone|Is your browser Firefox/.test(t)&&!d.querySelector('video'))d.remove()});" +
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
+        "document.querySelectorAll('button').forEach(function(b){var t=(b.innerText||'').trim();" +
+        "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
         "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
