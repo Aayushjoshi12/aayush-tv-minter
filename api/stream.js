@@ -166,7 +166,7 @@ export default async function handler(req, res) {
       // Block JW ad system hosts (connatix/usrpubtrck/jwplatform
       // VAST) while allowing player + manifest edge (*.top).
       const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st https://ssl.p.jwpcdn.com blob: data:; " +
-        "connect-src https://dembed.st https://challenges.cloudflare.com https://cdn.jsdelivr.net https://entitlements.jwplayer.com https://ssl.p.jwpcdn.com https://*.top blob: data:; " +
+        "connect-src * blob: data:; " +
         "media-src https://*.top https://dembed.st blob: data:; img-src https://dembed.st https://ssl.p.jwpcdn.com data: blob:; style-src 'unsafe-inline' https://dembed.st https://ssl.p.jwpcdn.com; " +
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://ssl.p.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
