@@ -157,7 +157,14 @@ const STRMFREE_API = "https://strmfree.pk/api/v1/streams";
 const PPV_API = "https://api.ppv.st/api/streams";
 const PIT_API = "https://pitsport.st/api/v1";
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
-const BINTV_API = "https://api.bintv.link/api/public/bintvjson";
+// BinTV's old JSON API (api.bintv.link) is dead — it does not even
+// answer (verified 7 Dec 2026). The current BinTV app
+// (bintvapps.pages.dev) is fed by this public Sports_data.json on
+// GitHub: ~190 events with direct .m3u8/.mpd stream URLs, ClearKey
+// kid/key pairs for the DASH sources, and start times in Bangladesh
+// wall-clock (UTC+6). That feed is the bintv leg's source now.
+const BINTV_FEED =
+  "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
 const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
@@ -1388,8 +1395,38 @@ async function resolvePitsport(ref) {
 // URL (kind "hls"). The manifest is CORS * and loads from the
 // browser; the page's JS has an hls branch too.
 async function resolveBintv(ref) {
-  const embedUrl = String(ref || "").trim();
-  if (!embedUrl.startsWith("http")) return null;
+  const rawRef = String(ref || "").trim();
+  if (!rawRef.startsWith("http")) return null;
+  // Feed refs (7 Dec 2026): the ref IS the direct stream URL, with
+  // ClearKey keys / header hints in a "#btv=" fragment. Manifests
+  // play natively in the player (DASH via dash.js + ClearKey, the
+  // same contract the old embed path returned) — no fetch needed
+  // here; the player's own playback is the probe, and a dead URL
+  // fails like any other dead server. Header hints (referer / UA)
+  // cannot be sent by a browser, so they are carried for a future
+  // proxy route and ignored on this direct path.
+  let streamUrl = rawRef;
+  let extras = null;
+  const hIdx = rawRef.indexOf("#btv=");
+  if (hIdx >= 0) {
+    streamUrl = rawRef.slice(0, hIdx);
+    try {
+      extras = JSON.parse(
+        Buffer.from(rawRef.slice(hIdx + 5), "base64url").toString("utf8")
+      );
+    } catch (e) {}
+  }
+  if (/\.mpd($|\?)/i.test(streamUrl)) {
+    const key =
+      extras && extras.k && extras.s
+        ? [String(extras.k), String(extras.s)]
+        : null;
+    return { kind: "dash", url: streamUrl, key };
+  }
+  if (/\.m3u8($|\?)/i.test(streamUrl)) return { kind: "hls", url: streamUrl };
+  // Legacy refs (pre-feed): an embed page whose STREAM object is
+  // extracted below.
+  const embedUrl = rawRef;
   let html = "";
   try {
     const r = await fetchWithTimeout(embedUrl, 3000, {
@@ -2326,41 +2363,73 @@ async function collectFlyembed() {
 }
 
 async function collectBintv() {
-  // Referer + 2.5s cap (7 Dec 2026): the API host hangs; without
-  // a cap below the 4s leg timeout every build paid the full cap.
-  const data = await fetchGuarded(BINTV_API,
-    { headers: { "User-Agent": UA, Referer: BINTV_REFERER } }, 2500)
-    .then(async (r) => { if (!r.ok) throw new Error("HTTP " + r.status); return JSON.parse(await r.text()); });
+  // Feed: Sports_data.json (see BINTV_FEED note). Each event carries
+  // direct stream URLs — no embed page to scrape. Up to 4 sources
+  // per event are emitted (feed order = the provider's ranking);
+  // every ref is the stream URL itself, with the source's ClearKey
+  // kid/key and header hints carried in a "#btv=" base64url JSON
+  // fragment (fragments are never sent upstream; resolveBintv
+  // decodes it). Sources with an empty or non-https stream_url
+  // (the app fills those from another API at runtime) are skipped.
+  let data = null;
+  try {
+    const text = await fetchText(BINTV_FEED, 4000, 2 * 1024 * 1024);
+    data = JSON.parse(text);
+  } catch (e) {
+    return [];
+  }
   const out = [];
-  for (const key of ["Live Events", "Upcoming Events"]) {
-    for (const ev of (data && data[key]) || []) {
-      if (!ev || !ev.Name || !Array.isArray(ev.Streams) || !ev.Streams.length)
-        continue;
-      const teams = splitVs(String(ev.Name));
-      if (!teams) continue;
-      const first = ev.Streams.find((s) => s && s.Iframe);
-      if (!first) continue;
-      // "2026-11-29 08:15 UTC" -> unix seconds.
-      let startTs = null;
-      const dm = String(ev.Date || "").match(
-        /^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})/
+  for (const ev of (data && data.matches) || []) {
+    if (!ev || !Array.isArray(ev.streams)) continue;
+    const info = ev.eventInfo || {};
+    let teams = null;
+    if (info.teamA && info.teamB) {
+      teams = { home: String(info.teamA).trim(), away: String(info.teamB).trim() };
+    } else if (ev.event_name) {
+      teams = splitVs(String(ev.event_name));
+    }
+    if (!teams || !teams.home || !teams.away) continue;
+    // "05/12/2026 06:33:00 PM" Bangladesh wall-clock (UTC+6) -> UTC s.
+    let startTs = null;
+    const dm = String(info.startTime || "").match(
+      /(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/i
+    );
+    if (dm) {
+      let hh = +dm[4] % 12;
+      if (/pm/i.test(dm[7])) hh += 12;
+      startTs = Math.floor(
+        (Date.UTC(+dm[3], +dm[2] - 1, +dm[1], hh, +dm[5], +(dm[6] || 0)) -
+          6 * 3600 * 1000) / 1000
       );
-      if (dm)
-        startTs = Math.floor(
-          Date.UTC(+dm[1], +dm[2] - 1, +dm[3], +dm[4], +dm[5]) / 1000
-        );
-      const st = String(ev.Status || "").toLowerCase();
-      let status = null;
-      if (st === "live") {
-        // Listed live but the past the sport live window — finished.
-        if (startTs && !statusFor(startTs, null, ev.Category)) continue;
-        status = "live";
-      } else if (startTs) {
-        status = statusFor(startTs, null, ev.Category);
-        if (!status) continue;
-      } else {
-        status = st === "upcoming" ? "upcoming" : "live";
+    }
+    const st = String(ev.status || "").toLowerCase();
+    let status = null;
+    if (st === "live") {
+      if (startTs && !statusFor(startTs, null, ev.Category)) continue;
+      status = "live";
+    } else if (startTs) {
+      status = statusFor(startTs, null, ev.Category);
+      if (!status) continue;
+    } else {
+      continue;
+    }
+    let emitted = 0;
+    for (const s of ev.streams) {
+      if (emitted >= 4) break;
+      if (!s) continue;
+      const url = String(s.stream_url || "").trim();
+      if (!/^https:\/\//i.test(url)) continue;
+      if (!/\.(m3u8|mpd)($|\?)/i.test(url)) continue;
+      const extras = {};
+      if (s.kid && s.key) { extras.k = String(s.kid); extras.s = String(s.key); }
+      if (s.referer) extras.r = String(s.referer);
+      if (s.user_agent) extras.a = String(s.user_agent);
+      let ref = url;
+      if (Object.keys(extras).length) {
+        ref = url + "#btv=" + Buffer.from(JSON.stringify(extras), "utf8").toString("base64url");
       }
+      const ch = String(s.channel_name || "");
+      const quality = /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "";
       out.push({
         home: teams.home,
         away: teams.away,
@@ -2368,11 +2437,9 @@ async function collectBintv() {
         sport: ev.Category || "",
         startTs,
         status,
-        // kind bintv: the direct DASH manifest + ClearKey are
-        // resolved at click time from the embed page's STREAM
-        // object; the embed URL is the fallback.
-        src: { kind: "bintv", ref: String(first.Iframe), quality: "", iframe: String(first.Iframe) },
+        src: { kind: "bintv", ref, quality },
       });
+      emitted++;
     }
   }
   return out;
