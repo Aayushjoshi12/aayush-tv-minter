@@ -168,7 +168,14 @@ export default async function handler(req, res) {
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src * data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
-        '<meta http-equiv="Content-Security-Policy" content="' + csp + '">');
+        '<meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
+        // Overlay cleaner: ad overlays are anchor/img badges the
+        // player bundle injects; player controls are not anchors.
+        "<script>(function(){function clean(){try{" +
+        "document.querySelectorAll('a[href]').forEach(function(a){a.remove()});" +
+        "document.querySelectorAll('iframe').forEach(function(f){if(!/challenges\\.cloudflare/.test(f.src||''))f.remove()});" +
+        "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
+        "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
