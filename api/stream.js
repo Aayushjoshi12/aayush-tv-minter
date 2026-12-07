@@ -182,15 +182,13 @@ export default async function handler(req, res) {
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
         "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
-        "setInterval(function(){clean();try{var pl=document.body;" +
-        "if(pl)parent.postMessage('DDDOM:'+Array.from(pl.querySelectorAll('*')).filter(function(e){return e.shadowRoot||e.tagName==='IFRAME'||e.tagName==='CANVAS'}).map(function(e){" +
-        "return e.tagName+(e.id?'#'+e.id:'')+(e.className&&typeof e.className==='string'?'.'+e.className.split(' ').join('.'):'')}).join(' | ').slice(0,900),'*')}catch(e){}},2000);})();</" + "script>");
+        "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
       const fb = "<script>(function(){var done=false;function chk(){if(done)return;" +
         "if(document.body&&/Verification failed/.test(document.body.innerText||'')){done=true;" +
-        "location.replace('https://dlhd.st/stream/stream-" + ch + ".php');}}" +
+        "var n=+(sessionStorage.getItem('ddr')||0);if(n<2){sessionStorage.setItem('ddr',n+1);location.reload()}else{location.replace('https://dlhd.st/stream/stream-" + ch + ".php')}}}" +
         "setInterval(chk,1500);setTimeout(chk,4000);})();</" + "script>";
       html = html.includes("</body>") ? html.replace("</body>", fb + "</body>") : html + fb;
       res.setHeader("Content-Type", "text/html; charset=UTF-8");
