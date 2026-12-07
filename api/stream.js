@@ -166,6 +166,14 @@ export default async function handler(req, res) {
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
         '<meta http-equiv="Content-Security-Policy" content="' + csp + '">');
+      // Fallback: some channels' verification refuses the cleaned
+      // origin ("Verification failed"). Detect it and fall back to
+      // the original player (ads return, but picture beats black).
+      const fb = "<script>(function(){var done=false;function chk(){if(done)return;" +
+        "if(document.body&&/Verification failed/.test(document.body.innerText||'')){done=true;" +
+        "location.replace('https://dlhd.st/stream/stream-" + ch + ".php');}}" +
+        "setInterval(chk,1500);setTimeout(chk,4000);})();</" + "script>";
+      html = html.includes("</body>") ? html.replace("</body>", fb + "</body>") : html + fb;
       res.setHeader("Content-Type", "text/html; charset=UTF-8");
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).send(html);
