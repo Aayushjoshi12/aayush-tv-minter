@@ -182,7 +182,9 @@ export default async function handler(req, res) {
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
         "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
-        "setInterval(clean,1000);})();</" + "script>");
+        "setInterval(function(){clean();try{var pl=document.getElementById('player');" +
+        "if(pl)document.title=Array.from(pl.querySelectorAll('*')).slice(0,60).map(function(e){" +
+        "return e.tagName+(e.id?'#'+e.id:'')+(e.className&&typeof e.className==='string'?'.'+e.className.split(' ').join('.'):'')}).join(' | ').slice(0,900)}catch(e){}},2000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
