@@ -165,6 +165,16 @@ const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // wall-clock (UTC+6). That feed is the bintv leg's source now.
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
+// Sports4U (sports4u.st, added 7 Dec 2026): a fixtures site with a
+// documented public API. /api/events/watchable lists events that
+// have streams; /api/events/<id>/watch returns health-checked
+// stream groups whose URLs are sports4u's own proxied HLS
+// (/watch/<ref>/live.m3u8 -> edge1.sports4u.st, CORS * on playlist
+// and segments — verified from the sandbox), so they play natively
+// in the player with no embed and no ads. The API wants a
+// same-site Referer from non-browser clients.
+const S4U_API = "https://sports4u.st/api";
+const S4U_ORIGIN = "https://sports4u.st";
 const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
@@ -1140,6 +1150,13 @@ function validateResolveInput(kind, ref, iframeUrl) {
       const u = parsePublicUrl(ref, true);
       return u ? { ref, iframeUrl: "" } : null;
     }
+    case "s4u": {
+      // ref = a sports4u event id ("espn:soccer:all:401912589",
+      // "s365:4733519"): provider prefix + colon-separated id.
+      return /^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(ref)
+        ? { ref, iframeUrl: "" }
+        : null;
+    }
     case "livetv": {
       const u = parsePublicUrl(ref, true);
       if (!u || !/^(livetv\d*|livetv-\d+)\.(me|sx)$/.test(u.hostname.toLowerCase())) return null;
@@ -1774,6 +1791,49 @@ async function resolveTaifood(ref) {
   return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
 }
 
+async function resolveS4u(ref) {
+  // Click-time: ask sports4u for the event's current streams and
+  // take the best playable one. data.best is the provider's own
+  // top pick; otherwise the groups' streams in order, health
+  // "good" first. The streamUrl is their proxied HLS path — the
+  // absolute URL 302s to their edge, which serves CORS *.
+  const id = String(ref || "").trim();
+  if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(id)) return null;
+  let data = null;
+  try {
+    const r = await fetchGuarded(
+      S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
+      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+      4000,
+      512 * 1024
+    );
+    if (!r.ok) return null;
+    data = JSON.parse(await r.text());
+  } catch (e) {
+    return null;
+  }
+  const d = data && data.data;
+  if (!d || d.ended) return null;
+  const pick = (s) =>
+    s && typeof s.streamUrl === "string" && s.streamUrl.startsWith("/watch/")
+      ? { kind: "hls", url: S4U_ORIGIN + s.streamUrl }
+      : null;
+  const best = pick(d.best);
+  if (best) return best;
+  const all = [];
+  for (const g of d.groups || []) for (const s of g.streams || []) all.push(s);
+  all.sort((a, b) => {
+    const ga = a && a.health && a.health.status === "good" ? 0 : 1;
+    const gb = b && b.health && b.health.status === "good" ? 0 : 1;
+    return ga - gb;
+  });
+  for (const s of all) {
+    const got = pick(s);
+    if (got) return got;
+  }
+  return null;
+}
+
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "cdnlivetv":
@@ -1786,6 +1846,8 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolvePitsport(ref);
     case "bintv":
       return resolveBintv(ref);
+    case "s4u":
+      return resolveS4u(ref);
     case "livetv":
       return resolveLivetv(ref);
     case "taifood":
@@ -2445,6 +2507,77 @@ async function collectBintv() {
   return out;
 }
 
+async function collectS4u() {
+  // Join /api/events/watchable (which events have streams) with
+  // /api/events?date=today (names, league, start, status) on id.
+  // One source per event; the streams themselves are fetched at
+  // click time by resolveS4u, so refs never go stale in the list.
+  const getJson = async (url, ms, cap) => {
+    const r = await fetchGuarded(
+      url,
+      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+      ms,
+      cap
+    );
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return JSON.parse(await r.text());
+  };
+  let watchable = null;
+  let events = null;
+  try {
+    [watchable, events] = await Promise.all([
+      getJson(S4U_API + "/events/watchable", 3000, 256 * 1024),
+      getJson(S4U_API + "/events?date=today", 4500, 2 * 1024 * 1024),
+    ]);
+  } catch (e) {
+    return [];
+  }
+  const watchIds = new Set();
+  for (const w of (watchable && watchable.data) || []) {
+    if (w && w.id && w.streams > 0) watchIds.add(String(w.id));
+  }
+  if (!watchIds.size) return [];
+  const out = [];
+  for (const ev of (events && events.data) || []) {
+    if (!ev || !watchIds.has(String(ev.id || ""))) continue;
+    let home = "";
+    let away = "";
+    for (const c of ev.competitors || []) {
+      if (!c || !c.name) continue;
+      if (c.role === "home") home = String(c.name).trim();
+      else if (c.role === "away") away = String(c.name).trim();
+    }
+    if (!home || !away) {
+      const teams = ev.name ? splitVs(String(ev.name)) : null;
+      if (!teams) continue;
+      home = teams.home;
+      away = teams.away;
+    }
+    const startTs = ev.start ? Math.floor(Date.parse(ev.start) / 1000) || null : null;
+    const state = String((ev.status && ev.status.state) || "").toLowerCase();
+    let status = null;
+    if (state === "live") {
+      if (startTs && !statusFor(startTs, null, ev.sport)) continue;
+      status = "live";
+    } else if (startTs) {
+      status = statusFor(startTs, null, ev.sport);
+      if (!status) continue;
+    } else {
+      continue;
+    }
+    out.push({
+      home,
+      away,
+      league: (ev.league && ev.league.name) || "",
+      sport: ev.sport || "",
+      startTs,
+      status,
+      src: { kind: "s4u", ref: String(ev.id), quality: "" },
+    });
+  }
+  return out;
+}
+
 async function collectDaddy() {
   const html = await fetchText(DADDY_HOME);
   const out = [];
@@ -2783,6 +2916,7 @@ const RANK = {
   sf: 1,
   footybite: 2,
   bintv: 3,
+  s4u: 3.5, // native proxied HLS, health-checked by the provider
   livetv: 9, // native but channel-feed: programme can be another match (Erzurumspor played CAI vs YNG beIN2, 6 Dec 2026); below match-specific natives
   taifood: 4.5, // native 1080p via the Uppcoder minter+proxy (PPV/taifood)
   cdnlivetv: 5, // native 720p
@@ -3388,6 +3522,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
   add("bintv", collectBintv);
+  add("s4u", collectS4u);
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
