@@ -257,7 +257,7 @@ const EMBED_HOSTS = [
   "dlhd.st", "antenasport.org", "xyzstreams.st", "bestembeds.buzz",
   "sporrtsonline.top", "lovecdn.ru", "topembed.pw", "www.ksohls.ru",
   "sportio.cc", "dlstreams.com", "streamvault.top", "glisco.link",
-  "latamvidzfy.org", "videocdn-4726.website", "livetv910.me",
+  "latamvidzfy.org", "videocdn-4726.website", "livetv910.me", "livetv.sx",
 ];
 // Dead embed page signatures (6 Dec 2026 tap-test + probe):
 // refusal text, expired/parked-domain landers, CF blocked page.
@@ -282,6 +282,12 @@ function isDeadPage(status, body, finalUrl, rootProbe) {
   // Root-path probe: a 404 on "/" proves the host serves (taifood
   // root answers 404 "Cannot GET /" while its embeds play) — only
   // a per-URL embed probe may treat 404/410 as dead (7 Dec 2026).
+  // Cloudflare origin-unreachable codes (521/522/523): Cloudflare
+  // answers, but the origin is down, so every page on the host
+  // errors in a browser too (livetv910.me served 522 on 7 Dec 2026
+  // while this guard read the host alive and its dead embeds kept
+  // being offered). Dead on root and per-URL probes alike.
+  if (status === 521 || status === 522 || status === 523) return true;
   if (!rootProbe && (status === 404 || status === 410)) return true;
   if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
   const raw = String(body || "");
@@ -2469,10 +2475,16 @@ async function collectLivetv() {
       // kind livetv: the direct .m3u8 is resolved at click time
       // from the webplayer's P2P page (tvope events); youtube
       // events fall back to this same gowm URL as an iframe.
+      // The ref host is livetv.sx (7 Dec 2026): livetv910.me's
+      // origin is down (Cloudflare 522 on every page, embeds in
+      // the user's Chrome said "refused to connect"), while
+      // livetv.sx answers and 302-redirects gowm.php to the
+      // current live mirror's webplayer (livetv932.me at the
+      // time) — resolver fetches and browser embeds both follow.
       src: {
         kind: "livetv",
         ref:
-          "https://livetv910.me/gowm.php?lid=" + m[2] + "&eid=" + m[3],
+          "https://livetv.sx/gowm.php?lid=" + m[2] + "&eid=" + m[3],
         quality: "",
       },
     });
