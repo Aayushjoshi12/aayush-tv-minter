@@ -174,6 +174,9 @@ export default async function handler(req, res) {
         "<script>(function(){function clean(){try{" +
         "document.querySelectorAll('a[href]').forEach(function(a){a.remove()});" +
         "document.querySelectorAll('iframe').forEach(function(f){if(!/challenges\\.cloudflare/.test(f.src||''))f.remove()});" +
+        "document.querySelectorAll('img').forEach(function(i){i.remove()});" +
+        "document.querySelectorAll('div').forEach(function(d){var t=(d.innerText||'').trim();" +
+        "if(t.length<90&&/Attention|Please confirm to continue|Is your browser Firefox/.test(t)&&!d.querySelector('video'))d.remove()});" +
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
         "setInterval(clean,1000);})();</" + "script>");
       // Fallback: some channels' verification refuses the cleaned
