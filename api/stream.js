@@ -176,7 +176,7 @@ export default async function handler(req, res) {
     const variant = String(req.query.variant || "");
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
-    return res.status(200).send("<!doctype html><title>ddtest " + variant + "</title><body style='margin:0;background:#000'><iframe src='/api/stream?ddwrap=" + ch + (variant ? "&variant=" + encodeURIComponent(variant) : "") + "' style='width:100vw;height:100vh;border:0' allow='autoplay; fullscreen' allowfullscreen></iframe></body>");
+    return res.status(200).send("<!doctype html><title>ddtest " + variant + "</title><body style='margin:0;background:#000'><div id='log' style='position:fixed;z-index:9;color:#0f0;background:rgba(0,0,0,.7);font:12px monospace;max-width:60vw'></div><script>window.addEventListener('message',function(e){if(String(e.data).indexOf('DDLOG')===0){var d=document.createElement('div');d.textContent=e.data;document.getElementById('log').appendChild(d)}});</" + "script><iframe src='/api/stream?ddwrap=" + ch + (variant ? "&variant=" + encodeURIComponent(variant) : "") + "' style='width:100vw;height:100vh;border:0' allow='autoplay; fullscreen' allowfullscreen></iframe></body>");
   }
   if (req.query.ddwrap) {
     const ch = String(req.query.ddwrap);
@@ -206,7 +206,7 @@ export default async function handler(req, res) {
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://*.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
-        "<script>(function(){var f=window.fetch;window.fetch=function(u,o){try{if(o&&o.method==='POST'&&String(o.body||'').indexOf('redeem=1')!==-1){u='/api/stream?ddredeem=" + ch + "'}}catch(e){}return f.call(this,u,o)};})();</" + "script>" +
+        "<script>(function(){var f=window.fetch;function log(m){try{parent.postMessage('DDLOG '+m,'*')}catch(e){}}window.fetch=function(u,o){var orig=String(u&&u.url||u);try{if(o&&o.method==='POST'&&String(o.body||'').indexOf('redeem=1')!==-1){u='/api/stream?ddredeem=" + ch + "';log('redeem-post')}}catch(e){}var pr=f.call(this,u,o);try{pr.then(function(r){log(orig.split('?')[0].slice(-60)+' -> '+r.status)}).catch(function(e){log(orig.split('?')[0].slice(-60)+' ERR '+e.message)})}catch(e){}return pr};window.addEventListener('error',function(e){log('window-error '+(e.message||'').slice(0,80))});})();</" + "script>" +
         (variant === "nocsp" || variant === "bare" ? "" : '<meta http-equiv="Content-Security-Policy" content="' + csp + '">') +
         // Overlay cleaner: ad overlays are anchor/img badges the
         // player bundle injects; player controls are not anchors.
