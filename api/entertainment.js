@@ -515,7 +515,7 @@ async function resolveFallbacks(epUrl, part) {
   const attempts = [
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
-    new Promise((res) => setTimeout(res, 700)).then(() =>
+    new Promise((res) => setTimeout(res, 2000)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
   ];
