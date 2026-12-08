@@ -497,6 +497,11 @@ function normalizeEpUrl(epUrl) {
   return String(epUrl || "").replace(/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//i, "https://www.desitashan.su/");
 }
 const CHECK_INFLIGHT = new Map();
+// Resolve cache (8 Dec 2026 speed fix): check already deep-resolves
+// the episode; keep that result so the Watch click returns instantly
+// instead of re-running the whole source race. Play URLs live ~1h;
+// 20 min is safe.
+const RESOLVE_CACHE = new Map(); // canonical+part -> { at, alt }
 function withDeadline(promise, ms) {
   return Promise.race([
     promise,
@@ -510,7 +515,7 @@ async function resolveFallbacks(epUrl, part) {
   const attempts = [
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
-    new Promise((res) => setTimeout(res, 1500)).then(() =>
+    new Promise((res) => setTimeout(res, 700)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
   ];
@@ -538,8 +543,9 @@ async function checkPlayable(epUrl) {
   if (CHECK_INFLIGHT.has(cacheKey)) return CHECK_INFLIGHT.get(cacheKey);
   const p = (async () => {
     try {
-      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 8000);
+      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 6000);
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
+      RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
     } catch (e) {
       if (e && e.message === "deadline") return "unknown";
@@ -846,7 +852,16 @@ module.exports = async (req, res) => {
   }
   const part = Math.max(1, Number(req.query.part) || 1);
 
+  // Speed fix (8 Dec 2026): Freezod chain is Turnstile-gated since
+  // 30 Nov, so trying it first burned ~3.5s on every click before
+  // the fallback race even started. Go straight to fallbacks, and
+  // serve the check-warmed result instantly when present.
+  const rHit = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
+  if (rHit && Date.now() - rHit.at < 20 * 60 * 1000) {
+    return json(res, 200, rHit.alt);
+  }
   try {
+    throw new Error("freezod gated");
     // 1. Episode page -> getlink.php URL with v/part2/.../partN tokens.
     const page = await fetchText(epUrl, {}, 3500);
     const glMatch = page.match(
@@ -933,6 +948,7 @@ module.exports = async (req, res) => {
     // function limit on dead episodes (6 Dec 2026).
     try {
       const alt = await withDeadline(resolveFallbacks(epUrl, part), 8500);
+      RESOLVE_CACHE.set(canonicalEpKey(epUrl) + "|" + part, { at: Date.now(), alt });
       if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: alt.source });
       return json(res, 200, alt);
     } catch (e2) {
