@@ -47,7 +47,7 @@ function rateLimited(req, limitPerMin, burst, scope) {
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  if (req.method !== "GET" && req.method !== "OPTIONS") return res.status(405).json({error:"method not allowed"});
+  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && req.query.ddredeem)) return res.status(405).json({error:"method not allowed"});
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
