@@ -189,9 +189,11 @@ export default async function handler(req, res) {
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
-      const fb = "<script>(function(){var done=false;function chk(){if(done)return;" +
-        "if(document.body&&/Verification failed/.test(document.body.innerText||'')){done=true;" +
-        "var n=+(sessionStorage.getItem('ddr')||0);if(n<2){sessionStorage.setItem('ddr',n+1);location.reload()}else{location.replace('https://dlhd.st/stream/stream-" + ch + ".php')}}}" +
+      const fb = "<script>(function(){var done=false,errSince=0;function chk(){if(done)return;" +
+        "var t=document.body?(document.body.innerText||''):'';" +
+        "var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){errSince=0;return}" +
+        "if(/Verification failed|Playback error|cannot be played/.test(t)){if(!errSince)errSince=Date.now();" +
+        "if(Date.now()-errSince>8000){done=true;location.replace('https://dlhd.st/stream/stream-" + ch + ".php')}}else errSince=0}" +
         "setInterval(chk,1500);setTimeout(chk,4000);})();</" + "script>";
       html = html.includes("</body>") ? html.replace("</body>", fb + "</body>") : html + fb;
       res.setHeader("Content-Type", "text/html; charset=UTF-8");
