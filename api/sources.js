@@ -2973,7 +2973,8 @@ function isDaddy(src) {
     src &&
     src.kind === "iframe" &&
     (String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0 ||
-      String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0)
+      String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0 ||
+      String(src.ref || "").indexOf("https://dlhd.st/stream/") === 0)
   );
 }
 
