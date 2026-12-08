@@ -44,10 +44,11 @@ function rateLimited(req, limitPerMin, burst, scope) {
   return false;
 }
 
+const DDMINT = new Map(); // slug -> {at, token, k, manifest}
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && req.query.ddredeem)) return res.status(405).json({error:"method not allowed"});
+  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && (req.query.ddredeem || req.query.ddmint))) return res.status(405).json({error:"method not allowed"});
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
@@ -56,6 +57,46 @@ export default async function handler(req, res) {
   if (rateLimited(req, 180, 60)) {
     res.setHeader("Retry-After", "60");
     return res.status(429).json({ error: "Too many requests" });
+  }
+  // Channel mint relay (8 Dec 2026): extension in owner's Chrome
+  // captures playlist token/key/manifest; server serves decrypted
+  // native playlist so site plays ad-free for everyone.
+  if (req.query.ddmint && req.method === "POST") {
+    const b = req.body || {};
+    const slug = b.mint && b.mint.slug;
+    if (!slug || !b.mint.token || !b.manifest) return res.status(400).json({ error: "bad mint" });
+    DDMINT.set(String(slug), { at: Date.now(), token: b.mint.token, k: b.mint.k, manifest: b.manifest });
+    return res.status(200).json({ ok: true });
+  }
+  if (req.query.ddnative) {
+    const slug = "premium" + String(req.query.ddnative).replace(/\D/g, "");
+    const m = DDMINT.get(slug);
+    if (!m || Date.now() - m.at > 110000) return res.status(404).json({ error: "no mint" });
+    try {
+      const r = await fetch(m.manifest, { headers: { "User-Agent": "Mozilla/5.0" } });
+      if (!r.ok) return res.status(502).json({ error: "manifest " + r.status });
+      let text = await r.text();
+      if (m.k && !text.includes("://")) {
+        const crypto = await import("node:crypto");
+        const key = Buffer.from(String(m.k).replace(/-/g, "+").replace(/_/g, "/"), "base64");
+        let seq = 0; const out = [];
+        for (const line of text.split("\n")) {
+          const t = line.trim(); if (!t) continue;
+          if (t.startsWith("#")) {
+            const mm = t.match(/^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)/); if (mm) seq = Number(mm[1]);
+            out.push(t); continue;
+          }
+          const iv = Buffer.alloc(16); iv.writeBigUInt64BE(BigInt(seq), 8);
+          const decipher = crypto.createDecipheriv("aes-256-ctr", key, iv);
+          const dec = Buffer.concat([decipher.update(Buffer.from(t.replace(/-/g, "+").replace(/_/g, "/"), "base64")), decipher.final()]);
+          out.push(dec.toString()); seq++;
+        }
+        text = out.join("\n") + "\n";
+      }
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(text);
+    } catch (e) { return res.status(502).json({ error: "ddnative failed" }); }
   }
   // Server 4 wrapper rotation (6 Dec 2026): VidRift gates playback
   // on the PARENT host. balenshah.tech was flagged, then the
