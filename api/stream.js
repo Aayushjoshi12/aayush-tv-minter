@@ -144,6 +144,32 @@ export default async function handler(req, res) {
   // that only allows those script hosts, and serve it from here.
   // Picture + Turnstile ticket flow unchanged; ad script never
   // loads. Usage: /api/stream?ddwrap=<channel id>
+  // Redeem proxy (8 Dec 2026 RE): player POSTs redeem=1 to its own
+  // path to exchange Turnstile+HMAC proof for a ticket. From our
+  // origin that POST hits us and returns HTML, so ticket fails and
+  // manifest 403s (black playback error). Forward the exact body
+  // to dembed server-side and return its JSON.
+  if (req.query.ddredeem) {
+    const ch = String(req.query.ddredeem);
+    if (!/^\d{1,6}$/.test(ch)) return res.status(400).json({ error: "bad ddredeem param" });
+    try {
+      let body = "";
+      if (typeof req.body === "string") body = req.body;
+      else if (req.body && typeof req.body === "object") body = new URLSearchParams(req.body).toString();
+      else { for await (const chunk of req) body += chunk; }
+      const r = await fetch("https://dembed.st/premiumtv/daddy.php?id=" + ch, {
+        method: "POST",
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+          "Content-Type": "application/x-www-form-urlencoded",
+          Referer: "https://dembed.st/premiumtv/daddy.php?id=" + ch,
+          Origin: "https://dembed.st" },
+        body });
+      const text = await r.text();
+      res.setHeader("Content-Type", "application/json; charset=UTF-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(r.status).send(text);
+    } catch { return res.status(502).json({ ticket: "" }); }
+  }
   if (req.query.ddtest) {
     const ch = String(req.query.ddtest);
     if (!/^\d{1,6}$/.test(ch)) return res.status(400).json({ error: "bad ddtest param" });
@@ -180,6 +206,7 @@ export default async function handler(req, res) {
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://*.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
+        "<script>(function(){var f=window.fetch;window.fetch=function(u,o){try{if(o&&o.method==='POST'&&String(o.body||'').indexOf('redeem=1')!==-1){u='/api/stream?ddredeem=" + ch + "'}}catch(e){}return f.call(this,u,o)};})();</" + "script>" +
         (variant === "nocsp" || variant === "bare" ? "" : '<meta http-equiv="Content-Security-Policy" content="' + csp + '">') +
         // Overlay cleaner: ad overlays are anchor/img badges the
         // player bundle injects; player controls are not anchors.
