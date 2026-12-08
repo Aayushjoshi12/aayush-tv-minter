@@ -144,8 +144,17 @@ export default async function handler(req, res) {
   // that only allows those script hosts, and serve it from here.
   // Picture + Turnstile ticket flow unchanged; ad script never
   // loads. Usage: /api/stream?ddwrap=<channel id>
+  if (req.query.ddtest) {
+    const ch = String(req.query.ddtest);
+    if (!/^\d{1,6}$/.test(ch)) return res.status(400).json({ error: "bad ddtest param" });
+    const variant = String(req.query.variant || "");
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send("<!doctype html><title>ddtest " + variant + "</title><body style='margin:0;background:#000'><iframe src='/api/stream?ddwrap=" + ch + (variant ? "&variant=" + encodeURIComponent(variant) : "") + "' style='width:100vw;height:100vh;border:0' allow='autoplay; fullscreen' allowfullscreen></iframe></body>");
+  }
   if (req.query.ddwrap) {
     const ch = String(req.query.ddwrap);
+    const variant = String(req.query.variant || "");
     if (!/^\d{1,6}$/.test(ch)) return res.status(400).json({ error: "bad ddwrap param" });
     const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36" };
     try {
@@ -171,10 +180,10 @@ export default async function handler(req, res) {
         "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://*.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
-        '<meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
+        (variant === "nocsp" || variant === "bare" ? "" : '<meta http-equiv="Content-Security-Policy" content="' + csp + '">') +
         // Overlay cleaner: ad overlays are anchor/img badges the
         // player bundle injects; player controls are not anchors.
-        "<script>(function(){function clean(){try{" +
+        (variant === "noclean" || variant === "bare" ? "<script>" : "<script>(function(){function clean(){try{" +
         "document.querySelectorAll('a[href]').forEach(function(a){a.remove()});" +
         "document.querySelectorAll('iframe').forEach(function(f){if(!/challenges\\.cloudflare/.test(f.src||''))f.remove()});" +
         "document.querySelectorAll('img').forEach(function(i){i.remove()});" +
@@ -185,7 +194,7 @@ export default async function handler(req, res) {
         "}catch(e){}}new MutationObserver(clean).observe(document.documentElement,{childList:true,subtree:true});" +
         "document.querySelectorAll('button,div,span,a').forEach(function(b){var t=(b.innerText||'').trim();" +
         "if(/^(Continue|OK)$/.test(t)&&/Attention|confirm/.test(document.body.innerText||''))b.click()});" +
-        "setInterval(clean,1000);})();</" + "script>");
+        (variant === "noclean" || variant === "bare" ? "" : "setInterval(clean,1000);})();") + "</" + "script>"));
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
