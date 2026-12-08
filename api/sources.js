@@ -3036,13 +3036,15 @@ function hideAdServer(sources) {
     const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
     if (kept.length) return kept;
   }
-  // No direct source: dembed's persistent ad overlay (18+ centre
-  // dialog, MI Emirates 6 Dec 2026) ranks it last whenever any
-  // alternative embed exists. Only-source dembed stays Server 1.
-  if (sources.length > 1 && sources.some((s) => isDaddy(s) && !s._keepAdServer)) {
-    return sources
-      .map((s) => (isDaddy(s) && !s._keepAdServer ? { ...s, _rankOverride: 12 } : s))
-      .sort((a, b) => rankKey(a) - rankKey(b));
+  // Server ad-block (8 Dec 2026, user: minimise ads server-side):
+  // Daddy/dembed carries overlay ads (Attention/Reward/18+) that
+  // no server proxy can strip (verification is domain-locked to
+  // their site). So whenever ANY alternative source exists, drop
+  // Daddy servers entirely; only-source Daddy stays (picture
+  // beats no match, sandbox still blocks ad tabs).
+  if (sources.length > 1 && sources.some((s) => !isDaddy(s))) {
+    const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
+    if (kept.length) return kept;
   }
   return sources;
 }
