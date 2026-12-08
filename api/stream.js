@@ -165,10 +165,10 @@ export default async function handler(req, res) {
         /aclib|runPop|runBanner|zoneId/.test(m) && m.length < 5000 ? "" : m);
       // Block JW ad system hosts (connatix/usrpubtrck/jwplatform
       // VAST) while allowing player + manifest edge (*.top).
-      const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st https://ssl.p.jwpcdn.com blob: data:; " +
+      const csp = "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net https://challenges.cloudflare.com https://dembed.st https://*.jwpcdn.com https://*.jwplayer.com https://*.jwplatform.com blob: data:; " +
         "connect-src * blob: data:; " +
-        "media-src https://*.top https://dembed.st blob: data:; img-src https://dembed.st https://ssl.p.jwpcdn.com data: blob:; style-src 'unsafe-inline' https://dembed.st https://ssl.p.jwpcdn.com; " +
-        "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://ssl.p.jwpcdn.com data:";
+        "media-src * blob: data:; img-src https://dembed.st https://*.jwpcdn.com https://*.jwplayer.com https://*.jwplatform.com data: blob:; style-src 'unsafe-inline' https://dembed.st https://*.jwpcdn.com; " +
+        "frame-src https://challenges.cloudflare.com; worker-src blob:; font-src https://*.jwpcdn.com data:";
       html = html.replace(/<head[^>]*>/i, (m) => m +
         '<base href="https://dembed.st/premiumtv/">' +
         '<meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
