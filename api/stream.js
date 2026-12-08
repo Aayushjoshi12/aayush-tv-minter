@@ -173,7 +173,19 @@ export default async function handler(req, res) {
   if (req.query.ddts) {
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
-    return res.status(200).send("<!doctype html><title>ddts</title><body style='background:#111;color:#0f0;font:14px monospace'><div id='log'>start</div><div id='ts'></div><script src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'></" + "script><script>function L(m){var d=document.createElement('div');d.textContent=m;document.body.appendChild(d)}var n=0;var iv=setInterval(function(){if(window.turnstile&&window.turnstile.ready){clearInterval(iv);L('turnstile ready');try{window.turnstile.render('#ts',{sitekey:'0x4AAAAAAF7J_a5qgDLdsENU',action:'watch',callback:function(t){L('CALLBACK token len '+t.length)},'error-callback':function(c){L('ERROR '+c)},'timeout-callback':function(){L('TIMEOUT')}})}catch(e){L('RENDER EX '+e.message)}}else if(++n>100){clearInterval(iv);L('no turnstile')}}});100);</" + "script></body>");
+    const js = [
+      "function L(m){var d=document.createElement('div');d.textContent=m;document.body.appendChild(d)}",
+      "var n=0;",
+      "var iv=setInterval(function(){",
+      "  if(window.turnstile){clearInterval(iv);L('turnstile present ready='+(typeof window.turnstile.ready));",
+      "    try{window.turnstile.render('#ts',{sitekey:'0x4AAAAAAF7J_a5qgDLdsENU',action:'watch',",
+      "      callback:function(t){L('CALLBACK len '+t.length)},",
+      "      'error-callback':function(c){L('ERROR '+c)},",
+      "      'timeout-callback':function(){L('TIMEOUT')}})}catch(e){L('RENDER EX '+e.message)}",
+      "  }else if(++n>100){clearInterval(iv);L('no turnstile')}",
+      "},100);"
+    ].join("\n");
+    return res.status(200).send("<!doctype html><title>ddts</title><body style='background:#111;color:#0f0;font:14px monospace'><div>start</div><div id='ts'></div><script src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'></" + "script><script>" + js + "</" + "script></body>");
   }
   if (req.query.ddtest) {
     const ch = String(req.query.ddtest);
