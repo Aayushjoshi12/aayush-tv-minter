@@ -198,7 +198,7 @@ export default async function handler(req, res) {
       // Fallback: some channels' verification refuses the cleaned
       // origin ("Verification failed"). Detect it and fall back to
       // the original player (ads return, but picture beats black).
-      const fb = "<script>(function(){var done=false,errSince=0;function chk(){if(done)return;" +
+      const fb = variant ? "" : "<script>(function(){var done=false,errSince=0;function chk(){if(done)return;" +
         "var t=document.body?(document.body.innerText||''):'';" +
         "var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){errSince=0;return}" +
         "if(/Verification failed|Playback error|cannot be played/.test(t)){if(!errSince)errSince=Date.now();" +
