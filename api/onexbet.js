@@ -97,7 +97,7 @@ function json(res, status, obj) {
   // one live match, revisit if 1xBet starts throttling.
   res.setHeader(
     "Cache-Control",
-    status>=400 ? "no-store" : "public, s-maxage=2, stale-while-revalidate=5"
+    status>=400 ? "no-store" : "public, max-age=0, s-maxage=2, stale-while-revalidate=5"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -739,8 +739,14 @@ async function nplGames(base) {
     ).catch(() => null),
     nplLiveGames(),
   ]);
-  const raw = findNplGames(menu);
-  if (raw === null) throw new Error("NPL champ not in menu");
+  // Champ absent from the menu = season over / no fixtures
+  // listed (11 Dec 2026: NPL champ 2791573 gone from
+  // leftMenuSports, official API stale since 5 Nov). That is an
+  // empty fixtures list, not an outage: throwing here made the
+  // default mode 502 (scoreboard feed-trouble banner + empty
+  // NPL) while search/featured, which never need the champ,
+  // kept working. Live/official merges below still run.
+  const raw = findNplGames(menu) || [];
   const liveById = {};
   const liveByName = {};
   if (Array.isArray(live)) {
@@ -1631,12 +1637,19 @@ export default async function handler(req, res) {
     if (featured || search) {
       out = await raceMirrorsFreshest(MIRRORS.map((base) => attempt(base)));
     } else {
-      let err = null;
+      // Collect every mirror's error: keeping only the last
+      // let the dead second mirror's "fetch failed" mask the
+      // real first-mirror cause in the 502 detail (11 Dec 2026).
+      const errs = [];
       for (const base of MIRRORS) {
-        try { out = await attempt(base); err = null; break; }
-        catch (e) { err = e; }
+        try { out = await attempt(base); errs.length = 0; break; }
+        catch (e) { errs.push(e); }
       }
-      if (err) throw err;
+      if (errs.length) {
+        const err = new Error(errs.map((e) => String((e && e.message) || e)).join("; "));
+        err.errors = errs;
+        throw err;
+      }
     }
     if (!raw) {
       const prev = LAST_GOOD.get(cacheKey);

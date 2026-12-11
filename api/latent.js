@@ -34,6 +34,8 @@ function cors(res) {
 
 function json(res, status, obj) {
   cors(res);
+  // Signed stream URLs / live playback URLs: never cached.
+  res.setHeader("Cache-Control", "no-store");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.end(JSON.stringify(obj));

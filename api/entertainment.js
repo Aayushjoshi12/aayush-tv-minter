@@ -817,7 +817,7 @@ module.exports = async (req, res) => {
         const tb = Date.parse(b.date || "");
         return (isNaN(tb) ? -Infinity : tb) - (isNaN(ta) ? -Infinity : ta);
       });
-      return json(res, 200, { show: slug, page: pageNum, episodes, hasMore }, { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600" });
+      return json(res, 200, { show: slug, page: pageNum, episodes, hasMore }, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=600" });
     } catch (e) {
       return json(res, 502, { error: "Could not load episodes" });
     }
@@ -838,10 +838,10 @@ module.exports = async (req, res) => {
       const src = await checkPlayable(checkUrl);
       if (src === "unknown") return json(res, 200, { playable: null });
       return json(res, 200, { playable: true, source: src },
-        { "Cache-Control": "public, s-maxage=600, stale-while-revalidate=300" });
+        { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" });
     } catch (e) {
       return json(res, 200, { playable: false },
-        { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=60" });
+        { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=60" });
     }
   }
 
@@ -858,7 +858,7 @@ module.exports = async (req, res) => {
   // serve the check-warmed result instantly when present.
   const rHit = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
   if (rHit && Date.now() - rHit.at < 20 * 60 * 1000) {
-    return json(res, 200, rHit.alt, { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=120" });
+    return json(res, 200, rHit.alt, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
   }
   try {
     throw new Error("freezod gated");
@@ -950,7 +950,7 @@ module.exports = async (req, res) => {
       const alt = await withDeadline(resolveFallbacks(epUrl, part), 8500);
       RESOLVE_CACHE.set(canonicalEpKey(epUrl) + "|" + part, { at: Date.now(), alt });
       if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: alt.source });
-      return json(res, 200, alt, { "Cache-Control": "public, s-maxage=300, stale-while-revalidate=120" });
+      return json(res, 200, alt, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
     } catch (e2) {
       if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: null });
       if (e2 && e2.parts) {

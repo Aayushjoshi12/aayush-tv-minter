@@ -1139,6 +1139,10 @@ async function pageLoads(url) {
 }
 
 export default async function handler(req, res) {
+  // Responses carry signed/time-limited stream URLs (or live
+  // manifests): never stored by browser/CDN caches. Without
+  // this Vercel sent "public, max-age=0, must-revalidate".
+  res.setHeader("Cache-Control", "no-store");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   if (req.method === "OPTIONS") {

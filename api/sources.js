@@ -563,7 +563,7 @@ function json(res, status, obj) {
     // so the live list alternated 5<->11 and finished matches
     // reappeared. 10s fresh + 20s SWR, and the payload carries
     // snapshotAt/ageSec so the client can drop an older snapshot.
-    status>=400?"no-store":"public, s-maxage=10, stale-while-revalidate=20"
+    status>=400?"no-store":"public, max-age=0, s-maxage=10, stale-while-revalidate=20"
   );
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -3083,7 +3083,12 @@ const CLUB_TOKENS = new Set([
 // rule bridges (6 Dec 2026 upcoming catalogue): demonym forms
 // ("Stade Rennais" = Rennes, "Stade Brestois" = Brest) and
 // initialisms ("OB" = Odense Boldklub, listed as "Odense").
-const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense" };
+const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense",
+  // Arabic-name transliterations (11 Dec 2026 duplicate live
+  // card: "Al Quadisiya" vs "Al-Qadsiah", same Saudi match,
+  // split sources — no prefix rule bridges quadisiya/qadsiah).
+  quadisiya: "qadsiah", quadisiyah: "qadsiah", qadisiya: "qadsiah",
+  qadisiyah: "qadsiah", qadsia: "qadsiah" };
 // Memoized: merge is O(entries x matches) namesMatch calls and
 // coreWords/norm regex chains dominated build CPU on Vercel
 // (mergeVerify 11.4s of a 17s build, 6 Dec 2026).
@@ -3092,7 +3097,7 @@ function coreWords(name) {
   const key = String(name || "");
   const hit = _coreCache.get(key);
   if (hit) return hit;
-  const words = key
+  const words = decodeEntities(key)
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
     .replace(/ß/g, "ss")
@@ -3257,8 +3262,26 @@ function motorsportChannelSources(info) {
 
 // Strip emoji / flags from a team name for display
 // ("deportivo la coruña 🇪🇸" -> "deportivo la coruña").
-function cleanName(s) {
+// Upstreams ship HTML entities in titles ("men&#039;s college
+// basketball", "ligat ha&#039;al" — 42/274 rows, 11 Dec 2026);
+// the page escapes & again, so cards showed the entity
+// literally. Decode server-side, the layer that owns the data.
+function decodeEntities(s) {
   return String(s || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => {
+      const n = parseInt(h, 16);
+      return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+    })
+    .replace(/&#(\d+);/g, (m, d) => {
+      const n = parseInt(d, 10);
+      return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+    })
+    .replace(/&apos;/g, "'").replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+}
+function cleanName(s) {
+  return decodeEntities(s)
     .replace(/[\p{Extended_Pictographic}\uFE0F]/gu, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -3531,7 +3554,12 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
 
-  const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0; _ph.legMs = Object.fromEntries(rawResults.map((r) => [r.tag, r.ms]));
+  const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
+  // Public payload carries leg timings WITHOUT leg names
+  // (internal source names must not ship in public JSON);
+  // the named map travels only in token-gated debug detail.
+  _ph.legMs = rawResults.map((r) => r.ms).sort((a, b) => b - a);
+  const legMsNamed = Object.fromEntries(rawResults.map((r) => [r.tag, r.ms]));
   // List mode only: a failed/empty leg reuses its last-good
   // answer inside this snapshot (see legMemo) so one flapping
   // upstream cannot flip the whole live list between polls.
@@ -3580,8 +3608,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         m = {
           home: cleanName(e.home),
           away: cleanName(e.away),
-          league: e.league || "",
-          sport: e.sport || "",
+          league: decodeEntities(e.league || ""),
+          sport: decodeEntities(e.sport || ""),
           startTs: e.startTs || null,
           status: e.status || "live",
           sources: [],
@@ -3597,8 +3625,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         m.home = cleanName(e.home);
         m.away = cleanName(e.away);
       }
-      if (e.league && String(e.league).length > String(m.league || "").length) m.league = e.league;
-      if (!m.sport && e.sport) m.sport = e.sport;
+      if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
+      if (!m.sport && e.sport) m.sport = decodeEntities(e.sport);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
@@ -3685,8 +3713,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
     out = {
       home,
       away,
-      league: (hits.find((e) => e.league) || {}).league || "",
-      sport: (hits.find((e) => e.sport) || {}).sport || "",
+      league: decodeEntities((hits.find((e) => e.league) || {}).league || ""),
+      sport: decodeEntities((hits.find((e) => e.sport) || {}).sport || ""),
       sources: singleSources,
       startTs: singleStartTs,
       status: await (async () => {
@@ -3714,5 +3742,5 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   // Clean payload only — the handler caches it as the snapshot;
   // debug detail travels beside it, never inside the snapshot.
   _ph.total = Date.now() - _t0; if (out && !out.buildMs) out.buildMs = _ph;
-  return { out, dbg: { ...dbg, deadHosts: [...deadHosts] } };
+  return { out, dbg: { ...dbg, legMs: legMsNamed, deadHosts: [...deadHosts] } };
 }
