@@ -3172,7 +3172,13 @@ function qualKey(name) {
   let v = _qualCache.get(key);
   if (v === undefined) {
     const qual = ["women","woman","female","ladies","w","ii","iii","u15","u16","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"]; // "w" bridges men<->women via "South Africa W" cards (12 Dec 2026)
-    v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
+    // norm() strips spaces, so tokenise here — the old
+    // norm(key).split(" ") never matched and men/women merged.
+    const toks = key.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, " ").trim().split(" ");
+    v = qual.filter((q) => toks.includes(q))
+      .map((q) => (["women", "woman", "female", "ladies", "w"].includes(q) ? "women" : q))
+      .filter((q, i, a) => a.indexOf(q) === i).join(",");
     if (_qualCache.size > 5000) _qualCache.clear();
     _qualCache.set(key, v);
   }
