@@ -3268,6 +3268,7 @@ const PHRASE_ALIASES = [
   [/\b(?:real racing(?: club)?|r racing(?: club)?|racing de santander|racing santander)\b/g, "racing santander"],
   [/\bvitoria (?:guimaraes|sport clube)\b/g, "vitoria"],
   [/\bbenfica lisboa\b/g, "benfica"],
+  [/\b(?:bordo sportif|bordo bandirma|bandirma bordo(?: spor)?|bordo spor)\b/g, "bordo bandirma"], // Bandirma Bordo Spor variants, split live card 12 Dec
 ];
 function phraseAlias(s) {
   let out = " " + s + " ";
