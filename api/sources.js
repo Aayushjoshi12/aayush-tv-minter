@@ -968,6 +968,7 @@ function statusFor(startTs, endsAt, sportHint) {
 const PROVEN_KINDS = new Set([
   "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
   "bintv", // event-specific native since 12 Dec 2026 (app-mapped)
+  "s4u", // event-specific native HLS (sports4u watch groups)
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -1855,19 +1856,24 @@ async function resolveS4u(ref) {
   // absolute URL 302s to their edge, which serves CORS *.
   const id = String(ref || "").trim();
   if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(id)) return null;
+  // The watch endpoint intermittently refuses datacentre IPs
+  // (fast 403/502 from Vercel, ~2 of 3 calls on 12 Dec 2026,
+  // while the same call succeeds from a residential IP), so a
+  // single attempt made most s4u servers look dead. Retry the
+  // fetch (not a definitive ended/no-streams answer) up to 3x.
   let data = null;
-  try {
-    const r = await fetchGuarded(
-      S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
-      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
-      4000,
-      512 * 1024
-    );
-    if (!r.ok) return null;
-    data = JSON.parse(await r.text());
-  } catch (e) {
-    return null;
+  for (let attempt = 0; attempt < 3 && !data; attempt++) {
+    try {
+      const r = await fetchGuarded(
+        S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
+        { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+        3000,
+        512 * 1024
+      );
+      if (r.ok) data = JSON.parse(await r.text());
+    } catch (e) { /* retry below */ }
   }
+  if (!data) return null;
   const d = data && data.data;
   if (!d || d.ended) return null;
   const pick = (s) =>
@@ -2639,22 +2645,40 @@ async function collectS4u() {
   // One source per event; the streams themselves are fetched at
   // click time by resolveS4u, so refs never go stale in the list.
   const getJson = async (url, ms, cap) => {
-    const r = await fetchGuarded(
-      url,
-      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
-      ms,
-      cap
-    );
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return JSON.parse(await r.text());
+    // One retry: the API intermittently refuses datacentre IPs
+    // with a fast error (12 Dec 2026); a slow failure is bounded
+    // by the leg cap either way.
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const r = await fetchGuarded(
+          url,
+          { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+          ms,
+          cap
+        );
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return JSON.parse(await r.text());
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr;
   };
   let watchable = null;
   let events = null;
   try {
-    [watchable, events] = await Promise.all([
+    // events?date=today is ~1.7MB / 1000 rows (truncated from
+    // ~1071) and took >4s from Vercel, blowing the leg cap and
+    // zeroing the whole s4u leg (12 Dec 2026: 239 sources -> 0).
+    // Two parallel 600-row pages cover the day inside the cap.
+    const [w, page1, page2] = await Promise.all([
       getJson(S4U_API + "/events/watchable", 3000, 256 * 1024),
-      getJson(S4U_API + "/events?date=today", 4500, 2 * 1024 * 1024),
+      getJson(S4U_API + "/events?date=today&limit=600&offset=0", 3500, 1536 * 1024),
+      getJson(S4U_API + "/events?date=today&limit=600&offset=600", 3500, 1536 * 1024),
     ]);
+    watchable = w;
+    events = { data: [...((page1 && page1.data) || []), ...((page2 && page2.data) || [])] };
   } catch (e) {
     return [];
   }
@@ -3091,7 +3115,7 @@ function dedupeSources(list) {
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
   tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
-  ppv: true, hls: true, dash: true, bintv: true,
+  ppv: true, hls: true, dash: true, bintv: true, s4u: true,
 };
 
 function isDaddy(src) {
