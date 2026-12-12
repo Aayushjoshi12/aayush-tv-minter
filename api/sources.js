@@ -187,16 +187,16 @@ const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 const BINTV_API = "https://bintvappss.lovable.app/api/public/streams";
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
-// Sports4U (sports4u.st, added 7 Dec 2026): a fixtures site with a
-// documented public API. /api/events/watchable lists events that
-// have streams; /api/events/<id>/watch returns health-checked
-// stream groups whose URLs are sports4u's own proxied HLS
-// (/watch/<ref>/live.m3u8 -> edge1.sports4u.st, CORS * on playlist
-// and segments — verified from the sandbox), so they play natively
-// in the player with no embed and no ads. The API wants a
-// same-site Referer from non-browser clients.
-const S4U_API = "https://sports4u.st/api";
-const S4U_ORIGIN = "https://sports4u.st";
+// s4u removed 12 Dec 2026 (round 19): playback is gated behind
+// the provider's anti-scrape browser check (proof-of-work +
+// layout/automation signals; POST /api/watch without clearance
+// returns 403 gate_failed, gate/watch POSTs send no CORS, the
+// player page is frame-ancestors 'self', and every manifest
+// from the public watch API 403s). No route that does not
+// defeat that gate exists, so the leg/resolve are gone rather
+// than offering dead servers. Do not re-add on the old
+// "CORS * playlist" assumption -- re-prove manifest playback
+// in a real browser first.
 const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
@@ -968,7 +968,6 @@ function statusFor(startTs, endsAt, sportHint) {
 const PROVEN_KINDS = new Set([
   "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
   "bintv", // event-specific native since 12 Dec 2026 (app-mapped)
-  "s4u", // event-specific native HLS (sports4u watch groups)
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -1173,13 +1172,6 @@ function validateResolveInput(kind, ref, iframeUrl) {
       // body is only parsed for its STREAM object, never echoed.
       const u = parsePublicUrl(ref, true);
       return u ? { ref, iframeUrl: "" } : null;
-    }
-    case "s4u": {
-      // ref = a sports4u event id ("espn:soccer:all:401912589",
-      // "s365:4733519"): provider prefix + colon-separated id.
-      return /^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(ref)
-        ? { ref, iframeUrl: "" }
-        : null;
     }
     case "livetv": {
       const u = parsePublicUrl(ref, true);
@@ -1848,58 +1840,6 @@ async function resolveTaifood(ref) {
   return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
 }
 
-async function resolveS4u(ref) {
-  // Click-time: ask sports4u for the event's current streams and
-  // take the best playable one. data.best is the provider's own
-  // top pick; otherwise the groups' streams in order, health
-  // "good" first. The streamUrl is their proxied HLS path — the
-  // absolute URL 302s to their edge, which serves CORS *.
-  const id = String(ref || "").trim();
-  if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(id)) return null;
-  // The watch endpoint intermittently refuses datacentre IPs
-  // (fast 403/502 from Vercel, ~2 of 3 calls on 12 Dec 2026,
-  // while the same call succeeds from a residential IP), so a
-  // single attempt made most s4u servers look dead. Retry the
-  // fetch (not a definitive ended/no-streams answer) up to 3x.
-  let data = null;
-  for (let attempt = 0; attempt < 3 && !data; attempt++) {
-    const t0 = Date.now();
-    try {
-      const r = await fetchGuarded(
-        S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
-        { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
-        3000,
-        512 * 1024
-      );
-      if (r.ok) data = JSON.parse(await r.text());
-    } catch (e) { /* retry below */ }
-    // A timeout means the path is dead, not flaky: retrying it
-    // only made the player wait ~9s before failing over.
-    if (!data && Date.now() - t0 > 1500) break;
-  }
-  if (!data) return null;
-  const d = data && data.data;
-  if (!d || d.ended) return null;
-  const pick = (s) =>
-    s && typeof s.streamUrl === "string" && s.streamUrl.startsWith("/watch/")
-      ? { kind: "hls", url: S4U_ORIGIN + s.streamUrl }
-      : null;
-  const best = pick(d.best);
-  if (best) return best;
-  const all = [];
-  for (const g of d.groups || []) for (const s of g.streams || []) all.push(s);
-  all.sort((a, b) => {
-    const ga = a && a.health && a.health.status === "good" ? 0 : 1;
-    const gb = b && b.health && b.health.status === "good" ? 0 : 1;
-    return ga - gb;
-  });
-  for (const s of all) {
-    const got = pick(s);
-    if (got) return got;
-  }
-  return null;
-}
-
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "cdnlivetv":
@@ -1912,8 +1852,6 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolvePitsport(ref);
     case "bintv":
       return resolveBintv(ref);
-    case "s4u":
-      return resolveS4u(ref);
     case "livetv":
       return resolveLivetv(ref);
     case "taifood":
@@ -2643,113 +2581,6 @@ async function collectBintv() {
   return out;
 }
 
-// Raw s4u payloads memoized 5 min per warm instance (stale up
-// to 30 min on fetch failure): the list rebuilds every ~30s and
-// three upstream fetches per rebuild rate-limited the API into
-// refusing Vercel entirely (12 Dec 2026). Statuses are still
-// recomputed from startTs on every collect, so a cached payload
-// cannot resurrect a finished match or freeze an upcoming one.
-let s4uMemo = { ts: 0, watchable: null, events: null };
-async function collectS4u() {
-  // Join /api/events/watchable (which events have streams) with
-  // /api/events?date=today (names, league, start, status) on id.
-  // One source per event; the streams themselves are fetched at
-  // click time by resolveS4u, so refs never go stale in the list.
-  const getJson = async (url, ms, cap) => {
-    // One retry: the API intermittently refuses datacentre IPs
-    // with a fast error (12 Dec 2026); a slow failure is bounded
-    // by the leg cap either way.
-    let lastErr = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const t0 = Date.now();
-      try {
-        const r = await fetchGuarded(
-          url,
-          { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
-          ms,
-          cap
-        );
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return JSON.parse(await r.text());
-      } catch (e) {
-        lastErr = e;
-        if (Date.now() - t0 > 1500) break; // slow failure: no retry
-      }
-    }
-    throw lastErr;
-  };
-  let watchable = null;
-  let events = null;
-  if (s4uMemo.watchable && Date.now() - s4uMemo.ts < 5 * 60 * 1000) {
-    watchable = s4uMemo.watchable;
-    events = s4uMemo.events;
-  } else try {
-    // events?date=today is ~1.7MB / 1000 rows (truncated from
-    // ~1071) and took >4s from Vercel, blowing the leg cap and
-    // zeroing the whole s4u leg (12 Dec 2026: 239 sources -> 0).
-    // Two parallel 600-row pages cover the day inside the cap.
-    const [w, page1, page2] = await Promise.all([
-      getJson(S4U_API + "/events/watchable", 3000, 256 * 1024),
-      getJson(S4U_API + "/events?date=today&limit=600&offset=0", 3500, 1536 * 1024),
-      getJson(S4U_API + "/events?date=today&limit=600&offset=600", 3500, 1536 * 1024),
-    ]);
-    watchable = w;
-    events = { data: [...((page1 && page1.data) || []), ...((page2 && page2.data) || [])] };
-    s4uMemo = { ts: Date.now(), watchable, events };
-  } catch (e) {
-    if (s4uMemo.watchable && Date.now() - s4uMemo.ts < 30 * 60 * 1000) {
-      watchable = s4uMemo.watchable;
-      events = s4uMemo.events;
-    } else {
-      return [];
-    }
-  }
-  const watchIds = new Set();
-  for (const w of (watchable && watchable.data) || []) {
-    if (w && w.id && w.streams > 0) watchIds.add(String(w.id));
-  }
-  if (!watchIds.size) return [];
-  const out = [];
-  for (const ev of (events && events.data) || []) {
-    if (!ev || !watchIds.has(String(ev.id || ""))) continue;
-    let home = "";
-    let away = "";
-    for (const c of ev.competitors || []) {
-      if (!c || !c.name) continue;
-      if (c.role === "home") home = String(c.name).trim();
-      else if (c.role === "away") away = String(c.name).trim();
-    }
-    if (!home || !away) {
-      const teams = ev.name ? splitVs(String(ev.name)) : null;
-      if (!teams) continue;
-      home = teams.home;
-      away = teams.away;
-    }
-    const startTs = ev.start ? Math.floor(Date.parse(ev.start) / 1000) || null : null;
-    const state = String((ev.status && ev.status.state) || "").toLowerCase();
-    let status = null;
-    if (state === "live") {
-      if (startTs && !statusFor(startTs, null, ev.sport)) continue;
-      status = "live";
-    } else if (startTs) {
-      status = statusFor(startTs, null, ev.sport);
-      if (!status) continue;
-    } else {
-      continue;
-    }
-    out.push({
-      home,
-      away,
-      league: (ev.league && ev.league.name) || "",
-      sport: ev.sport || "",
-      startTs,
-      status,
-      src: { kind: "s4u", ref: String(ev.id), quality: "" },
-    });
-  }
-  return out;
-}
-
 async function collectDaddy() {
   const html = await fetchText(DADDY_HOME);
   const out = [];
@@ -3088,7 +2919,6 @@ const RANK = {
   sf: 1,
   footybite: 2,
   bintv: 3,
-  s4u: 3.5, // native proxied HLS, health-checked by the provider
   livetv: 9, // native but channel-feed: programme can be another match (Erzurumspor played CAI vs YNG beIN2, 6 Dec 2026); below match-specific natives
   taifood: 4.5, // native 1080p via the Uppcoder minter+proxy (PPV/taifood)
   cdnlivetv: 5, // native 720p
@@ -3137,7 +2967,7 @@ function dedupeSources(list) {
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
   tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
-  ppv: true, hls: true, dash: true, bintv: true, s4u: true,
+  ppv: true, hls: true, dash: true, bintv: true,
 };
 
 function isDaddy(src) {
@@ -3728,7 +3558,6 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
   add("bintv", collectBintv);
-  add("s4u", collectS4u);
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
