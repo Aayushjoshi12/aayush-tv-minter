@@ -3171,7 +3171,7 @@ function qualKey(name) {
   const key = String(name || "");
   let v = _qualCache.get(key);
   if (v === undefined) {
-    const qual = ["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+    const qual = ["women","woman","female","ladies","w","ii","iii","u15","u16","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"]; // "w" bridges men<->women via "South Africa W" cards (12 Dec 2026)
     v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
     if (_qualCache.size > 5000) _qualCache.clear();
     _qualCache.set(key, v);
