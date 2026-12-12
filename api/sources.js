@@ -927,16 +927,26 @@ const LIVE_CAP_SEC = [
 ];
 function liveCapSec(sportHint) {
   const h = String(sportHint || "");
-  if (/cricket|tennis|golf|baseball|mlb/i.test(h)) return null; // long sports uncapped
+  // Long sports are capped by FORMAT (12 Dec 2026): uncapped
+  // cricket kept Nepal v Jersey (ODI, finished 5.9h after start)
+  // LIVE on the BINTV app flag at 6.2h. Test cricket gets a full
+  // day's play; one-day formats 6h; T20 4h.
+  if (/cricket|test international|big bash|qualifier playoff|one[- ]day|\bodi\b/i.test(h)) {
+    if (/\btest\b|trans[- ]tasman|ashes/i.test(h)) return 9 * 3600;
+    if (/t20|big bash|twenty20/i.test(h)) return 4 * 3600;
+    return 6 * 3600;
+  }
+  if (/tennis|golf/i.test(h)) return 8 * 3600;
+  if (/baseball|mlb/i.test(h)) return 5 * 3600;
   for (const [re, cap] of LIVE_CAP_SEC) if (re.test(h)) return cap;
   return 3 * 3600; // unknown hint: padded slot length, never forever
 }
 function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
   const now = Math.floor(Date.now() / 1000);
-  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
   const cap = liveCapSec(sportHint);
-  if (cap) end = Math.min(end, startTs + cap);
+  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + cap;
+  end = Math.min(end, startTs + cap);
   if (now >= startTs && now < end) return "live";
   if (startTs > now && startTs <= now + 24 * 3600) return "upcoming"; // 24h window (7 Dec 2026: 12h hid tomorrow's slate, list fell 426 -> 107)
   return null;
@@ -1007,7 +1017,7 @@ function finalStatus(status, startTs, sources, sportHint) {
     // kickoff so a stale snapshot cannot keep it forever; the
     // next build without the app LIVE flag drops it.
     const bintvLive = (sources || []).some((x) => x && x.kind === "bintv") &&
-      now - startTs < 12 * 3600;
+      now - startTs < liveCapSec(sportHint);
     if (!bintvLive) return "finished"; // past live window
   }
   if (!hasProvenSource(sources)) {
@@ -2193,16 +2203,48 @@ async function verifyTvapp(home, away, category, tagLeague) {
 
 const LEAGUE_TO_ESPN = [
   [/premier league/i, "soccer/eng.1"],
-  [/laliga|la liga/i, "soccer/esp.1"],
+  [/championship/i, "soccer/eng.2"],
+  [/laliga|la liga|primera division/i, "soccer/esp.1"],
+  [/segunda|laliga 2/i, "soccer/esp.2"],
+  [/serie b/i, "soccer/ita.2"],
   [/serie a/i, "soccer/ita.1"],
+  [/2\.?\s*bundesliga/i, "soccer/ger.2"],
   [/bundesliga/i, "soccer/ger.1"],
+  [/ligue 2/i, "soccer/fra.2"],
   [/ligue 1/i, "soccer/fra.1"],
   [/eredivisie/i, "soccer/ned.1"],
   [/primeira/i, "soccer/por.1"],
   [/champions league/i, "soccer/uefa.champions"],
   [/europa league/i, "soccer/uefa.europa"],
   [/fa cup/i, "soccer/eng.fa"],
+  [/j[- ]?league|japan.*league/i, "soccer/jpn.1"],
+  [/a[- ]?league/i, "soccer/aus.1"],
+  [/k[- ]?league/i, "soccer/kor.1"],
+  [/super lig/i, "soccer/tur.1"],
+  [/scottish|premiership/i, "soccer/sco.1"],
+  [/belgian|jupiler/i, "soccer/bel.1"],
+  [/swiss super/i, "soccer/sui.1"],
+  [/austrian bundesliga/i, "soccer/aut.1"],
+  [/danish|superligaen/i, "soccer/den.1"],
+  [/eliteserien/i, "soccer/nor.1"],
+  [/allsvenskan/i, "soccer/swe.1"],
+  [/ekstraklasa/i, "soccer/pol.1"],
   [/mls/i, "soccer/usa.1"],
+  [/\bnbl\b|basketball national australia/i, "basketball/nbl"],
+  [/\bnba\b/i, "basketball/nba"],
+  [/\bnhl\b/i, "hockey/nhl"],
+  [/\bnfl\b/i, "football/nfl"],
+];
+// Boards tried when the league hint maps to nothing (livetv rows
+// carry no league at all — Gamba Osaka stayed LIVE after FT,
+// 12 Dec 2026, ESPN jpn.1 already said post). Cached 30s per
+// board, fetched in parallel; only a positive post/pre/in state
+// for the exact pair changes anything (fail-open otherwise).
+const ESPN_FALLBACK_BOARDS = [
+  "soccer/jpn.1", "soccer/aus.1", "soccer/eng.2",
+  "soccer/esp.2", "soccer/ger.2", "soccer/ita.2", "soccer/fra.2",
+  "soccer/ned.1", "soccer/por.1", "soccer/sco.1", "soccer/tur.1",
+  "basketball/nbl", "basketball/nba", "hockey/nhl",
 ];
 // Full-time cross-check for a merged LIVE football match in a
 // known league, whatever collector supplied the source. Event
@@ -2211,14 +2253,29 @@ const LEAGUE_TO_ESPN = [
 // the 2.5h cap alone cannot catch a match that ended at ~2h.
 // Fail-open when ESPN is unreachable or cannot find the fixture
 // (name variants); only a positive post/pre state changes it.
-async function verifyMergedLive(home, away, league, sport) {
+async function verifyMergedLive(home, away, league, sport, startTs) {
   const hint = String(league || "") + " " + String(sport || "");
   const hit = LEAGUE_TO_ESPN.find(([re]) => re.test(hint));
-  if (!hit) return "keep";
-  const boards = await espnBoards(hit[1]);
-  if (!boards.length) return "keep";
-  const ev = espnFindEvent(boards, home, away);
+  let ev = null;
+  if (hit) {
+    const boards = await espnBoards(hit[1]);
+    if (!boards.length) return "keep";
+    ev = espnFindEvent(boards, home, away);
+  } else {
+    const all = await Promise.all(
+      ESPN_FALLBACK_BOARDS.map((p) => espnBoards(p).catch(() => [])));
+    for (const boards of all) {
+      ev = espnFindEvent(boards, home, away);
+      if (ev) break;
+    }
+  }
   if (!ev) return "keep";
+  // Same teams, different fixture (cup vs league same week):
+  // only trust the state when ESPN's date is near our start.
+  if (startTs && ev.date) {
+    const evTs = Math.floor(Date.parse(ev.date) / 1000);
+    if (Number.isFinite(evTs) && Math.abs(evTs - startTs) > 6 * 3600) return "keep";
+  }
   const state = ((ev.status || {}).type || {}).state || "";
   if (state === "post") return "finished";
   if (state === "pre") return "upcoming";
@@ -2512,7 +2569,8 @@ async function collectBintv() {
     // flag/snapshot cannot resurrect a finished match).
     // Otherwise statusFor is the window authority.
     let status = statusFor(startTs, null, sport + " " + tourney);
-    if (appLive && startTs <= nowSec + 900 && nowSec - startTs < 12 * 3600) {
+    if (appLive && startTs <= nowSec + 900 &&
+        nowSec - startTs < liveCapSec(sport + " " + tourney)) {
       status = startTs > nowSec ? "upcoming" : "live";
     }
     if (!status) continue;
@@ -3133,8 +3191,26 @@ function dropSameFeedEmbed(sources) {
 const CLUB_TOKENS = new Set([
   "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
   "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
-  "ifk", "bk", "de", "club", "stade",
+  "ifk", "bk", "de", "club", "stade", "sport", "clube",
 ]);
+// Whole-name aliases (12 Dec 2026 duplicate cards, sources split
+// across them): former names / initialisms / city suffixes no
+// subset rule bridges. Applied to the normalised full name
+// before tokenising; pair matching + start window + qualKey
+// guards still apply, so a wrong merge needs the same opponent
+// at the same time too.
+const PHRASE_ALIASES = [
+  [/\bmelbourne tigers\b/g, "melbourne united"], // NBL former name
+  [/\bpsg\b/g, "paris saint germain"],
+  [/\b(?:real racing(?: club)?|r racing(?: club)?|racing de santander|racing santander)\b/g, "racing santander"],
+  [/\bvitoria (?:guimaraes|sport clube)\b/g, "vitoria"],
+  [/\bbenfica lisboa\b/g, "benfica"],
+];
+function phraseAlias(s) {
+  let out = " " + s + " ";
+  for (const [re, rep] of PHRASE_ALIASES) out = out.replace(re, rep);
+  return out.trim();
+}
 // Name variants upstreams use for the SAME team that no prefix
 // rule bridges (6 Dec 2026 upcoming catalogue): demonym forms
 // ("Stade Rennais" = Rennes, "Stade Brestois" = Brest) and
@@ -3153,12 +3229,13 @@ function coreWords(name) {
   const key = String(name || "");
   const hit = _coreCache.get(key);
   if (hit) return hit;
-  const words = decodeEntities(key)
+  const words = phraseAlias(decodeEntities(key)
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
     .replace(/ß/g, "ss")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
+    .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim())
+    .split(/\s+/)
     .filter((w) => w && !CLUB_TOKENS.has(w))
     .map((w) => CORE_ALIASES[w] || w);
   const out = words.length ? words : [];
@@ -3416,10 +3493,10 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     // Tottenham) just because the rebuild has not landed yet.
     // Parallel, 1.5s race, fail-open keep on timeout/outage.
     const matches = (await Promise.all(data.matches.map(async (m) => {
-      let status = finalStatus(m.status, m.startTs, m.sources, m.sport || m.league);
+      let status = finalStatus(m.status, m.startTs, m.sources, (m.sport || "") + " " + (m.league || ""));
       if (status === "live" && ageSec >= 5) {
         const v = await Promise.race([
-          verifyMergedLive(m.home, m.away, m.league, m.sport),
+          verifyMergedLive(m.home, m.away, m.league, m.sport, m.startTs),
           new Promise((r) => setTimeout(() => r("keep"), 1000)),
         ]).catch(() => "keep");
         if (v !== "keep") status = v;
@@ -3432,7 +3509,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
     if (status === "live" && ageSec >= 5) {
       const v = await Promise.race([
-        verifyMergedLive(data.home, data.away, data.league, data.sport),
+        verifyMergedLive(data.home, data.away, data.league, data.sport, data.startTs),
         new Promise((r) => setTimeout(() => r("keep"), 1000)),
       ]).catch(() => "keep");
       if (v !== "keep") status = v;
@@ -3659,7 +3736,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       const eMs = motorsportInfo(e.home, e.away, e.league, e.sport);
       let m = matches.find(
         (mm) =>
-          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
+          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) <= 6 * 3600) &&
             ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
               (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
@@ -3675,6 +3752,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
           status: e.status || "live",
           sources: [],
           _rank: [],
+          _starts: [],
           _nh: norm(e.home),
           _na: norm(e.away),
           _ms: eMs,
@@ -3689,9 +3767,27 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
       if (!m.sport && e.sport) m.sport = decodeEntities(e.sport);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
+      if (e.startTs) m._starts.push({ ts: e.startTs, proven: PROVEN_KINDS.has(e.src && e.src.kind) });
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
       m._rank.push(rankKey(e.src));
+    }
+    // Start-time consensus (12 Dec 2026): channel-feed rows carry
+    // wrong kickoffs (Betis variants 14:00/19:25/20:00 UTC for one
+    // 20:00 fixture) and the first-seen start stuck, splitting
+    // merges and mislabelling the card. Prefer the modal start
+    // among proven event sources, else modal overall.
+    for (const m of matches) {
+      const pick = (arr) => {
+        if (!arr.length) return null;
+        const counts = new Map();
+        arr.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
+        return [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
+      };
+      const consensus = pick(m._starts.filter((x) => x.proven).map((x) => x.ts)) ||
+        pick(m._starts.map((x) => x.ts));
+      if (consensus) m.startTs = consensus;
+      delete m._starts;
     }
     const outMatches = (await Promise.all(matches
       .map(async (m) => {
@@ -3717,15 +3813,15 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         m.status = await Promise.race([
           (async () => {
             let st = await gateSfOnlyLive(
-              finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
+              finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || "")), sources);
             if (st === "live") {
-              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
+              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport, m.startTs);
               if (v !== "keep") st = v;
             }
             return st;
           })(),
           new Promise((r) => setTimeout(
-            () => r(finalStatus(m.status, m.startTs, sources, m.sport || m.league)), 3500)),
+            () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
         ]);
         delete m._rank;
         delete m._nh;
@@ -3770,7 +3866,17 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
     const singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
-    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
+    // Same start consensus as list mode: modal proven-source
+    // start wins over channel-feed kickoffs (Betis 14:00 vs 20:00).
+    const pickStart = (arr) => {
+      if (!arr.length) return null;
+      const counts = new Map();
+      arr.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
+      return [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
+    };
+    const singleStartTs =
+      pickStart(hits.filter((e) => e.startTs && PROVEN_KINDS.has(e.src && e.src.kind)).map((e) => e.startTs)) ||
+      pickStart(startTsList);
     out = {
       home,
       away,
@@ -3792,7 +3898,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         if (st === "live") {
           const v = await verifyMergedLive(home, away,
             hits.map((e) => e.league || "").join(" "),
-            hits.map((e) => e.sport || "").join(" "));
+            hits.map((e) => e.sport || "").join(" "), singleStartTs);
           if (v !== "keep") st = v;
         }
         return st;
