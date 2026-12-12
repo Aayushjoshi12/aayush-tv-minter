@@ -1000,7 +1000,15 @@ function finalStatus(status, startTs, sources, sportHint) {
     return status;
   }
   if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
-    return "finished"; // past live window
+    // BINTV app-LIVE exemption (12 Dec 2026): the app flags the
+    // match LIVE itself and long cricket runs past the generic
+    // 3h window (Australia v NZ still live 6h+ after start) —
+    // every BINTV live match must list. Bounded at 12h from
+    // kickoff so a stale snapshot cannot keep it forever; the
+    // next build without the app LIVE flag drops it.
+    const bintvLive = (sources || []).some((x) => x && x.kind === "bintv") &&
+      now - startTs < 12 * 3600;
+    if (!bintvLive) return "finished"; // past live window
   }
   if (!hasProvenSource(sources)) {
     // Channel-only live match (7 Dec 2026): list it live with its
@@ -2428,6 +2436,16 @@ async function collectFlyembed() {
   return [];
 }
 
+// Last-good BINTV app payload per warm instance. The app API
+// answers in 2.6-4.4s (175KB, measured 12 Dec 2026) against the
+// old 4s leg cap, so the leg flapped 160 -> 8 sources between
+// polls: a timed-out app fetch left only the GitHub feed, and
+// that degraded non-empty result overwrote legMemo's last-good.
+// Now: 9s fetch + 10s leg cap (buildOut), and a failed fetch
+// reuses this payload (<=30 min; statuses recomputed from
+// kickoff/app flag every collect, so nothing finished revives
+// past the 12h bound in finalStatus).
+let bintvApiMemo = null; // {ts, matches}
 async function collectBintv() {
   // Two legs, fetched in parallel, either may fail alone:
   //  1. App API (primary, 12 Dec 2026): matches with named
@@ -2449,10 +2467,16 @@ async function collectBintv() {
       return null;
     }
   };
-  const [api, feed] = await Promise.all([
-    getJson(BINTV_API, 4000, 2 * 1024 * 1024),
+  const [apiFresh, feed] = await Promise.all([
+    getJson(BINTV_API, 9000, 2 * 1024 * 1024),
     getJson(BINTV_FEED, 4000, 2 * 1024 * 1024),
   ]);
+  let api = apiFresh;
+  if (api && Array.isArray(api.matches) && api.matches.length) {
+    bintvApiMemo = { ts: Date.now(), matches: api.matches };
+  } else if (bintvApiMemo && Date.now() - bintvApiMemo.ts < 30 * 60000) {
+    api = { matches: bintvApiMemo.matches };
+  }
   const out = [];
   const covered = []; // {home, away, startTs} the app leg emitted
   for (const m of (api && api.matches) || []) {
@@ -2471,20 +2495,42 @@ async function collectBintv() {
     }
     if (!home || !away || home === away) continue;
     const startMs = Date.parse(String(m.startTime || ""));
-    const startTs = Number.isFinite(startMs) ? Math.floor(startMs / 1000) : null;
+    let startTs = Number.isFinite(startMs) ? Math.floor(startMs / 1000) : null;
+    const appLive = /^live$/i.test(String(m.status || "").trim());
+    const nowSec = Math.floor(Date.now() / 1000);
+    // App-LIVE with no startTime (South Africa v India, 12 Dec
+    // 2026) was dropped entirely: every BINTV live match must
+    // list, so anchor it at now (soon-gate/clock treat it live).
+    if (!startTs && appLive) startTs = nowSec - 60;
     if (!startTs) continue;
     const sport = String(m.category || "");
-    // statusFor is the window authority (live cap per sport,
-    // 24h upcoming): the app's own LIVE flag is never trusted
-    // past the cap, so a finished match cannot stay LIVE.
-    const status = statusFor(startTs, null, sport + " " + tourney);
+    // App LIVE flag is authoritative within bounds (12 Dec
+    // 2026): long cricket outlives statusFor's 3h window, and
+    // the user requirement is every BINTV live match listed.
+    // Bounds: kickoff not >15min ahead (a future start flagged
+    // LIVE is upcoming, soon-gate applies) and <12h old (stale
+    // flag/snapshot cannot resurrect a finished match).
+    // Otherwise statusFor is the window authority.
+    let status = statusFor(startTs, null, sport + " " + tourney);
+    if (appLive && startTs <= nowSec + 900 && nowSec - startTs < 12 * 3600) {
+      status = startTs > nowSec ? "upcoming" : "live";
+    }
     if (!status) continue;
     let emitted = 0;
     for (const st of m.streams) {
       if (emitted >= 2) break;
       const ref = String((st && st.url) || "").trim();
-      if (!/^https:\/\/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+$/.test(ref))
+      if (!/^https:\/\/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+$/.test(ref)) {
+        // Rare non-embed stream (Nepal v Jersey Fancode iframe,
+        // 12 Dec 2026): emit as embed server so the live match
+        // still lists; player dead-removal drops it if dead.
+        if (/^https:\/\//i.test(ref) && /iframe/i.test(String((st && st.type) || ""))) {
+          out.push({ home, away, league: tourney || sport, sport, startTs, status,
+            src: { kind: "iframe", ref, quality: "" } });
+          emitted++;
+        }
         continue;
+      }
       const nm = String((st && st.name) || "");
       // AQ DASH samples measured up to 1080p (12 Dec 2026);
       // "HD" is the conservative label. NO DELAY HLS resolution
@@ -3540,11 +3586,11 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
   const LEG_TIMEOUT_MS = 4000;
-  const add = (tag, fn) => jobs.push(Promise.race([
+  const add = (tag, fn, capMs) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
-      () => r({ ok: false, ms: LEG_TIMEOUT_MS, error: "leg timeout" }),
-      LEG_TIMEOUT_MS)),
+      () => r({ ok: false, ms: capMs || LEG_TIMEOUT_MS, error: "leg timeout" }),
+      capMs || LEG_TIMEOUT_MS)),
   ]).then((r) => ({ tag, ...r })));
   if (listMode) {
     add("tvapp", () => collectTvapp("", "", true));
@@ -3557,7 +3603,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("ppv", collectPpv);
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
-  add("bintv", collectBintv);
+  add("bintv", collectBintv, 10000); // app API 2.6-4.4s measured; 4s cap flapped the leg 160->8
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
