@@ -931,9 +931,15 @@ function liveCapSec(sportHint) {
   // cricket kept Nepal v Jersey (ODI, finished 5.9h after start)
   // LIVE on the BINTV app flag at 6.2h. Test cricket gets a full
   // day's play; one-day formats 6h; T20 4h.
-  if (/cricket|test international|big bash|qualifier playoff|one[- ]day|\bodi\b/i.test(h)) {
+  if (/cricket|test international|big bash|qualifier playoff|one[- ]day|\bodi\b|asia cup/i.test(h)) {
     if (/\btest\b|trans[- ]tasman|ashes/i.test(h)) return 9 * 3600;
-    if (/t20|big bash|twenty20/i.test(h)) return 4 * 3600;
+    // T20-format competitions whose name carries no "T20" word
+    // (12 Dec 2026: ACC Women's U19 Asia Cup is a 20-over event,
+    // but the hint "Cricket" alone gave it the 6h one-day cap,
+    // so UAE v Nepal U19 Women stayed LIVE ~2h past the finish,
+    // looking like a men's senior fixture). Men's U19 Asia Cup
+    // is 50-over, so the U19 pattern requires the women's side.
+    if (/t20|big bash|twenty20|women'?s?\s+u-?19|u-?19\s+women|women'?s?\s+asia cup|indian premier|\bipl\b|pakistan super|caribbean premier|lanka premier|bangladesh premier|women'?s?\s+premier|the hundred|major league cricket|\bsa20\b/i.test(h)) return 4 * 3600;
     return 6 * 3600;
   }
   if (/tennis|golf/i.test(h)) return 8 * 3600;
@@ -2536,6 +2542,37 @@ async function collectBintv() {
   }
   const out = [];
   const covered = []; // {home, away, startTs} the app leg emitted
+  // Qualifier-stripped duplicate rows (12 Dec 2026): the app
+  // lists "South Africa vs India" (category Others, no
+  // tournament, no startTime, LIVE) beside the real "South
+  // Africa Women vs India Women" Test row — same fixture, and
+  // the qualifier guard rightly refuses to merge men/women, so
+  // it surfaced as a second, wrong live card anchored at now.
+  // A no-start LIVE row with no tournament and no real sport
+  // category whose teams match a started app row once
+  // qualifiers (women/u19/…) are stripped is that fixture's
+  // duplicate, not a separate match: skip it; the started,
+  // qualified card stays. Title-only events (golf) have no
+  // team pair and are untouched.
+  const QUAL_TOKENS = new Set(["women", "woman", "female", "ladies", "ii", "iii",
+    "u15", "u16", "u17", "u18", "u19", "u20", "u21", "u23", "reserve", "reserves",
+    "youth", "academy"]);
+  const coreNoQual = (name) =>
+    coreWords(name).filter((w) => !QUAL_TOKENS.has(w));
+  const corePairMatch = (a1, a2, b1, b2) => {
+    const side = (x, y) => x.length && y.length &&
+      (x.every((w) => y.some((v) => wordMatch(w, v))) ||
+        y.every((w) => x.some((v) => wordMatch(w, v))));
+    return (side(a1, b1) && side(a2, b2)) || (side(a1, b2) && side(a2, b1));
+  };
+  const startedPairs = [];
+  for (const m of (api && api.matches) || []) {
+    if (!m || !Array.isArray(m.streams) || !m.streams.length) continue;
+    if (!Number.isFinite(Date.parse(String(m.startTime || "")))) continue;
+    const a = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
+    const b = m.teamB && m.teamB.name ? String(m.teamB.name).trim() : "";
+    if (a && b) startedPairs.push([coreNoQual(a), coreNoQual(b)]);
+  }
   for (const m of (api && api.matches) || []) {
     if (!m || !Array.isArray(m.streams) || !m.streams.length) continue;
     const tA = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
@@ -2554,6 +2591,12 @@ async function collectBintv() {
     const startMs = Date.parse(String(m.startTime || ""));
     let startTs = Number.isFinite(startMs) ? Math.floor(startMs / 1000) : null;
     const appLive = /^live$/i.test(String(m.status || "").trim());
+    if (!startTs && appLive && tA && tB && !tourney &&
+        /^(others|sports)$/i.test(String(m.category || "").trim()) &&
+        startedPairs.some(([a, b]) =>
+          corePairMatch(coreNoQual(tA), coreNoQual(tB), a, b))) {
+      continue; // qualifier-stripped duplicate of a started row
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     // App-LIVE with no startTime (South Africa v India, 12 Dec
     // 2026) was dropped entirely: every BINTV live match must
@@ -2643,7 +2686,27 @@ async function collectBintv() {
     if (iso) startTs = toTs(+iso[1], +iso[2], +iso[3], +iso[4], +iso[5], +(iso[6] || 0), iso[7]);
     else if (dm) startTs = toTs(+dm[3], +dm[2], +dm[1], +dm[4], +dm[5], +(dm[6] || 0), dm[7]);
     if (!startTs) continue;
-    const status = statusFor(startTs, null, ev.Category);
+    // The feed's eventName is the competition/format identity
+    // ("ACC Women's U19 Asia Cup 2026", "Trans-Tasman Trophy",
+    // "Test International, Women"); Category is just the sport.
+    // Discarding it (league/sport/hint all "Cricket") gave a
+    // women's U19 T20 the 6h one-day cap and a plain
+    // "UAE vs Nepal / Cricket" card that read as a men's senior
+    // fixture still live hours after it finished (12 Dec 2026),
+    // and would have cut a feed-only Test at 6h. Carry
+    // eventName as league (descriptive sentence-length names
+    // stay out of the display league) and in the cap hint, so
+    // statusFor/finalStatus apply the format's real window.
+    // The feed's own LIVE flag is not trusted either way: it
+    // still said LIVE for that finished T20 at its 09:00Z
+    // update, while the next match at the same ground had
+    // already started.
+    const eventName = String(info.eventName || "").trim();
+    const league = eventName && eventName.length <= 60
+      ? eventName
+      : String(ev.Category || "");
+    const status = statusFor(
+      startTs, null, String(ev.Category || "") + " " + eventName);
     if (!status) continue;
     // App leg already covers this fixture: skip the duplicate.
     const dup = covered.some(
@@ -2673,7 +2736,7 @@ async function collectBintv() {
       out.push({
         home: teams.home,
         away: teams.away,
-        league: ev.Category || "",
+        league,
         sport: ev.Category || "",
         startTs,
         status,
