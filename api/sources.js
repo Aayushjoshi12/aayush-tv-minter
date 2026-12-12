@@ -1863,6 +1863,7 @@ async function resolveS4u(ref) {
   // fetch (not a definitive ended/no-streams answer) up to 3x.
   let data = null;
   for (let attempt = 0; attempt < 3 && !data; attempt++) {
+    const t0 = Date.now();
     try {
       const r = await fetchGuarded(
         S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
@@ -1872,6 +1873,9 @@ async function resolveS4u(ref) {
       );
       if (r.ok) data = JSON.parse(await r.text());
     } catch (e) { /* retry below */ }
+    // A timeout means the path is dead, not flaky: retrying it
+    // only made the player wait ~9s before failing over.
+    if (!data && Date.now() - t0 > 1500) break;
   }
   if (!data) return null;
   const d = data && data.data;
@@ -2639,6 +2643,13 @@ async function collectBintv() {
   return out;
 }
 
+// Raw s4u payloads memoized 5 min per warm instance (stale up
+// to 30 min on fetch failure): the list rebuilds every ~30s and
+// three upstream fetches per rebuild rate-limited the API into
+// refusing Vercel entirely (12 Dec 2026). Statuses are still
+// recomputed from startTs on every collect, so a cached payload
+// cannot resurrect a finished match or freeze an upcoming one.
+let s4uMemo = { ts: 0, watchable: null, events: null };
 async function collectS4u() {
   // Join /api/events/watchable (which events have streams) with
   // /api/events?date=today (names, league, start, status) on id.
@@ -2650,6 +2661,7 @@ async function collectS4u() {
     // by the leg cap either way.
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const t0 = Date.now();
       try {
         const r = await fetchGuarded(
           url,
@@ -2661,13 +2673,17 @@ async function collectS4u() {
         return JSON.parse(await r.text());
       } catch (e) {
         lastErr = e;
+        if (Date.now() - t0 > 1500) break; // slow failure: no retry
       }
     }
     throw lastErr;
   };
   let watchable = null;
   let events = null;
-  try {
+  if (s4uMemo.watchable && Date.now() - s4uMemo.ts < 5 * 60 * 1000) {
+    watchable = s4uMemo.watchable;
+    events = s4uMemo.events;
+  } else try {
     // events?date=today is ~1.7MB / 1000 rows (truncated from
     // ~1071) and took >4s from Vercel, blowing the leg cap and
     // zeroing the whole s4u leg (12 Dec 2026: 239 sources -> 0).
@@ -2679,8 +2695,14 @@ async function collectS4u() {
     ]);
     watchable = w;
     events = { data: [...((page1 && page1.data) || []), ...((page2 && page2.data) || [])] };
+    s4uMemo = { ts: Date.now(), watchable, events };
   } catch (e) {
-    return [];
+    if (s4uMemo.watchable && Date.now() - s4uMemo.ts < 30 * 60 * 1000) {
+      watchable = s4uMemo.watchable;
+      events = s4uMemo.events;
+    } else {
+      return [];
+    }
   }
   const watchIds = new Set();
   for (const w of (watchable && watchable.data) || []) {
