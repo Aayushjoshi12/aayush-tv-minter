@@ -58,6 +58,24 @@ export default async function handler(req, res) {
     res.setHeader("Retry-After", "60");
     return res.status(429).json({ error: "Too many requests" });
   }
+  // Official YouTube live resolver (13 Dec 2026): techjail shut down,
+  // Nepali channels stream live on their official YouTube channels.
+  // Channel live_stream embeds fail when multiple lives exist, so
+  // resolve the current live video id from @handle/live.
+  if (req.query.ytlive) {
+    const HANDLES = { ap1hdtelevision:1, himalayatvnepal:1, nepaltelevision:1, PrimeTelevisionHD:1, imagetvchannel:1, avenueskhabar:1, mountaintvofficial:1 };
+    const h = String(req.query.ytlive);
+    if (!HANDLES[h]) return res.status(400).json({ error: "Unknown handle" });
+    try {
+      const r = await fetch("https://www.youtube.com/@" + h + "/live", { headers: { "User-Agent": "Mozilla/5.0" } });
+      const html = await r.text();
+      const live = /"isLive":true/.test(html);
+      const m = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+      res.setHeader("Cache-Control", "no-store");
+      if (!live || !m) return res.status(200).json({ live: false });
+      return res.status(200).json({ live: true, videoId: m[1] });
+    } catch { return res.status(502).json({ error: "YouTube check failed" }); }
+  }
   // Channel mint relay (8 Dec 2026): extension in owner's Chrome
   // captures playlist token/key/manifest; server serves decrypted
   // native playlist so site plays ad-free for everyone.
