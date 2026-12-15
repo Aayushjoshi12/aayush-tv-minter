@@ -184,7 +184,15 @@ const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // old parser only knew the DD/MM/YYYY format, so upcoming events
 // were dropped — together that is why only ~5 live matches ever
 // showed a bintv server before 12 Dec 2026.
-const BINTV_API = "https://bintvappss.lovable.app/api/public/streams";
+// BINTV moved house 15 Dec 2026: bintvappss.lovable.app 404s
+// (old /api/public/streams gone). New home bintv.lovable.app is
+// a TanStack SSR app; its public homepage embeds every match
+// (slug/sport/status/kickoff/teams) with per-commentator direct
+// HLS streamUrl + backupUrls in the serialized page data. The
+// data server-function route is CSRF-guarded (403 cross-origin),
+// so the collector reads the public homepage instead — no gate
+// defeated. Manifests are CORS-reflecting and play natively.
+const BINTV_HOME = "https://bintv.lovable.app/";
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
 // s4u removed 12 Dec 2026 (round 19): playback is gated behind
@@ -1481,39 +1489,6 @@ async function resolveBintv(ref) {
     return { kind: "dash", url: streamUrl, key };
   }
   if (/\.m3u8($|\?)/i.test(streamUrl)) return { kind: "hls", url: streamUrl };
-  // App embed refs (12 Dec 2026): /embed/<match>/<channel> maps
-  // 1:1 onto the app API's click-time resolve. The playback URL
-  // is minted fresh here and never stored. Their own player page
-  // carries a pop-ad zone, so there is deliberately NO iframe
-  // fallback — a failed resolve removes the server instead.
-  const appRef = rawRef.match(
-    /^https:\/\/bintvapps\.pages\.dev\/embed\/([^\/?#]+)\/([^\/?#]+)/
-  );
-  if (appRef) {
-    try {
-      const apiUrl =
-        BINTV_API +
-        "?match=" + encodeURIComponent(decodeURIComponent(appRef[1])) +
-        "&channel=" + encodeURIComponent(decodeURIComponent(appRef[2]));
-      const r = await fetchWithTimeout(apiUrl, 4000, {
-        headers: { "User-Agent": UA },
-      });
-      if (!r.ok) return null;
-      const j = await r.json().catch(() => null);
-      const pb = j && (j.playback ||
-        (Array.isArray(j.versions) && j.versions[0]) || null);
-      const url = pb && typeof pb.url === "string" ? pb.url.trim() : "";
-      if (!url || !parsePublicUrl(url, false)) return null;
-      if (/\.mpd($|\?)/i.test(url)) {
-        const key = pb.kid && pb.key ? [String(pb.kid), String(pb.key)] : null;
-        return { kind: "dash", url, key };
-      }
-      if (/\.m3u8($|\?)/i.test(url)) return { kind: "hls", url };
-      return null;
-    } catch (e) {
-      return null;
-    }
-  }
   // Legacy refs (pre-feed): an embed page whose STREAM object is
   // extracted below.
   const embedUrl = rawRef;
@@ -2499,6 +2474,47 @@ async function collectFlyembed() {
   return [];
 }
 
+
+function parseBintvHome(html) {
+  const text = String(html || "");
+  const starts = [];
+  const re = /\{slug:"[^"]+",matchId:"[^"]+",sportId:\d+,sport:"/g;
+  let m;
+  while ((m = re.exec(text)) !== null) starts.push(m.index);
+  const field = (chunk, key) => {
+    const mm = chunk.match(new RegExp(key + ':"((?:[^"\\\\]|\\\\.)*)"'));
+    if (!mm) return "";
+    try { return JSON.parse('"' + mm[1] + '"'); } catch (e) { return mm[1]; }
+  };
+  const cleanTeam = (n) => String(n || "").trim()
+    .replace(/^CLB\s+/i, "")
+    .replace(/^Câu lạc bộ bóng đá\s+/i, "")
+    .trim();
+  const matches = [];
+  for (let i = 0; i < starts.length; i++) {
+    const chunk = text.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : starts[i] + 4000);
+    const home = cleanTeam(field(chunk, "homeTeam"));
+    const away = cleanTeam(field(chunk, "awayTeam"));
+    const kickoff = Number((chunk.match(/kickoff:(\d+)/) || [])[1] || 0);
+    if (!home || !away || !kickoff) continue;
+    const primaries = [...chunk.matchAll(/streamUrl:"(https:[^"]+)"/g)].map((x) => x[1]);
+    const backups = [...chunk.matchAll(/backupUrls:\$R\[\d+\]=\["(https:[^"]+)"/g)].map((x) => x[1]);
+    const urls = [...new Set([...primaries, ...backups])]
+      .filter((u) => /\.(m3u8|mpd)($|\?)/i.test(u));
+    if (!urls.length) continue;
+    matches.push({
+      teamA: { name: home },
+      teamB: { name: away },
+      tournament: { name: field(chunk, "competition") },
+      category: field(chunk, "sport"),
+      status: /isLive:!0/.test(chunk) ? "Live" : field(chunk, "status"),
+      startTime: new Date(kickoff).toISOString(),
+      streams: urls.map((url) => ({ url, name: "" })),
+    });
+  }
+  return matches;
+}
+
 // Last-good BINTV app payload per warm instance. The app API
 // answers in 2.6-4.4s (175KB, measured 12 Dec 2026) against the
 // old 4s leg cap, so the leg flapped 160 -> 8 sources between
@@ -2530,10 +2546,12 @@ async function collectBintv() {
       return null;
     }
   };
-  const [apiFresh, feed] = await Promise.all([
-    getJson(BINTV_API, 9000, 2 * 1024 * 1024),
+  const [homeHtml, feed] = await Promise.all([
+    fetchText(BINTV_HOME, 9000, 2 * 1024 * 1024).catch(() => null),
     getJson(BINTV_FEED, 4000, 2 * 1024 * 1024),
   ]);
+  const parsed = homeHtml ? parseBintvHome(homeHtml) : [];
+  const apiFresh = parsed.length ? { matches: parsed } : null;
   let api = apiFresh;
   if (api && Array.isArray(api.matches) && api.matches.length) {
     bintvApiMemo = { ts: Date.now(), matches: api.matches };
@@ -2621,7 +2639,8 @@ async function collectBintv() {
     for (const st of m.streams) {
       if (emitted >= 2) break;
       const ref = String((st && st.url) || "").trim();
-      if (!/^https:\/\/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+$/.test(ref)) {
+      if (!/^https:\/\/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+$/.test(ref) &&
+          !/^https:\/\/[^\s]+\.(m3u8|mpd)($|\?)/i.test(ref)) {
         // Rare non-embed stream (Nepal v Jersey Fancode iframe,
         // 12 Dec 2026): emit as embed server so the live match
         // still lists; player dead-removal drops it if dead.
@@ -3648,6 +3667,17 @@ module.exports = async (req, res) => {
     } catch (e) {
       jsonNoStore(res, 502, { error: "Resolver failed." });
     }
+    return;
+  }
+
+  // Browser BINTV leg (15 Dec 2026): new host has no CORS-open
+  // API, so the site's merge fetches the trimmed match list from
+  // here (same last-good memo the collector maintains).
+  if (q.bintv === "1" || q.bintv === 1) {
+    if (!bintvApiMemo || Date.now() - bintvApiMemo.ts >= 60000) {
+      await collectBintv().catch(() => []);
+    }
+    json(res, 200, { matches: (bintvApiMemo && bintvApiMemo.matches) || [] });
     return;
   }
 
