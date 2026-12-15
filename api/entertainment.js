@@ -647,7 +647,7 @@ module.exports = async (req, res) => {
       const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
       const alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
-      const CHUNK2 = 2 * 1024 * 1024;
+      const CHUNK2 = 8 * 1024 * 1024;
       const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
       let start2 = rm2 && rm2[1] !== "" ? Number(rm2[1]) : 0;
       const suffix2 = rm2 && rm2[1] === "" && rm2[2] !== "" ? Number(rm2[2]) : 0;
