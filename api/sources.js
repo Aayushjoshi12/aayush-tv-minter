@@ -3303,7 +3303,7 @@ const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense",
   // card: "Al Quadisiya" vs "Al-Qadsiah", same Saudi match,
   // split sources — no prefix rule bridges quadisiya/qadsiah).
   quadisiya: "qadsiah", quadisiyah: "qadsiah", qadisiya: "qadsiah",
-  qadisiyah: "qadsiah", qadsia: "qadsiah", w: "women" };
+  qadisiyah: "qadsiah", qadsia: "qadsiah", hazem: "hazm", w: "women" };
 // Memoized: merge is O(entries x matches) namesMatch calls and
 // coreWords/norm regex chains dominated build CPU on Vercel
 // (mergeVerify 11.4s of a 17s build, 6 Dec 2026).
