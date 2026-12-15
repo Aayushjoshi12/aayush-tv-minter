@@ -648,11 +648,15 @@ module.exports = async (req, res) => {
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
       const alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
       const CHUNK2 = 2 * 1024 * 1024;
-      const rm2 = (req.headers.range || "").match(/bytes=(\d+)-(\d*)/);
-      const start2 = rm2 ? Number(rm2[1]) : 0;
+      const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
+      let start2 = rm2 && rm2[1] !== "" ? Number(rm2[1]) : 0;
+      const suffix2 = rm2 && rm2[1] === "" && rm2[2] !== "" ? Number(rm2[2]) : 0;
       const end2 = rm2 && rm2[2] !== "" ? Number(rm2[2]) : start2 + CHUNK2 - 1;
       const capped2 = Math.min(end2, start2 + CHUNK2 - 1);
-      const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=" + start2 + "-" + capped2 } });
+      const upRange2 = suffix2 ? "bytes=-" + suffix2 : "bytes=" + start2 + "-" + capped2;
+      const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
+      const crm2 = (up2.headers.get("content-range") || "").match(/bytes (\d+)-/);
+      if (crm2) start2 = Number(crm2[1]);
       if (!up2.ok && up2.status !== 206) return json(res, 502, { error: "upstream HTTP " + up2.status });
       const buf2 = Buffer.from(await up2.arrayBuffer());
       if (buf2.length < 100 || buf2.slice(4, 8).toString() !== "ftyp" && start2 === 0) return json(res, 502, { error: "upstream not video" });
