@@ -647,6 +647,7 @@ module.exports = async (req, res) => {
       const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
       const alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
+      if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
       const CHUNK2 = 8 * 1024 * 1024;
       const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
       let start2 = rm2 && rm2[1] !== "" ? Number(rm2[1]) : 0;
