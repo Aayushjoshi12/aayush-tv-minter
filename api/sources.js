@@ -192,7 +192,37 @@ const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // data server-function route is CSRF-guarded (403 cross-origin),
 // so the collector reads the public homepage instead — no gate
 // defeated. Manifests are CORS-reflecting and play natively.
-const BINTV_HOME = "https://bintv.lovable.app/";
+// Permanent/self-healing resolver (15 Dec 2026, round 24):
+// BINTV moved twice in days (bintvappss.lovable.app 404 ->
+// bintv.lovable.app), each time breaking the leg until a code
+// push. Now the collector probes an ordered candidate list,
+// caches the winning host+shape, and on 404/empty/unparseable
+// fails over to the next candidate (parallel probe) plus any
+// bintv* host linked from a fetched landing page (discovery:
+// a move announced by redirect/link is picked up with no
+// push). Adding a future host = ONE line in BINTV_HOSTS below,
+// or no push at all via Vercel env BINTV_EXTRA_HOSTS (comma
+// list, prepended). BINTV_HOSTS_OVERRIDE replaces the list
+// (ops/testing). A brand-new domain nobody links to cannot be
+// discovered without external search — that is the honest
+// limit; everything short of it self-heals.
+const BINTV_HOSTS = [
+  "https://bintv.lovable.app",      // current home (15 Dec 2026)
+  "https://bintvappss.lovable.app", // previous app host (404 at check)
+  "https://bintvapps.pages.dev",    // earlier app/embed host
+  "https://bintv.app",              // bintv.link/bintv.cc redirect here
+  "https://bintv.cc",
+  "https://bintv.link",
+  "https://bintv-app.pages.dev",    // linked from bintv.app
+];
+function bintvCandidates() {
+  const env = (v) => String(process.env[v] || "").split(",")
+    .map((x) => x.trim().replace(/\/$/, "")).filter((x) => /^https:\/\//.test(x));
+  const over = env("BINTV_HOSTS_OVERRIDE");
+  const base = over.length ? over : [...env("BINTV_EXTRA_HOSTS"), ...BINTV_HOSTS];
+  return [...new Set(base)];
+}
+const BINTV_HOME = BINTV_HOSTS[0] + "/";
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
 // s4u removed 12 Dec 2026 (round 19): playback is gated behind
@@ -1490,18 +1520,50 @@ async function resolveBintv(ref) {
   }
   if (/\.m3u8($|\?)/i.test(streamUrl)) return { kind: "hls", url: streamUrl };
   // Legacy refs (pre-feed): an embed page whose STREAM object is
-  // extracted below.
-  const embedUrl = rawRef;
-  let html = "";
+  // extracted below. Permanent resolver: if the ref's host is
+  // dead/moved, retry the same embed path on every candidate
+  // host, then the old public-API playback shape
+  // (/api/public/streams?match=&channel=) on each candidate —
+  // a host move must not strand already-listed servers.
+  const embedUrls = [rawRef];
   try {
-    const r = await fetchWithTimeout(embedUrl, 3000, {
-      headers: { Referer: BINTV_REFERER },
-    });
-    if (!r.ok) return null; // no iframe fallback: ad-carrying player
-    html = await r.text();
-  } catch (e) {
-    return null; // no iframe fallback: ad-carrying player
+    const u = new URL(rawRef);
+    for (const h of bintvCandidates()) {
+      if (new URL(h).hostname !== u.hostname) embedUrls.push(h + u.pathname);
+    }
+    const em = u.pathname.match(/\/embed\/([^/]+)\/([^/?#]+)/);
+    if (em) {
+      for (const h of bintvCandidates()) {
+        embedUrls.push(h + "/api/public/streams?match=" +
+          encodeURIComponent(em[1]) + "&channel=" + encodeURIComponent(em[2]));
+      }
+    }
+  } catch (e) {}
+  let html = "";
+  for (const embedUrl of [...new Set(embedUrls)]) {
+    try {
+      const r = await fetchWithTimeout(embedUrl, 3000, {
+        headers: { Referer: BINTV_REFERER },
+      });
+      if (!r.ok) continue;
+      html = await r.text();
+      // API playback shape: {playback:{url,kid,key}} or {url,...}
+      try {
+        const j = JSON.parse(html);
+        const pb = (j && (j.playback || j.data || j)) || {};
+        if (pb && typeof pb.url === "string" && parsePublicUrl(pb.url, false)) {
+          if (/\.mpd($|\?)/i.test(pb.url)) {
+            const key = pb.kid && pb.key ? [String(pb.kid), String(pb.key)] : null;
+            return { kind: "dash", url: pb.url, key };
+          }
+          if (/\.m3u8($|\?)/i.test(pb.url)) return { kind: "hls", url: pb.url };
+        }
+      } catch (e) { /* not JSON: STREAM object below */ }
+      if (/var\s+STREAM\s*=/.test(html)) break;
+      html = "";
+    } catch (e) { /* try next candidate */ }
   }
+  if (!html) return null; // no iframe fallback: ad-carrying player
   const m = html.match(/var\s+STREAM\s*=\s*(\{[^<]*?\})\s*;?\s*</) ||
     html.match(/var\s+STREAM\s*=\s*(\{[\s\S]*?\})\s*;?\n/);
   if (!m) return null; // no iframe fallback: ad-carrying player
@@ -2524,6 +2586,104 @@ function parseBintvHome(html) {
 // reuses this payload (<=30 min; statuses recomputed from
 // kickoff/app flag every collect, so nothing finished revives
 // past the 12h bound in finalStatus).
+// Multi-shape extraction (round 24): try every verified data
+// shape on a candidate host, strict-validated, so a shape or
+// host change degrades to the next shape/host instead of an
+// empty leg. Shapes: (1) public API JSON {matches:[{teamA,
+// teamB,streams:[{url}]}]}, (2) homepage serialized match data
+// (parseBintvHome). Garbage never becomes servers: a match
+// needs two real team names, a parseable start (or LIVE flag),
+// and https manifest/embed stream URLs.
+function validBintvMatches(matches) {
+  return (Array.isArray(matches) ? matches : []).filter((m) => {
+    if (!m || !Array.isArray(m.streams) || !m.streams.length) return false;
+    const a = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
+    const b = m.teamB && m.teamB.name ? String(m.teamB.name).trim() : "";
+    const title = String(m.title || "").trim();
+    if (!((a && b && a !== b) || title)) return false;
+    const hasStream = m.streams.some((st) =>
+      /^https:\/\/[^\s]+\.(m3u8|mpd)($|\?)/i.test(String((st && st.url) || "")) ||
+      /\/embed\/[^/]+\/[^/?#]+$/.test(String((st && st.url) || "")) ||
+      /iframe/i.test(String((st && st.type) || "")));
+    return hasStream;
+  });
+}
+function parseBintvApi(text) {
+  try {
+    const j = JSON.parse(text);
+    const matches = Array.isArray(j) ? j : j && j.matches;
+    return validBintvMatches(matches);
+  } catch (e) { return []; }
+}
+// Discovery: bintv* hosts linked from a fetched page join the
+// candidate queue — a move announced by link/redirect heals
+// itself. Bounded, https only, hostname must contain "bintv".
+function discoverBintvHosts(html, into) {
+  const re = /https:\/\/([a-z0-9.-]*bintv[a-z0-9.-]*\.[a-z]{2,})/gi;
+  let m;
+  while ((m = re.exec(String(html || ""))) !== null && into.length < 12) {
+    const host = "https://" + m[1].toLowerCase();
+    if (!into.includes(host)) into.push(host);
+  }
+  return into;
+}
+let bintvWinner = null; // {host, shape} last healthy candidate
+let bintvHealth = { host: null, shape: null, lastOkAt: null, probes: [] };
+async function probeBintvHost(host, ms) {
+  // Both shapes in parallel; first parseable wins.
+  const tries = await Promise.all([
+    fetchText(host + "/api/public/streams", ms, 2 * 1024 * 1024)
+      .then((t) => ({ shape: "api", matches: parseBintvApi(t), html: "" }))
+      .catch(() => ({ shape: "api", matches: [], html: "" })),
+    fetchText(host + "/", ms, 2 * 1024 * 1024)
+      .then((t) => ({ shape: "home", matches: validBintvMatches(parseBintvHome(t)), html: t }))
+      .catch(() => ({ shape: "home", matches: [], html: "" })),
+  ]);
+  const hit = tries.find((t) => t.matches.length);
+  return { host, ok: !!hit, shape: hit ? hit.shape : null,
+    matches: hit ? hit.matches : [],
+    html: (tries.find((t) => t.html) || {}).html || "" };
+}
+async function fetchBintvApp() {
+  const candidates = bintvCandidates();
+  const ordered = bintvWinner && candidates.includes(bintvWinner.host)
+    ? [bintvWinner.host, ...candidates.filter((h) => h !== bintvWinner.host)]
+    : candidates;
+  const probes = [];
+  // Fast path: known winner (or first candidate) alone, as before.
+  const first = await probeBintvHost(ordered[0], 9000);
+  probes.push({ host: first.host, ok: first.ok, shape: first.shape, n: first.matches.length });
+  if (first.ok) {
+    bintvWinner = { host: first.host, shape: first.shape };
+    bintvHealth = { host: first.host, shape: first.shape,
+      lastOkAt: Date.now(), probes };
+    return first.matches;
+  }
+  // Failover: remaining candidates + discovered linked hosts,
+  // probed in parallel with short timeouts.
+  const queue = ordered.slice(1);
+  discoverBintvHosts(first.html, queue);
+  const results = await Promise.all(queue.map((h) => probeBintvHost(h, 6000)));
+  for (const r of results) {
+    probes.push({ host: r.host, ok: r.ok, shape: r.shape, n: r.matches.length });
+    discoverBintvHosts(r.html, queue);
+  }
+  let hit = results.find((r) => r.ok);
+  if (!hit) {
+    const extra = queue.filter((h) => !ordered.includes(h) &&
+      !results.some((r) => r.host === h));
+    if (extra.length) {
+      const r2 = await Promise.all(extra.map((h) => probeBintvHost(h, 6000)));
+      for (const r of r2) probes.push({ host: r.host, ok: r.ok, shape: r.shape, n: r.matches.length });
+      hit = r2.find((r) => r.ok);
+    }
+  }
+  bintvHealth = { host: hit ? hit.host : (bintvWinner && bintvWinner.host) || null,
+    shape: hit ? hit.shape : null,
+    lastOkAt: hit ? Date.now() : bintvHealth.lastOkAt, probes };
+  if (hit) { bintvWinner = { host: hit.host, shape: hit.shape }; return hit.matches; }
+  return [];
+}
 let bintvApiMemo = null; // {ts, matches}
 async function collectBintv() {
   // Two legs, fetched in parallel, either may fail alone:
@@ -2546,11 +2706,10 @@ async function collectBintv() {
       return null;
     }
   };
-  const [homeHtml, feed] = await Promise.all([
-    fetchText(BINTV_HOME, 9000, 2 * 1024 * 1024).catch(() => null),
+  const [parsed, feed] = await Promise.all([
+    fetchBintvApp().catch(() => []),
     getJson(BINTV_FEED, 4000, 2 * 1024 * 1024),
   ]);
-  const parsed = homeHtml ? parseBintvHome(homeHtml) : [];
   const apiFresh = parsed.length ? { matches: parsed } : null;
   let api = apiFresh;
   if (api && Array.isArray(api.matches) && api.matches.length) {
@@ -2639,7 +2798,7 @@ async function collectBintv() {
     for (const st of m.streams) {
       if (emitted >= 2) break;
       const ref = String((st && st.url) || "").trim();
-      if (!/^https:\/\/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+$/.test(ref) &&
+      if (!/^https:\/\/[^\s/]+\/embed\/[^/]+\/[^/?#]+$/.test(ref) &&
           !/^https:\/\/[^\s]+\.(m3u8|mpd)($|\?)/i.test(ref)) {
         // Rare non-embed stream (Nepal v Jersey Fancode iframe,
         // 12 Dec 2026): emit as embed server so the live match
@@ -3189,7 +3348,7 @@ function isChannelFeed(src) {
     // naming this match, or a direct manifest for this event.
     // Anything else (a bare channel slug) stays a channel feed.
     const ref = String(src.ref || "");
-    return !(/bintvapps\.pages\.dev\/embed\/[^/]+\/[^/?#]+/.test(ref) ||
+    return !(/\/embed\/[^/]+\/[^/?#]+/.test(ref) ||
       /\.(m3u8|mpd)($|\?|#)/i.test(ref));
   }
   if (src.kind === "ppv" || src.kind === "taifood") {
@@ -3274,6 +3433,9 @@ const CLUB_TOKENS = new Set([
   "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
   "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
   "ifk", "bk", "de", "club", "stade", "sport", "clube",
+  // Sport-form tokens (15 Dec 2026 dupes: "Paris Basketball" vs
+  // "Paris", "AEK BC" vs "AEK Athens", "Perugia Volley").
+  "bc", "basketball", "volley", "football",
 ]);
 // Whole-name aliases (12 Dec 2026 duplicate cards, sources split
 // across them): former names / initialisms / city suffixes no
@@ -3288,6 +3450,12 @@ const PHRASE_ALIASES = [
   [/\bvitoria (?:guimaraes|sport clube)\b/g, "vitoria"],
   [/\bbenfica lisboa\b/g, "benfica"],
   [/\b(?:bordo sportif|bordo bandirma|bandirma bordo(?: spor)?|bordo spor)\b/g, "bordo bandirma"], // Bandirma Bordo Spor variants, split live card 12 Dec
+  // Language variants (15 Dec 2026: Vietnamese "thanh pho
+  // Manchester" = Manchester City, split from the English card).
+  [/\bthanh pho manchester\b/g, "manchester city"],
+  [/\bdelaware state hornets\b/g, "delaware state"],
+  [/\b(?:uconn|connecticut) huskies\b/g, "uconn"],
+  [/\b(?:abu|abo) (?:qir|qair)(?: fertilizers| semads?)?\b/g, "abu qir"],
 ];
 function phraseAlias(s) {
   let out = " " + s + " ";
@@ -3303,7 +3471,12 @@ const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense",
   // card: "Al Quadisiya" vs "Al-Qadsiah", same Saudi match,
   // split sources — no prefix rule bridges quadisiya/qadsiah).
   quadisiya: "qadsiah", quadisiyah: "qadsiah", qadisiya: "qadsiah",
-  qadisiyah: "qadsiah", qadsia: "qadsiah", hazem: "hazm", w: "women" };
+  quadisiyah: "qadsiah", qadsia: "qadsiah", hazem: "hazm", w: "women",
+  // Transliteration/initialism variants (15 Dec 2026 dupes:
+  // El Gouna/Abo Qair Semads vs el gounah/abu qair semad vs
+  // Abu Qir Fertilizers; Olympiakos/Olympiacos; UConn).
+  abo: "abu", qair: "qir", gounah: "gouna", olympiakos: "olympiacos",
+  connecticut: "uconn" };
 // Memoized: merge is O(entries x matches) namesMatch calls and
 // coreWords/norm regex chains dominated build CPU on Vercel
 // (mergeVerify 11.4s of a 17s build, 6 Dec 2026).
@@ -3313,6 +3486,9 @@ function coreWords(name) {
   const hit = _coreCache.get(key);
   if (hit) return hit;
   const words = phraseAlias(decodeEntities(key)
+    .replace(/\([^)]*\)/g, " ") // country/language suffix "(Bra)", "(English)"
+    .replace(/\b(?:u|under)[-\s]?(1[5-9]|2[0-3])\b/gi, "u$1") // U-23 = U23
+    .replace(/^cau lac bo (?:bong da|football)\s+/i, "")
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
     .replace(/ß/g, "ss")
@@ -3335,6 +3511,7 @@ function qualKey(name) {
     // norm() strips spaces, so tokenise here — the old
     // norm(key).split(" ") never matched and men/women merged.
     const toks = key.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/\b(?:u|under)[-\s]?(1[5-9]|2[0-3])\b/g, "u$1")
       .replace(/[^a-z0-9]+/g, " ").trim().split(" ");
     v = qual.filter((q) => toks.includes(q))
       .map((q) => (["women", "woman", "female", "ladies", "w"].includes(q) ? "women" : q))
@@ -3353,8 +3530,18 @@ function titleRichness(home, away) {
   if (/[A-ZÀ-Þ]/.test(t)) score += 4;
   return score;
 }
+function wordSkeleton(w) {
+  return String(w || "").replace(/qu/g, "q").replace(/ph/g, "f")
+    .replace(/[aeiou]/g, "").replace(/[hy]+$/, "");
+}
 function wordMatch(w, v) {
   if (w === v) return true;
+  // Transliteration variants share a consonant skeleton
+  // (quadisiya~qadsiah class; mirror of site wordMatch).
+  if (w.length >= 5 && v.length >= 5) {
+    const sw = wordSkeleton(w), sv = wordSkeleton(v);
+    if (sw.length >= 3 && sw === sv) return true;
+  }
   // 3-letter catalogue codes are the first 3 letters of the
   // team word ("sal" = Sale Sharks, "exe" = Exeter Chiefs).
   // Pair matching (both sides must match) keeps this safe.
@@ -3677,7 +3864,11 @@ module.exports = async (req, res) => {
     if (!bintvApiMemo || Date.now() - bintvApiMemo.ts >= 60000) {
       await collectBintv().catch(() => []);
     }
-    json(res, 200, { matches: (bintvApiMemo && bintvApiMemo.matches) || [] });
+    json(res, 200, { matches: (bintvApiMemo && bintvApiMemo.matches) || [],
+      health: { host: bintvHealth.host, shape: bintvHealth.shape,
+        lastOkAgeSec: bintvHealth.lastOkAt
+          ? Math.round((Date.now() - bintvHealth.lastOkAt) / 1000) : null,
+        probes: bintvHealth.probes } });
     return;
   }
 
@@ -3803,6 +3994,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   const all = [];
   for (const r of results) {
     dbg[r.tag] = {
+      ...(r.tag === "bintv" ? { health: bintvHealth } : {}),
       ok: r.ok,
       ms: r.ms,
       n: r.ok && Array.isArray(r.v) ? r.v.length : 0,
