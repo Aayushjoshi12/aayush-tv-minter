@@ -1253,8 +1253,8 @@ export default async function handler(req, res) {
     // behind a loading player page (e.g. Matchora beIN Sports,
     // 6 Dec 2026): page speed must not promote them, so they go
     // after every other verified embed, kept only as a fallback.
-    const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "Matchora" && !s.last);
-    const verified104 = verified.filter((s) => (s.source === "104game" || s.source === "Matchora") && !s.last);
+    const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "Matchora" && s.source !== "StreamTP" && !s.last);
+    const verified104 = verified.filter((s) => (s.source === "104game" || s.source === "Matchora" || s.source === "StreamTP") && !s.last);
     const verifiedLast = verified.filter((s) => s.last);
     const unverified = checked.filter((s) => !s.ok);
     // Unverified embeds are only offered as extra fallbacks behind
