@@ -153,6 +153,12 @@ async function fetchTextOr404(url, headers, timeoutMs) {
   }
 }
 
+// Definitive vs inconclusive (15 Dec 2026): a 404 / clean page with
+// no episode link is definitive absence; timeout, 5xx, 403 or any
+// other fetch failure is inconclusive and must NEVER hide an episode.
+function isDefinitiveMiss(e){ return /HTTP 404/.test(String(e && e.message || e)); }
+function missError(msg, inconclusive){ const e=new Error(msg); e.inconclusive=!!inconclusive; return e; }
+
 // Follow one redirect manually and return the Location URL (or the
 // original URL if there is no redirect). Used for play.php -> Yandex:
 // the browser must not follow that redirect itself (see step 5 note).
@@ -215,6 +221,7 @@ const YODESI = "https://yodesi.com.co";
 const MEGAPLAYS_PROXY = "https://proxy.megaplays.se";
 
 async function findYoDesiEpisode(showSlug, dateSlug) {
+  let inconclusive = false;
   // The episode link must carry the show slug, not just the date:
   // category/search pages list other shows' episodes in sidebars, and
   // a date-only match could resolve to the wrong show (6 Dec audit).
@@ -227,16 +234,16 @@ async function findYoDesiEpisode(showSlug, dateSlug) {
       const html = await fetchText(YODESI + "/category/" + variant + "/", {}, 5000);
       const m = html.match(linkRe);
       if (m) return YODESI + m[1].replace(/&amp;/g, "&");
-    } catch (_) { /* fall through to search */ }
+    } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
     // 2) Search: /search/?s=<show> — newest episodes first.
     try {
       const q = encodeURIComponent(variant.replace(/-/g, " "));
       const html = await fetchText(YODESI + "/search/?s=" + q, {}, 5000);
       const m = html.match(linkRe);
       if (m) return YODESI + m[1].replace(/&amp;/g, "&");
-    } catch (_) { /* try next variant */ }
+    } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
   }
-  throw new Error("YoDesi: episode not found");
+  throw missError("YoDesi: episode not found", inconclusive);
 }
 
 async function resolveViaYoDesi(epUrl, part) {
@@ -259,7 +266,7 @@ async function resolveViaYoDesi(epUrl, part) {
       "&part=" + em[2] + "&ap=1";
   }
   const parts = Object.keys(embeds).map(Number).sort((a, b) => a - b);
-  if (!parts.length) throw new Error("YoDesi: no MegaPlays player on episode page");
+  if (!parts.length) throw missError("YoDesi: no MegaPlays player on episode page", true);
   if (!embeds[part]) {
     const e = new Error("part " + part + " not available");
     e.parts = parts;
@@ -268,17 +275,17 @@ async function resolveViaYoDesi(epUrl, part) {
   const embedUrl = embeds[part];
   const embPage = await fetchText(embedUrl, { Referer: yoUrl }, TIMEOUT_MS);
   const rt = (embPage.match(/var RT = "([^"]+)"/) || [])[1];
-  if (!rt) throw new Error("YoDesi: no RT token in embed page");
+  if (!rt) throw missError("YoDesi: no RT token in embed page", true);
   const q = await fetchJson(
     MEGAPLAYS_PROXY + "/?action=qualities&rt=" + encodeURIComponent(rt),
     { Referer: embedUrl },
     TIMEOUT_MS
   );
   if (!q || q.status !== "ok" || !q.qualities) {
-    throw new Error("YoDesi: qualities endpoint refused");
+    throw missError("YoDesi: qualities endpoint refused", true);
   }
   const token = q.qualities.HD || Object.values(q.qualities)[0];
-  if (!token) throw new Error("YoDesi: no quality token from proxy");
+  if (!token) throw missError("YoDesi: no quality token from proxy", true);
   const video = MEGAPLAYS_PROXY + "/?t=" + encodeURIComponent(token);
   return {
     title,
@@ -326,7 +333,7 @@ async function resolveViaSerialHub(epUrl, part) {
   const linkRe = new RegExp(
     'href="(https?://serialhub\\.live/' + escShow + '-episode-[^"]*' + escDate + '[^"]*)"'
   );
-  let epPageUrl = null;
+  let epPageUrl = null; let inconclusive = false;
   for (const variant of slugVariants(showSlug)) {
     const vRe = new RegExp(
       'href="(https?://serialhub\\.live/' + escRe(variant) + '-episode-[^"]*' + escRe(dateSlug) + '[^"]*)"'
@@ -335,19 +342,19 @@ async function resolveViaSerialHub(epUrl, part) {
       const showHtml = await fetchText(SERIALHUB + "/" + variant + "/", {}, 5000);
       const lm = showHtml.match(vRe);
       if (lm) { epPageUrl = lm[1].replace(/&amp;/g, "&"); break; }
-    } catch (_) { /* try next variant */ }
+    } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
   }
-  if (!epPageUrl) throw new Error("SerialHub: episode not found");
+  if (!epPageUrl) throw missError("SerialHub: episode not found", inconclusive);
   const epHtml = await fetchText(epPageUrl, {}, 5000);
   const emb = epHtml.match(/player\.mediadelivery\.net\/embed\/(\d+)\/([a-f0-9-]+)/);
-  if (!emb) throw new Error("SerialHub: no Bunny player on episode page");
+  if (!emb) throw missError("SerialHub: no Bunny player on episode page", true);
   const embedUrl =
     "https://player.mediadelivery.net/embed/" + emb[1] + "/" + emb[2];
   const embHtml = await fetchText(embedUrl, { Referer: epPageUrl }, 5000);
   const pl = embHtml.match(
     /https:\/\/vz-[a-z0-9-]+\.b-cdn\.net\/[a-f0-9-]+\/playlist\.m3u8/
   );
-  if (!pl) throw new Error("SerialHub: no playlist in embed page");
+  if (!pl) throw missError("SerialHub: no playlist in embed page", true);
   const title = ((epHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || "")
     .replace(/\s*\|\s*SerialHub\s*$/i, "").trim();
   // Single full-episode video: parts is [1] whatever part was asked.
@@ -411,7 +418,7 @@ async function resolveViaVkspeed(epUrl, part) {
   const dateSlug = m[2].toLowerCase();
   // 1) Category page, then WordPress search, per slug variant
   // (alias spellings included — see SHOW_ALIASES).
-  let epPageUrl = null;
+  let epPageUrl = null; let inconclusive = false;
   for (const variant of slugVariants(showSlug)) {
     const vRe = new RegExp(
       'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
@@ -425,24 +432,24 @@ async function resolveViaVkspeed(epUrl, part) {
         const html = await fetchText(u, {}, 4000);
         const lm = html.match(vRe);
         if (lm) { epPageUrl = lm[1].replace(/&amp;/g, "&"); break; }
-      } catch (_) { /* try next page/variant */ }
+      } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
     }
     if (epPageUrl) break;
   }
-  if (!epPageUrl) throw new Error("Vkspeed: episode not found");
+  if (!epPageUrl) throw missError("Vkspeed: episode not found", inconclusive);
   // 2) Episode page -> Vkspeed embed id.
   const epHtml = await fetchText(epPageUrl, {}, 4000);
   const emb = epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
-  if (!emb) throw new Error("Vkspeed: no Vkspeed player on episode page");
+  if (!emb) throw missError("Vkspeed: no Vkspeed player on episode page", true);
   const embedUrl = "https://vkspeed.com/embed-" + emb[1] + ".html";
   // 3) Embed page -> unpack packed JW Player setup -> direct MP4s.
   const embHtml = await fetchText(embedUrl, {}, 4000);
   const unpacked = unpackPackedJs(embHtml);
-  if (!unpacked) throw new Error("Vkspeed: unpack failed");
+  if (!unpacked) throw missError("Vkspeed: unpack failed", true);
   const files = [...unpacked.matchAll(
     /file\s*:\s*"([^"]+)"\s*,\s*label\s*:\s*"([^"]+)"/g
   )].map((x) => ({ file: x[1], label: x[2] }));
-  if (!files.length) throw new Error("Vkspeed: no video file in player setup");
+  if (!files.length) throw missError("Vkspeed: no video file in player setup", true);
   files.sort((a, b) => {
     const na = parseInt(a.label, 10) || 0;
     const nb = parseInt(b.label, 10) || 0;
@@ -515,7 +522,7 @@ async function resolveFallbacks(epUrl, part) {
   const attempts = [
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
-    new Promise((res) => setTimeout(res, 2000)).then(() =>
+    new Promise((res) => setTimeout(res, 1200)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
   ];
@@ -525,7 +532,9 @@ async function resolveFallbacks(epUrl, part) {
     const errs = (agg && agg.errors) || [];
     const withParts = errs.find((e) => e && e.parts);
     if (withParts) throw withParts;
-    throw new Error("not on any fallback");
+    // Definitive only if EVERY source cleanly said absent; any
+    // timeout/5xx/403/post-find failure makes the whole check unknown.
+    throw missError("not on any fallback", errs.some((e) => !e || e.inconclusive || !/episode not found/.test(e.message || "")));
   }
 }
 async function checkPlayable(epUrl) {
@@ -543,12 +552,12 @@ async function checkPlayable(epUrl) {
   if (CHECK_INFLIGHT.has(cacheKey)) return CHECK_INFLIGHT.get(cacheKey);
   const p = (async () => {
     try {
-      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 6000);
+      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 8500);
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
     } catch (e) {
-      if (e && e.message === "deadline") return "unknown";
+      if ((e && e.message === "deadline") || (e && e.inconclusive)) return "unknown";
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: null });
       throw e;
     } finally {
@@ -869,12 +878,12 @@ module.exports = async (req, res) => {
     }
     try {
       const src = await checkPlayable(checkUrl);
-      if (src === "unknown") return json(res, 200, { playable: null });
+      if (src === "unknown") return json(res, 200, { playable: null }, { "Cache-Control": "no-store" });
       return json(res, 200, { playable: true, source: src },
         { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" });
     } catch (e) {
       return json(res, 200, { playable: false },
-        { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=60" });
+        { "Cache-Control": "no-store" });
     }
   }
 
