@@ -639,6 +639,34 @@ module.exports = async (req, res) => {
     }
   }
 
+  // --- Same-invocation stream: ?stream=<episode url>&part=N ---
+  // vkcdn5 links are IP-bound to the resolving invocation, so resolve
+  // and fetch bytes in ONE invocation per Range request.
+  if (req.query.stream) {
+    try {
+      const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
+      const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
+      const alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
+      const CHUNK2 = 2 * 1024 * 1024;
+      const rm2 = (req.headers.range || "").match(/bytes=(\d+)-(\d*)/);
+      const start2 = rm2 ? Number(rm2[1]) : 0;
+      const end2 = rm2 && rm2[2] !== "" ? Number(rm2[2]) : start2 + CHUNK2 - 1;
+      const capped2 = Math.min(end2, start2 + CHUNK2 - 1);
+      const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=" + start2 + "-" + capped2 } });
+      if (!up2.ok && up2.status !== 206) return json(res, 502, { error: "upstream HTTP " + up2.status });
+      const buf2 = Buffer.from(await up2.arrayBuffer());
+      if (buf2.length < 100 || buf2.slice(4, 8).toString() !== "ftyp" && start2 === 0) return json(res, 502, { error: "upstream not video" });
+      const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
+      cors(res); res.statusCode = 206;
+      res.setHeader("Content-Type", "video/mp4");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Length", String(buf2.length));
+      if (tm2) res.setHeader("Content-Range", "bytes " + start2 + "-" + (start2 + buf2.length - 1) + "/" + tm2[1]);
+      res.setHeader("Cache-Control", "no-store");
+      return res.end(buf2);
+    } catch (e) { return json(res, 502, { error: "Video unavailable" }); }
+  }
+
   // --- Video Range proxy: ?video=<encoded Yandex MP4 URL> ---
   // The Yandex host returns `Content-Disposition: attachment` (and 403s
   // on ANY Referer), which makes a browser <video> fail with
