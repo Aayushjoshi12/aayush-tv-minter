@@ -544,6 +544,7 @@ async function checkPlayable(epUrl) {
   const p = (async () => {
     try {
       const alt = await withDeadline(resolveFallbacks(epUrl, 1), 6000);
+      if (!/\.m3u8/.test(alt.video)) { const vr = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=0-15" } }); const vb = Buffer.from(await vr.arrayBuffer()); if ((!vr.ok && vr.status !== 206) || vb.slice(4,8).toString() !== "ftyp") throw new Error("upstream not video"); }
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
@@ -646,7 +647,7 @@ module.exports = async (req, res) => {
     try {
       const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
-      const alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
+      let alt, up2pre; for (let att=0; att<2; att++) { alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500); if (/\.m3u8/.test(alt.video)) break; const probe = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=0-15" } }); const pb = Buffer.from(await probe.arrayBuffer()); if ((probe.ok || probe.status===206) && pb.slice(4,8).toString()==="ftyp") break; if (att===1) return json(res, 502, { error: "upstream not video" }); }
       if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
       const CHUNK2 = 8 * 1024 * 1024;
       const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
