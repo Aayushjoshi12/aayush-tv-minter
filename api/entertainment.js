@@ -658,8 +658,8 @@ module.exports = async (req, res) => {
     try {
       host = new URL(videoUrl).hostname;
     } catch (_) {}
-    if (host !== "mds.storage.yandex.net") {
-      return json(res, 400, { error: "video url must be a Yandex Disk URL" });
+    if (host !== "mds.storage.yandex.net" && !/\.vkcdn5\.com$/.test(host)) {
+      return json(res, 400, { error: "video url host not allowed" });
     }
     const CHUNK = 2 * 1024 * 1024; // 2 MB max per response
     // Parse the incoming Range (e.g. "bytes=12345-" or "bytes=12345-99999").
