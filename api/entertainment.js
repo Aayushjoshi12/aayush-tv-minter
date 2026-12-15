@@ -606,7 +606,7 @@ module.exports = async (req, res) => {
   // ?video= serves 2MB Range chunks to a playing <video> (many
   // requests per episode + seek bursts): generous scoped bucket.
   // Resolve/list/sub calls are one-per-tap: 60/min, burst 30.
-  const isVideoProxy = !!(req.query && req.query.video);
+  const isVideoProxy = !!(req.query && (req.query.video || req.query.stream));
   const isCheck = !!(req.query && req.query.check);
   // Checks: a Latest grid (50) + show page (20+) verify in one burst;
   // the old shared 60/min bucket 429'd them, and the page retried
