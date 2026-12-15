@@ -544,7 +544,6 @@ async function checkPlayable(epUrl) {
   const p = (async () => {
     try {
       const alt = await withDeadline(resolveFallbacks(epUrl, 1), 6000);
-      if (!/\.m3u8/.test(alt.video)) { const vr = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=0-15" } }); const vb = Buffer.from(await vr.arrayBuffer()); if ((!vr.ok && vr.status !== 206) || vb.slice(4,8).toString() !== "ftyp") throw new Error("upstream not video"); }
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
