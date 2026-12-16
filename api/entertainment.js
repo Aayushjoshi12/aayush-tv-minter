@@ -522,7 +522,7 @@ async function resolveFallbacks(epUrl, part) {
   const attempts = [
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
-    new Promise((res) => setTimeout(res, 1200)).then(() =>
+    new Promise((res) => setTimeout(res, 700)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
   ];
@@ -655,8 +655,6 @@ module.exports = async (req, res) => {
     try {
       const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
-      let alt, up2pre; for (let att=0; att<2; att++) { alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500); if (/\.m3u8/.test(alt.video)) break; const probe = await fetch(alt.video, { headers: { "User-Agent": UA, Range: "bytes=0-15" } }); const pb = Buffer.from(await probe.arrayBuffer()); if ((probe.ok || probe.status===206) && pb.slice(4,8).toString()==="ftyp") break; if (att===1) return json(res, 502, { error: "upstream not video" }); }
-      if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
       const CHUNK2 = 8 * 1024 * 1024;
       const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
       let start2 = rm2 && rm2[1] !== "" ? Number(rm2[1]) : 0;
@@ -664,21 +662,45 @@ module.exports = async (req, res) => {
       const end2 = rm2 && rm2[2] !== "" ? Number(rm2[2]) : start2 + CHUNK2 - 1;
       const capped2 = Math.min(end2, start2 + CHUNK2 - 1);
       const upRange2 = suffix2 ? "bytes=-" + suffix2 : "bytes=" + start2 + "-" + capped2;
-      const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
-      const crm2 = (up2.headers.get("content-range") || "").match(/bytes (\d+)-/);
-      if (crm2) start2 = Number(crm2[1]);
-      if (!up2.ok && up2.status !== 206) return json(res, 502, { error: "upstream HTTP " + up2.status });
-      const buf2 = Buffer.from(await up2.arrayBuffer());
-      if (buf2.length < 100 || buf2.slice(4, 8).toString() !== "ftyp" && start2 === 0) return json(res, 502, { error: "upstream not video" });
-      const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
-      cors(res); res.statusCode = 206;
-      res.setHeader("Content-Type", "video/mp4");
-      res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Content-Length", String(buf2.length));
-      if (tm2) res.setHeader("Content-Range", "bytes " + start2 + "-" + (start2 + buf2.length - 1) + "/" + tm2[1]);
-      res.setHeader("Cache-Control", "no-store");
-      return res.end(buf2);
-    } catch (e) { return json(res, 502, { error: "Video unavailable" }); }
+      // Fast path: reuse resolve cached by check/prefetch (20m). If its
+      // IP-bound link fails here, fall through to one fresh resolve.
+      // No probe fetch, no whole-chunk buffering: peek first bytes,
+      // validate, then pipe — first byte reaches browser immediately.
+      const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
+      const cached2 = RESOLVE_CACHE.get(ck2);
+      const candidates = [];
+      if (cached2 && Date.now() - cached2.at < 20*60*1000) candidates.push(cached2.alt);
+      candidates.push(null); // fresh resolve marker
+      for (let att = 0; att < candidates.length; att++) {
+        let alt = candidates[att];
+        if (!alt) {
+          alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
+          RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
+        }
+        if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
+        if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return json(res, 502, { error: "upstream HTTP " + up2.status }); }
+        const reader = up2.body.getReader();
+        const first = await reader.read();
+        const head = first.value ? Buffer.from(first.value) : Buffer.alloc(0);
+        const crm2 = (up2.headers.get("content-range") || "").match(/bytes (\d+)-/);
+        if (crm2) start2 = Number(crm2[1]);
+        const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
+        if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return json(res, 502, { error: "upstream not video" }); }
+        const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
+        const total2 = tm2 ? Number(tm2[1]) : null;
+        const len2 = Number(up2.headers.get("content-length") || 0) || null;
+        cors(res); res.statusCode = 206;
+        res.setHeader("Content-Type", "video/mp4");
+        res.setHeader("Accept-Ranges", "bytes");
+        if (len2) res.setHeader("Content-Length", String(len2));
+        if (total2) res.setHeader("Content-Range", "bytes " + start2 + "-" + (len2 ? start2+len2-1 : capped2) + "/" + total2);
+        res.setHeader("Cache-Control", "no-store");
+        res.write(head);
+        for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) res.write(Buffer.from(value)); }
+        return res.end();
+      }
+    } catch (e) { try { return json(res, 502, { error: "Video unavailable" }); } catch(_){} }
   }
 
   // --- Video Range proxy: ?video=<encoded Yandex MP4 URL> ---
