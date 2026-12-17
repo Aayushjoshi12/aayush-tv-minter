@@ -2522,6 +2522,60 @@ function rewriteManifestText(text, target, embedRef) {
   return clean;
 }
 
+
+// ---------- Server 8 (HollyMovieHD) — 17 Dec 2026 ----------
+// Public WordPress site, reverse-engineered in the user's Chrome
+// + MRET: wp-json search by title, title page carries
+// data-streamkey + data-wpnonce + data-imdbid, then POST
+// admin-ajax action=ajax_getlinkstream returns
+// servers_iframe.streamsvr (goodstream embed). Exact title+year
+// match only; IMDb id verified against the page when supplied.
+async function hollyResolve(title, year, imdb) {
+  const norm = (t) => String(t || "").toLowerCase().replace(/&amp;/g, "&").replace(/[^a-z0-9]/g, "");
+  const H = { "User-Agent": UA, Referer: "https://hollymoviehd.cc/" };
+  const sr = await fetchWithTimeout(
+    "https://hollymoviehd.cc/wp-json/wp/v2/search?per_page=20&search=" + encodeURIComponent(title),
+    H, 9000, null, 512 * 1024);
+  if (!sr.ok) return null;
+  const results = await sr.json().catch(() => null);
+  if (!Array.isArray(results)) return null;
+  const want = norm(title);
+  const hit = results.find((r) => {
+    if (!r || r.subtype !== "post" || !/^https:\/\/hollymoviehd\.cc\/[a-z0-9-]+\/$/.test(r.url || "")) return false;
+    const m = String(r.title || "").match(/^(.*?)\s*\((\d{4})\)\s*$/);
+    if (!m) return false;
+    return norm(m[1]) === want && (!year || m[2] === String(year));
+  });
+  if (!hit) return null;
+  const pr = await fetchWithTimeout(hit.url, { ...H, Referer: "https://hollymoviehd.cc/" }, 9000, null, 1024 * 1024);
+  if (!pr.ok) return null;
+  const html = await pr.text();
+  const streamkey = (html.match(/data-streamkey="([^"]+)"/) || [])[1];
+  const nonce = (html.match(/data-wpnonce="([^"]+)"/) || html.match(/data-nonce="([^"]+)"/) || [])[1];
+  const pageImdb = (html.match(/data-imdbid="(tt\d+)"/) || [])[1] || "";
+  if (!streamkey || !nonce) return null;
+  if (imdb && pageImdb && imdb !== pageImdb) return null;
+  const body = new URLSearchParams({
+    action: "ajax_getlinkstream", streamkey, nonce,
+    imdbid: pageImdb || imdb || "", tmdbid: "",
+  }).toString();
+  const ar = await fetchGuarded("https://hollymoviehd.cc/wp-admin/admin-ajax.php", {
+    method: "POST", body,
+    headers: { "User-Agent": UA, Referer: hit.url, "Content-Type": "application/x-www-form-urlencoded" },
+  }, 9000, 512 * 1024);
+  if (!ar.ok) return null;
+  const d = await ar.json().catch(() => null);
+  if (!d) return null;
+  const cands = [];
+  if (Array.isArray(d.mq)) d.mq.forEach((m) => { if (m && m.servers_iframe) cands.push(m.servers_iframe.streamsvr); });
+  if (d.servers_iframe) cands.push(d.servers_iframe.streamsvr);
+  for (const u of cands) {
+    const m = String(u || "").match(/^https:\/\/goodstream\.cc\/embed\/([A-Za-z0-9]{6,20})/);
+    if (m) return { embed: "https://goodstream.cc/embed/" + m[1], title: hit.title };
+  }
+  return null;
+}
+
 export default async function handler(req, res) {
   // Responses carry signed/time-limited stream URLs (or live
   // manifests): never stored by browser/CDN caches. Without
@@ -2541,6 +2595,20 @@ export default async function handler(req, res) {
     return res.status(429).json({ error: "Too many requests" });
   }
   const q = req.query;
+
+  // --- Server 8: ?holly=<title>&year=<year>&imdb=<tt...> ---
+  if (q.holly) {
+    try {
+      const title = String(q.holly).slice(0, 120);
+      const year = /^\d{4}$/.test(String(q.year || "")) ? String(q.year) : "";
+      const imdb = /^tt\d{7,9}$/.test(String(q.imdb || "")) ? String(q.imdb) : "";
+      const got = title ? await hollyResolve(title, year, imdb) : null;
+      if (!got) return res.status(200).json({ ok: false, noSource: true });
+      return res.status(200).json({ ok: true, kind: "embed", embed: got.embed, title: got.title });
+    } catch {
+      return res.status(200).json({ ok: false, noSource: true });
+    }
+  }
 
   // --- Manifest proxy: fetch with the Referer the hotlink
   // protection requires and no Origin header, then serve the
