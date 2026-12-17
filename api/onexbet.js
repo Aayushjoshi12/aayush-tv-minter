@@ -54,12 +54,65 @@
 //   ?debug_token= required, else ignored)
 //   -> + { tried: [mirrors attempted] }
 //
-// The mirror host rotates; two known mirrors are tried in order.
-
-const MIRRORS = [
+// The mirror host rotates and dies without notice (both hosts
+// below the line closed connections from every egress on
+// 17 Dec 2026, blanking Top Games). Permanent resolver: a
+// candidate list (stable geo-multilink first, then verified
+// lite mirrors, then the dead pair in case they revive), the
+// last winning host cached and tried first, automatic failover
+// across candidates, redirect discovery of a replacement
+// 1xlite-* host when every candidate fails, and an env override
+// (ONEXBET_EXTRA_MIRRORS, comma-separated hosts/URLs) so a
+// future host can be added with no code push.
+const MIRROR_CANDIDATES = [
+  "https://1-x-bet.com",
+  "https://1xlite-49931.com",
+  "https://1xlite-32476.com",
   "https://1xlite-6229051.com",
   "https://1xlite-6428119.com",
 ];
+function envMirrors() {
+  try {
+    return String(process.env.ONEXBET_EXTRA_MIRRORS || "")
+      .split(",").map((x) => x.trim()).filter(Boolean)
+      .map((x) => (/^https?:\/\//.test(x) ? x : "https://" + x).replace(/\/$/, ""));
+  } catch (e) { return []; }
+}
+let WINNING_MIRROR = null;
+let DISCOVERED = { at: 0, hosts: [] };
+function orderedMirrors() {
+  const all = [...envMirrors(), ...MIRROR_CANDIDATES, ...DISCOVERED.hosts];
+  const seen = new Set(), out = [];
+  for (const m of all) { if (!seen.has(m)) { seen.add(m); out.push(m); } }
+  if (WINNING_MIRROR && out.includes(WINNING_MIRROR))
+    return [WINNING_MIRROR, ...out.filter((m) => m !== WINNING_MIRROR)];
+  return out;
+}
+const MIRRORS = MIRROR_CANDIDATES;
+// When every candidate fails, ask the stable multilink / known
+// hosts where they redirect now and harvest any 1xlite-* host
+// from the redirect chain or page — a move announced by
+// redirect heals with no push. Public pages only, no login.
+async function discoverMirrors() {
+  if (Date.now() - DISCOVERED.at < 10 * 60 * 1000) return DISCOVERED.hosts;
+  const seeds = ["https://1-x-bet.com/", ...MIRROR_CANDIDATES.map((m) => m + "/")];
+  const found = new Set();
+  await Promise.all(seeds.map(async (seed) => {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 6000);
+      const r = await fetch(seed, { headers: { "User-Agent": UA }, redirect: "manual", signal: ctrl.signal });
+      clearTimeout(t);
+      const loc = r.headers.get("location") || "";
+      const text = loc + " " + (await r.text().catch(() => "")).slice(0, 200000);
+      for (const m of text.matchAll(/1xlite-[a-z0-9-]+\.(?:com|pro|top|bar|world|today)/gi))
+        found.add("https://" + m[0].toLowerCase());
+    } catch (e) {}
+  }));
+  const hosts = [...found].filter((h) => !MIRROR_CANDIDATES.includes(h)).slice(0, 4);
+  DISCOVERED = { at: Date.now(), hosts };
+  return hosts;
+}
 
 // Champ 2791573 = Nepal Premier League (cricket, sport 66).
 // selectedMs values are the same ones the 1xBet line page sends
@@ -1607,7 +1660,7 @@ export default async function handler(req, res) {
         games: r.games, detail: r.detail,
         q: (req.query && req.query.q) || "",
       };
-      if (debug) { out.tried = MIRRORS.slice(); out.lineDebug = dbg.line; out.stages = dbg.stages; }
+      if (debug) { out.tried = orderedMirrors(); out.lineDebug = dbg.line; out.stages = dbg.stages; }
       return out;
     }
     const result = featured
@@ -1624,7 +1677,7 @@ export default async function handler(req, res) {
       try { uefa = await uefaGames(base); } catch (e) { uefa = []; }
       out.npl = out.games; out.uefa = uefa; out.league = "Scoreboard";
     }
-    if (debug) out.tried = MIRRORS.slice();
+    if (debug) out.tried = orderedMirrors();
     return out;
   }
   let lastError = "";
@@ -1634,15 +1687,18 @@ export default async function handler(req, res) {
     // first mirror hung, so a healthy second mirror never got
     // used and scores showed unavailable (6 Dec 2026).
     let out;
+    async function runBases(bases) {
     if (featured || search) {
-      out = await raceMirrorsFreshest(MIRRORS.map((base) => attempt(base)));
+      // Race only the first three candidates: racing every host
+      // multiplies upstream load and trips mirror rate limits.
+      return raceMirrorsFreshest(bases.slice(0, 3).map((base) => attempt(base)));
     } else {
       // Collect every mirror's error: keeping only the last
       // let the dead second mirror's "fetch failed" mask the
       // real first-mirror cause in the 502 detail (11 Dec 2026).
       const errs = [];
-      for (const base of MIRRORS) {
-        try { out = await attempt(base); errs.length = 0; break; }
+      for (const base of bases) {
+        try { const r = await attempt(base); errs.length = 0; return r; }
         catch (e) { errs.push(e); }
       }
       if (errs.length) {
@@ -1651,6 +1707,21 @@ export default async function handler(req, res) {
         throw err;
       }
     }
+    }
+    try {
+      out = await runBases(orderedMirrors());
+    } catch (e1) {
+      // Every candidate failed: discover a replacement host from
+      // redirects and retry once before giving up to last-good.
+      const fresh = (await discoverMirrors()).filter((h) => !orderedMirrors().includes(h));
+      // Featured/search raced only the first three, so the rest
+      // of the candidate list is also a valid retry set.
+      const rest = (featured || search) ? orderedMirrors().slice(3) : [];
+      const retry = [...rest, ...fresh];
+      if (!retry.length) throw e1;
+      out = await runBases(retry);
+    }
+    if (out && out.mirror) WINNING_MIRROR = out.mirror;
     if (!raw) {
       const prev = LAST_GOOD.get(cacheKey);
       // Never let an older payload replace a fresher last-good.
@@ -1686,6 +1757,6 @@ export default async function handler(req, res) {
     error: "1xbet unreachable from this server",
     detail: lastError,
   };
-  if (debug) out.tried = MIRRORS.slice();
+  if (debug) out.tried = orderedMirrors();
   json(res, 502, out);
 }
