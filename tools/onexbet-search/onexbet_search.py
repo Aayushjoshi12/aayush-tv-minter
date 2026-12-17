@@ -35,10 +35,54 @@ from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-MIRRORS = [
+# Mirror resolver, ported from api/onexbet.js (17 Dec 2026): the
+# old pair below the line died on 17 Dec, blanking this VM leg
+# while the Vercel leg (same fix) recovered. Candidate list
+# (stable geo-multilink first, then verified lite mirrors, then
+# the dead pair in case they revive), last winning host tried
+# first, redirect discovery of a replacement 1xlite-* host when
+# every candidate fails, and an env override
+# (ONEXBET_EXTRA_MIRRORS, comma-separated hosts/URLs) so a
+# future host can be added with no code push.
+MIRROR_CANDIDATES = [
+    "https://1-x-bet.com",
+    "https://1xlite-49931.com",
+    "https://1xlite-32476.com",
     "https://1xlite-6229051.com",
-    "https://1xlite-6428119.com",  # down as of 28 Nov 2026; kept as fallback
+    "https://1xlite-6428119.com",
 ]
+_WINNING_MIRROR = None
+_DISCOVERED = {"at": -1e9, "hosts": []}  # monotonic clock: never throttle first run
+_DISCOVERY_RUNNING = False
+
+
+def _env_mirrors():
+    out = []
+    for x in os.environ.get("ONEXBET_EXTRA_MIRRORS", "").split(","):
+        x = x.strip()
+        if not x:
+            continue
+        if not re.match(r"https?://", x):
+            x = "https://" + x
+        out.append(x.rstrip("/"))
+    return out
+
+
+def ordered_mirrors():
+    seen, out = set(), []
+    for m in _env_mirrors() + MIRROR_CANDIDATES + _DISCOVERED["hosts"]:
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    if _WINNING_MIRROR in out:
+        out.remove(_WINNING_MIRROR)
+        out.insert(0, _WINNING_MIRROR)
+    return out
+
+
+def _note_mirror_win(base):
+    global _WINNING_MIRROR
+    _WINNING_MIRROR = base
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -125,9 +169,15 @@ async def fetch_json(client, base, path, referer_path, timeout=TIMEOUT_S):
             timeout=timeout,
         )
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        _note_mirror_win(base)
+        return data
     except (httpx.HTTPError, ValueError):
         _mirror_mark_down(base)
+        # Every candidate down: harvest replacement hosts in the
+        # background (throttled inside) so the next poll heals.
+        if all(_mirror_down(b) for b in ordered_mirrors()):
+            _schedule_discovery()
         raise
 
 
@@ -771,6 +821,54 @@ def _skip_mirror(base):
     return False
 
 
+async def _discover_mirrors():
+    """When every candidate fails, ask the stable multilink / known
+    hosts where they redirect now and harvest any 1xlite-* host
+    from the redirect chain or page — a move announced by
+    redirect heals with no push. Public pages only, no login.
+    Cached 10 minutes, same as api/onexbet.js."""
+    global _DISCOVERY_RUNNING
+    if time.monotonic() - _DISCOVERED["at"] < 600:
+        return _DISCOVERED["hosts"]
+    _DISCOVERED["at"] = time.monotonic()
+    seeds = ["https://1-x-bet.com/"] + [m + "/" for m in MIRROR_CANDIDATES]
+    found = set()
+
+    async def _seed(client, seed):
+        try:
+            r = await client.get(
+                seed, headers={"User-Agent": UA},
+                timeout=6.0, follow_redirects=False,
+            )
+            text = (r.headers.get("location") or "") + " " + r.text[:200000]
+            for m in re.finditer(
+                r"1xlite-[a-z0-9-]+\.(?:com|pro|top|bar|world|today)",
+                text, re.I,
+            ):
+                found.add("https://" + m.group(0).lower())
+        except Exception:
+            pass
+
+    try:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            await asyncio.gather(*(_seed(client, s) for s in seeds))
+    finally:
+        _DISCOVERY_RUNNING = False
+    hosts = [h for h in found if h not in MIRROR_CANDIDATES][:4]
+    _DISCOVERED["hosts"] = hosts
+    return hosts
+
+
+def _schedule_discovery():
+    global _DISCOVERY_RUNNING
+    if _DISCOVERY_RUNNING:
+        return
+    if time.monotonic() - _DISCOVERED["at"] < 600:
+        return
+    _DISCOVERY_RUNNING = True
+    asyncio.create_task(_discover_mirrors())
+
+
 class MirrorDown(Exception):
     """Raised when the mirror did not answer at all, so the caller
     must not mistake an empty result for a genuine no-match."""
@@ -797,7 +895,7 @@ async def featured():
     if cached is not None:
         return cached
     async with httpx.AsyncClient(trust_env=False) as client:
-        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
+        for base in [b for b in ordered_mirrors() if not _skip_mirror(b)]:
             live_data, feat_data = await asyncio.gather(
                 _safe_fetch(client, base,
                     "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
@@ -874,7 +972,7 @@ async def upcoming():
     if cached is not None:
         return cached
     async with httpx.AsyncClient(trust_env=False) as client:
-        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
+        for base in [b for b in ordered_mirrors() if not _skip_mirror(b)]:
             try:
                 games, _ = await asyncio.wait_for(
                     fetch_line_leg(client, base, KNOWN_CHAMPS + KNOWN_LEAGUES),
@@ -915,7 +1013,7 @@ async def search(q: str = Query(default="")):
     # Mirrors the breaker says to skip (down, or expired with a
     # background probe already checking) are left out entirely —
     # no request ever pays the 10s probe for a dead mirror.
-    live_bases = [b for b in MIRRORS if not _skip_mirror(b)]
+    live_bases = [b for b in ordered_mirrors() if not _skip_mirror(b)]
     # The first live mirror is worth one retry when it flakes fast
     # (a reset / 529 on one call) — but NOT when it fails slow (a
     # timeout / black-hole): that means the mirror is tar-pitting
@@ -991,7 +1089,7 @@ async def live_score(gameId: str = Query(default="")):
         return cached
     reached = False
     async with httpx.AsyncClient(trust_env=False) as client:
-        for base in [b for b in MIRRORS if not _skip_mirror(b)]:
+        for base in [b for b in ordered_mirrors() if not _skip_mirror(b)]:
             live_data, feat_data = await asyncio.gather(
                 _safe_fetch(client, base,
                     "/service-api/main-live-feed/v3/games1x2?cfView=3&count=50&country=130&fcountry=130&gr=909&grMode=4&lng=en&ref=1",
