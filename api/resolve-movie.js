@@ -590,7 +590,7 @@ const WATCH_MASTER_TTL_MS = 6 * 60 * 60 * 1000;
 const WATCH_MASTER_MAX = 100;
 function watchCacheGet(key) {
   const hit = WATCH_MASTER_CACHE.get(key);
-  if (!hit) return null;
+  if (!hit) { hollyStage="nohit"+results.length; return null; }
   if (Date.now() - hit.at > WATCH_MASTER_TTL_MS) {
     WATCH_MASTER_CACHE.delete(key);
     return null;
@@ -2530,15 +2530,16 @@ function rewriteManifestText(text, target, embedRef) {
 // admin-ajax action=ajax_getlinkstream returns
 // servers_iframe.streamsvr (goodstream embed). Exact title+year
 // match only; IMDb id verified against the page when supplied.
-async function hollyResolve(title, year, imdb) {
+let hollyStage="";
+async function hollyResolve(title, year, imdb) { hollyStage="search";
   const norm = (t) => String(t || "").toLowerCase().replace(/&amp;/g, "&").replace(/[^a-z0-9]/g, "");
   const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "application/json,text/html,*/*", "Accept-Language": "en-US,en;q=0.9", Referer: "https://hollymoviehd.cc/" };
   const sr = await fetchWithTimeout(
     "https://hollymoviehd.cc/wp-json/wp/v2/search?per_page=20&search=" + encodeURIComponent(title),
     H, 9000, null, 512 * 1024);
-  if (!sr.ok) return null;
+  if (!sr.ok) { hollyStage="search"+sr.status; return null; }
   const results = await sr.json().catch(() => null);
-  if (!Array.isArray(results)) return null;
+  if (!Array.isArray(results)) { hollyStage="searchjson"; return null; }
   const want = norm(title);
   const hit = results.find((r) => {
     if (!r || r.subtype !== "post" || !/^https:\/\/hollymoviehd\.cc\/[a-z0-9-]+\/$/.test(r.url || "")) return false;
@@ -2546,14 +2547,14 @@ async function hollyResolve(title, year, imdb) {
     if (!m) return false;
     return norm(m[1]) === want && (!year || m[2] === String(year));
   });
-  if (!hit) return null;
+  if (!hit) { hollyStage="nohit"+results.length; return null; }
   const pr = await fetchWithTimeout(hit.url, { ...H, Referer: "https://hollymoviehd.cc/" }, 9000, null, 1024 * 1024);
-  if (!pr.ok) return null;
+  if (!pr.ok) { hollyStage="page"+pr.status; return null; }
   const html = await pr.text();
   const streamkey = (html.match(/data-streamkey="([^"]+)"/) || [])[1];
   const nonce = (html.match(/data-wpnonce="([^"]+)"/) || html.match(/data-nonce="([^"]+)"/) || [])[1];
   const pageImdb = (html.match(/data-imdbid="(tt\d+)"/) || [])[1] || "";
-  if (!streamkey || !nonce) return null;
+  if (!streamkey || !nonce) { hollyStage="nokey"; return null; }
   if (imdb && pageImdb && imdb !== pageImdb) return null;
   const body = new URLSearchParams({
     action: "ajax_getlinkstream", streamkey, nonce,
@@ -2563,9 +2564,9 @@ async function hollyResolve(title, year, imdb) {
     method: "POST", body,
     headers: { "User-Agent": H["User-Agent"], Referer: hit.url, "Content-Type": "application/x-www-form-urlencoded" },
   }, 9000, 512 * 1024);
-  if (!ar.ok) return null;
+  if (!ar.ok) { hollyStage="ajax"+ar.status; return null; }
   const d = await ar.json().catch(() => null);
-  if (!d) return null;
+  if (!d) { hollyStage="ajaxjson"; return null; }
   const cands = [];
   if (Array.isArray(d.mq)) d.mq.forEach((m) => { if (m && m.servers_iframe) cands.push(m.servers_iframe.streamsvr); });
   if (d.servers_iframe) cands.push(d.servers_iframe.streamsvr);
@@ -2603,7 +2604,7 @@ export default async function handler(req, res) {
       const year = /^\d{4}$/.test(String(q.year || "")) ? String(q.year) : "";
       const imdb = /^tt\d{7,9}$/.test(String(q.imdb || "")) ? String(q.imdb) : "";
       const got = title ? await hollyResolve(title, year, imdb) : null;
-      if (!got) return res.status(200).json({ ok: false, noSource: true });
+      if (!got) return res.status(200).json({ ok: false, noSource: true, stage: hollyStage });
       return res.status(200).json({ ok: true, kind: "embed", embed: got.embed, title: got.title });
     } catch {
       return res.status(200).json({ ok: false, noSource: true });
