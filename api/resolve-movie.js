@@ -2532,7 +2532,7 @@ function rewriteManifestText(text, target, embedRef) {
 // match only; IMDb id verified against the page when supplied.
 async function hollyResolve(title, year, imdb) {
   const norm = (t) => String(t || "").toLowerCase().replace(/&amp;/g, "&").replace(/[^a-z0-9]/g, "");
-  const H = { "User-Agent": UA, Referer: "https://hollymoviehd.cc/" };
+  const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "application/json,text/html,*/*", "Accept-Language": "en-US,en;q=0.9", Referer: "https://hollymoviehd.cc/" };
   const sr = await fetchWithTimeout(
     "https://hollymoviehd.cc/wp-json/wp/v2/search?per_page=20&search=" + encodeURIComponent(title),
     H, 9000, null, 512 * 1024);
@@ -2561,7 +2561,7 @@ async function hollyResolve(title, year, imdb) {
   }).toString();
   const ar = await fetchGuarded("https://hollymoviehd.cc/wp-admin/admin-ajax.php", {
     method: "POST", body,
-    headers: { "User-Agent": UA, Referer: hit.url, "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { "User-Agent": H["User-Agent"], Referer: hit.url, "Content-Type": "application/x-www-form-urlencoded" },
   }, 9000, 512 * 1024);
   if (!ar.ok) return null;
   const d = await ar.json().catch(() => null);
