@@ -2596,6 +2596,16 @@ export default async function handler(req, res) {
   }
   const q = req.query;
 
+  if (q.hollysearch) {
+    try {
+      const query=String(q.hollysearch).slice(0,120);
+      const H={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36",Accept:"application/json",Referer:"https://hollymoviehd.cc/"};
+      const sr=await fetchWithTimeout("https://hollymoviehd.cc/wp-json/wp/v2/search?per_page=20&search="+encodeURIComponent(query),H,9000,null,512*1024);
+      const results=sr.ok?await sr.json().catch(()=>null):null;
+      const items=(Array.isArray(results)?results:[]).filter(r=>r&&r.subtype==="post").map(r=>{const m=String(r.title||"").match(/^(.*?)\s*\((\d{4})\)\s*$/);return m?{title:m[1],year:m[2],series:false,siteName:"Server 8",onlyServer:"holly"}:null}).filter(Boolean);
+      return res.status(200).json({ok:true,items});
+    } catch { return res.status(200).json({ok:false,items:[]}); }
+  }
   // --- Server 8: ?holly=<title>&year=<year>&imdb=<tt...> ---
   if (q.holly) {
     try {
