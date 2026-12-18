@@ -146,11 +146,11 @@ async function fetchUpstreamParallel(url, headers) {
   // rounds + more of them, bounded by a ~24s budget so the
   // function (maxDuration 30) answers before Vercel kills it.
   const deadline = Date.now() + 20000;
-  for (let round = 0; round < 4 && Date.now() < deadline; round++) {
+  for (let round = 0; round < 6 && Date.now() < deadline; round++) {
     const attempts = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       attempts.push((async () => {
-        if (i) await new Promise((r) => setTimeout(r, i * 700));
+        if (i) await new Promise((r) => setTimeout(r, i * 500));
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 6000);
         try {
@@ -232,7 +232,7 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
     + "if(d.frag&&d.details&&/fragLoad/.test(d.details)){var sn=d.frag.sn;fragFails[sn]=(fragFails[sn]||0)+1;"
     + "if(fragFails[sn]>=2&&skips<20){skips++;var nt2=(d.frag.start||v.currentTime||0)+(d.frag.duration||10)+0.1;note.textContent='Reconnecting…';note.style.display='block';try{v.currentTime=nt2;}catch(x){}try{h.startLoad(nt2);}catch(x){}return;}}"
     + "if(!d.fatal)return;"
-    + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR){tries++;note.style.display='block';if(tries===8&&goAlt())return;if(tries>=60){if(goAlt())return;fail();return;}setTimeout(function(){try{h.startLoad();}catch(x){}},Math.min(3000,400*tries));}"
+    + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR){tries++;note.style.display='block';if(tries===5&&goAlt())return;if(tries>=60){if(goAlt())return;fail();return;}setTimeout(function(){try{h.startLoad();}catch(x){}},Math.min(3000,400*tries));}"
     + "else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){mediaTries++;note.style.display='block';if(mediaTries===2){try{h.swapAudioCodec();}catch(x){}}if(mediaTries>10&&!started){fail();return;}try{h.recoverMediaError();}catch(x){}}"
     + "else if(!started&&tries>=60)fail();});"
     + "var lastT=-1,stalls=0;setInterval(function(){if(dead||v.paused||v.ended)return;"
@@ -1194,6 +1194,14 @@ module.exports = async (req, res) => {
       // IP-bound link fails here, fall through to one fresh resolve.
       // No probe fetch, no whole-chunk buffering: peek first bytes,
       // validate, then pipe — first byte reaches browser immediately.
+      if (req.query.alt) {
+        for (const fn of [resolveViaZdk, resolveViaYouTube]) {
+          try {
+            const a2 = await withDeadline(fn(epUrl2, part2), 9000);
+            if (a2 && a2.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", a2.video); return res.end(); }
+          } catch (_) {}
+        }
+      }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
@@ -1208,7 +1216,7 @@ module.exports = async (req, res) => {
         if (alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
         const useAlt = req.query.alt && alt.altVideo;
         const videoUrl2 = useAlt ? alt.altVideo : alt.video;
-        const altStreamUrl = alt.altVideo && !useAlt
+        const altStreamUrl = !useAlt
           ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
         if (/\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
         let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
