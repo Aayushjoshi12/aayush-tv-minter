@@ -2083,9 +2083,9 @@ async function hubDirect(filePage) {
     }
     return null;
   };
-  for (let round = 0; round < 4; round++) {
+  for (let round = 0; round < 10; round++) {
     const got = await Promise.all(
-      Array.from({ length: 6 }, () => attempt().catch(() => null)));
+      Array.from({ length: 8 }, () => attempt().catch(() => null)));
     const hit = got.find(Boolean);
     if (hit) return hit;
   }
