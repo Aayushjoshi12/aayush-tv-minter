@@ -483,6 +483,81 @@ async function resolveViaVkspeed(epUrl, part) {
   };
 }
 
+// --- Official YouTube full-episode fallback (18 Dec 2026) ---
+// Older episodes vanish from every desi backup (Ganesh Kartikeya
+// 4 Apr 2026, the finale: SerialHub/YoDesi/Vkspeed all absent,
+// mirrors Turnstile-gated, Bollyzone links dead ad loops). The
+// channels themselves upload full episodes to YouTube (Sony SAB:
+// "Tarakasur Ka Ant | ... | Full Episode 156 | 4 Apr 2026").
+// Search public Invidious instances (candidate failover, same
+// self-healing pattern as other resolvers), strict-match title:
+// every show token (fuzzy prefix, Kartikeya~Kartikey) + exact
+// air date + "full episode", never teaser/promo. Verify via
+// oEmbed before returning the nocookie embed; ?stream= redirects
+// the player iframe to it. No tokens stored.
+const YT_SEARCH_HOSTS = [
+  "https://inv.nadeko.net",
+  "https://invidious.nerdvpn.de",
+  "https://yt.artemislena.eu",
+  "https://invidious.jing.rocks",
+];
+const MONTHS = { january:["jan","january"], february:["feb","february"], march:["mar","march"], april:["apr","april"], may:["may"], june:["jun","june"], july:["jul","july"], august:["aug","august"], september:["sep","sept","september"], october:["oct","october"], november:["nov","november"], december:["dec","december"] };
+function normTitle(s){ return String(s||"").toLowerCase().replace(/&amp;/g,"&").replace(/[^a-z0-9]+/g," ").trim(); }
+async function resolveViaYouTube(epUrl, part) {
+  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})-full-episode-/i);
+  if (!m) throw new Error("YouTube: cannot parse show/date from episode URL");
+  const showSlug = m[1], day = Number(m[2]), month = m[3].toLowerCase(), year = m[4];
+  const showWords = showSlug.replace(/-/g, " ");
+  const monForms = MONTHS[month] || [month];
+  const queries = [
+    showWords + " " + day + " " + monForms[0] + " " + year + " full episode",
+    showWords + " full episode " + day + " " + month + " " + year,
+  ];
+  const showTokens = showSlug.split("-").filter((t) => t.length > 2 && !/^\d+$/.test(t));
+  function titleMatches(title) {
+    const t = normTitle(title);
+    if (!/full ep/.test(t)) return false;
+    if (/\b(teaser|promo|preview|shorts)\b/.test(t)) return false;
+    const dateRe = new RegExp("\\b" + day + " (?:st |nd |rd |th )?(?:" + monForms.join("|") + ") " + year + "\\b");
+    const dateRe2 = new RegExp("\\b(?:" + monForms.join("|") + ") " + day + " " + year + "\\b");
+    if (!dateRe.test(t) && !dateRe2.test(t)) return false;
+    const tTokens = t.split(" ");
+    return showTokens.every((tok) =>
+      tTokens.some((tt) => tt === tok || tt.startsWith(tok.slice(0, 6)) || tok.startsWith(tt.slice(0, 6))));
+  }
+  let inconclusive = false;
+  for (const q of queries) {
+    for (const host of YT_SEARCH_HOSTS) {
+      let html;
+      try {
+        html = await fetchText(host + "/search?q=" + encodeURIComponent(q) + "&type=video", {}, 6000);
+      } catch (e) { inconclusive = true; continue; }
+      const seen = new Set();
+      for (const vm of html.matchAll(/href="\/watch\?v=([\w-]{11})"[^>]*>([\s\S]*?)<\/a>/g)) {
+        const id = vm[1];
+        const title = vm[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        if (!title || seen.has(id)) continue; // thumbnail anchor has no title
+        seen.add(id);
+        if (!title || !titleMatches(title)) continue;
+        // Verify embeddable + exact title via oEmbed.
+        try {
+          const oe = await fetchJson(
+            "https://www.youtube.com/oembed?url=" +
+              encodeURIComponent("https://www.youtube.com/watch?v=" + id) + "&format=json",
+            {}, 5000);
+          if (!oe || !titleMatches(oe.title)) continue;
+          const embed = "https://www.youtube-nocookie.com/embed/" + id + "?autoplay=1&rel=0";
+          return { title: oe.title, video: embed, playUrl: embed, subtitles: [], parts: [1], part: 1, source: "youtube", quality: "HD", embed: true };
+        } catch (e) { inconclusive = true; }
+      }
+      // A host answered cleanly; other hosts would return the same
+      // index, so only fall through on fetch failure.
+      break;
+    }
+  }
+  throw missError("YouTube: episode not found", inconclusive);
+}
+
 // --- Playability check (30 Nov 2026) ---
 // "If a serial can't play, it should not be there" (user, 30 Nov).
 // Same link-finding as the resolvers, but stops at "the episode link
@@ -536,6 +611,11 @@ async function resolveFallbacks(epUrl, part) {
     resolveViaYoDesi(epUrl, part),
     new Promise((res) => setTimeout(res, 700)).then(() =>
       resolveViaVkspeed(epUrl, part)
+    ),
+    // Official-channel YouTube full episode joins last (18 Dec
+    // 2026): rescues older episodes every desi backup dropped.
+    new Promise((res) => setTimeout(res, 2500)).then(() =>
+      resolveViaYouTube(epUrl, part)
     ),
   ];
   try {
@@ -690,7 +770,7 @@ module.exports = async (req, res) => {
           alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
           RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
-        if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        if (/\.m3u8/.test(alt.video) || alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
         const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
         if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
