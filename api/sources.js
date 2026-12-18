@@ -1727,7 +1727,7 @@ async function resolveLivetv(ref) {
 // beyond ~15 min is unknown, so the link is minted fresh per
 // click and never stored. Returns null when the page cannot
 // be fetched or the shape does not validate.
-async function resolveCdnlivetv(ref) {
+async function mintCdnlivetv(ref) {
   const parts = String(ref || "").split("||");
   const name = (parts[0] || "").trim();
   const code = (parts[1] || "").trim();
@@ -1795,6 +1795,75 @@ async function resolveCdnlivetv(ref) {
     return null;
   }
   return { kind: "hls", url: joined };
+}
+
+// Provider-cap guard (18 Dec 2026, Trabzonspor BK v Galatasaray
+// basketball): the mint succeeds but the playlist answers
+// 503 "provider-cap" — the free-plan channel is at its viewer
+// cap, so the only-source card listed as playable and then
+// showed "Stream unavailable". Sampled that night, 11 of 12
+// cdnlivetv-only channels were capped the same way (the working
+// ones answered a real #EXTM3U). Verify the minted playlist
+// before offering it: a definitive cap/dead answer drops the
+// source, a timeout/unknown answer keeps it (fail-open, same
+// rule as the other probes — unknown is not absent). The
+// channel player page is NOT kept as an iframe fallback: it
+// plays the same capped playlist behind unsandboxed ad scripts.
+async function cdnlivetvPlaylistState(url) {
+  try {
+    const r = await fetchWithTimeout(url, 2500, { maxBytes: 64 * 1024 });
+    const text = await r.text().catch(() => "");
+    if (r.ok && text.startsWith("#EXTM3U")) return "ok";
+    if (/provider-cap/i.test(text) || r.status === 404 || r.status === 410)
+      return "dead";
+    return "unknown";
+  } catch (e) {
+    return "unknown";
+  }
+}
+async function resolveCdnlivetv(ref) {
+  const minted = await mintCdnlivetv(ref);
+  if (!minted) return null;
+  const state = await cdnlivetvPlaylistState(minted.url);
+  return state === "dead" ? null : minted;
+}
+// Boolean-only memo (never the minted URL — tokens are minted
+// fresh per click): a capped channel can free up, so 2 min TTL.
+const cdnliveProbeCache = new Map();
+function cdnlivetvPlayable(ref) {
+  const key = String(ref || "");
+  const hit = cdnliveProbeCache.get(key);
+  if (hit && Date.now() - hit.ts < 120000) return hit.promise;
+  const promise = (async () => {
+    const minted = await mintCdnlivetv(key).catch(() => null);
+    if (!minted) return true; // mint failure is unknown, not proof of cap
+    return (await cdnlivetvPlaylistState(minted.url)) !== "dead";
+  })();
+  cdnliveProbeCache.set(key, { ts: Date.now(), promise });
+  if (cdnliveProbeCache.size > 500) cdnliveProbeCache.clear();
+  return promise;
+}
+// A match whose ONLY sources are cdnlivetv channels must not
+// list as playable when every one is provider-capped: drop the
+// proven-capped ones and let the match disappear honestly
+// (list) / answer with no sources (single) instead of playing
+// a wrong match or a captcha/popunder embed. Matches with any
+// other source keep their channel servers demoted last as
+// before; the verified resolve above fails a capped one
+// honestly on tap. Probe deadline 3s, fail-open on timeout.
+async function dropCappedCdnlivetvOnly(sources, isLive) {
+  const list = sources || [];
+  // Upcoming only-source matches keep their channel: a cap now
+  // may clear by kickoff, and they are not playable yet anyway.
+  if (!isLive || !list.length ||
+      !list.every((s) => s && s.kind === "cdnlivetv"))
+    return list;
+  const keep = await Promise.all(list.map((s) =>
+    Promise.race([
+      cdnlivetvPlayable(s.ref).catch(() => true),
+      new Promise((r) => setTimeout(() => r(true), 4500)),
+    ])));
+  return list.filter((_, i) => keep[i]);
 }
 
 // PPV's partner player (taifood-blog.asia) was cracked 1 Dec 2026:
@@ -2796,14 +2865,6 @@ async function collectCdnlivetv() {
           const cname = String(ch.channel_name || "").trim();
           if (!cname) continue;
           const ccode = String(ch.channel_code || "").trim();
-          const playerUrl =
-            typeof ch.url === "string" && ch.url.startsWith("http")
-              ? ch.url
-              : CDNLIVE_PLAYER +
-                encodeURIComponent(cname) +
-                "&code=" +
-                encodeURIComponent(ccode) +
-                "&user=cdnlivetv&plan=free";
           out.push({
             home,
             away,
@@ -2813,13 +2874,14 @@ async function collectCdnlivetv() {
             status,
             // kind cdnlivetv: the native 720p .m3u8 is minted
             // at click time (?resolve=1) from the channel
-            // player page; `iframe` is that same player page,
-            // the fallback when the resolve fails.
+            // player page and playlist-verified there.
             src: {
               kind: "cdnlivetv",
               ref: cname + "||" + ccode,
               quality: "720p",
-              iframe: playerUrl,
+              // No iframe fallback: the player page plays the
+              // same (possibly provider-capped) playlist behind
+              // unsandboxed ad scripts (18 Dec 2026).
             },
           });
         }
@@ -3328,7 +3390,6 @@ function motorsportChannelSources(info) {
       kind: "cdnlivetv",
       ref: name + "||",
       quality: "720p",
-      iframe: CDNLIVE_PLAYER + encodeURIComponent(name) + "&code=&user=cdnlivetv&plan=free",
       _keepChannel: true,
     },
   ];
@@ -3749,7 +3810,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        const sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
+        let sources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts))));
         // Whole verify step deadline-capped at 3.5s per match
         // (parallel across matches): legs 5s + verify 3.5s keeps
         // an inline rebuild inside the client's 15s timeout.
@@ -3768,6 +3829,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           new Promise((r) => setTimeout(
             () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
         ]);
+        sources = await dropCappedCdnlivetvOnly(sources, m.status === "live");
         delete m._rank;
         delete m._nh;
         delete m._na;
@@ -3841,7 +3903,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const startTsList = hits
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
-    const singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
+    let singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
     const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
@@ -3871,6 +3933,9 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       })(),
       fetchedAt: new Date().toISOString(),
     };
+    if (out.status === "live") {
+      out.sources = await dropCappedCdnlivetvOnly(out.sources, true);
+    }
   }
   // Clean payload only — the handler caches it as the snapshot;
   // debug detail travels beside it, never inside the snapshot.
