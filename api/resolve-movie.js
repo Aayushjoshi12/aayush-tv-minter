@@ -2019,18 +2019,34 @@ async function hubFilePage(greenUrl) {
 // mediator page, no gambling ads. HubDrive: POST /ajax.php?
 // ajax=download id=<file id> -> {code:"200", file:<direct>}.
 async function probeDirect(url) {
-  try {
-    const u = parsePublicUrl(url, true);
-    if (!u) return false;
-    const r = await fetchGuarded(encodeURI(u.href),
-      { headers: { "User-Agent": UA, Range: "bytes=0-1023" } },
-      15000, 8192);
-    const ct = String(r.headers.get("content-type") || "");
-    const ok = (r.status === 200 || r.status === 206) &&
-      !/text\/html|application\/json/i.test(ct);
-    await r.cancel().catch(() => {});
-    return ok;
-  } catch { return false; }
+  // Verify LIVE before redirect. Workers load-balance Drive
+  // accounts per request, so one 206 can flip to quota-403 on
+  // the very next hit (measured). Require THREE consecutive
+  // browser-like Range probes to succeed — stable workers pass,
+  // flaky ones are rejected and the generate loop keeps going.
+  // Accept 206, or 200 with huge content-length + media type
+  // (host ignoring Range). Never html/json (quota page).
+  const u = parsePublicUrl(url, true);
+  if (!u) return false;
+  const headerSets = [
+    { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
+    { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
+    { "User-Agent": UA, Range: "bytes=1048576-1049599", Accept: "*/*" },
+  ];
+  for (const headers of headerSets) {
+    let ok = false;
+    try {
+      const r = await fetchGuarded(encodeURI(u.href), { headers }, 12000, 8192);
+      const ct = String(r.headers.get("content-type") || "");
+      const cl = parseInt(r.headers.get("content-length") || "0", 10);
+      const media = !/text\/html|application\/json/i.test(ct);
+      ok = media && (r.status === 206 ||
+        (r.status === 200 && cl > 10 * 1024 * 1024));
+      await r.cancel().catch(() => {});
+    } catch {}
+    if (!ok) return false;
+  }
+  return true;
 }
 function directCandidate(href) {
   const u = parsePublicUrl(href, true);
@@ -2041,60 +2057,99 @@ function directCandidate(href) {
   }
   return encodeURI(u.href);
 }
-async function hubDirect(filePage) {
+// Every download anchor on a generate page, best host first:
+// PixelDrain / non-worker direct hosts before workers.dev
+// (Drive-quota roulette), telegram excluded.
+function directCandidates(html) {
+  const out = [];
+  for (const m of String(html).matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const text = m[2].replace(/<[^>]+>/g, " ");
+    const href = m[1].replace(/&amp;/g, "&");
+    if (/telegram/i.test(text) || /telegram/i.test(href)) continue;
+    const host = (() => { try { return new URL(href).hostname; } catch { return ""; } })();
+    if (!/download/i.test(text) &&
+        !/pixeldrain\.|workers\.dev/i.test(host)) continue;
+    const cand = directCandidate(href);
+    if (cand && !out.includes(cand)) out.push(cand);
+  }
+  const rank = (c) => /pixeldrain\./i.test(c) ? 0
+    : /workers\.dev/i.test(c) ? 2 : 1;
+  return out.sort((a, b) => rank(a) - rank(b));
+}
+async function hubDirect(filePage, deadline) {
   const u = parsePublicUrl(filePage, true);
   if (!u) return null;
+  const until = deadline || Date.now() + 45000;
   if (/^hubdrive\./i.test(u.hostname)) {
     const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
     if (!id) return null;
-    for (let i = 0; i < 4; i++) {
-      try {
-        const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
-          { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
-            "Content-Type": "application/x-www-form-urlencoded" },
-            body: "id=" + encodeURIComponent(id) }, 20000, 65536);
-        const j = await r.json().catch(() => null);
-        const cand = j && String(j.code) === "200" && j.file
-          ? directCandidate(j.file) : null;
-        if (cand && await probeDirect(cand)) return cand;
-      } catch {}
+    while (Date.now() < until) {
+      const got = await Promise.all(Array.from({ length: 8 }, async () => {
+        try {
+          const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
+            { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
+              "Content-Type": "application/x-www-form-urlencoded" },
+              body: "id=" + encodeURIComponent(id) }, 15000, 65536);
+          const j = await r.json().catch(() => null);
+          const cands = j && String(j.code) === "200" && j.file
+            ? [directCandidate(j.file)].filter(Boolean) : [];
+          for (const cand of cands)
+            if (await probeDirect(cand)) return cand;
+        } catch {}
+        return null;
+      }));
+      const hit = got.find(Boolean);
+      if (hit) return hit;
     }
     return null;
   }
   if (!/^hubcloud\./i.test(u.hostname)) return null;
-  // Generate mints a fresh worker host each time and many are
-  // Drive-quota-dead, so run rounds of parallel generates and
-  // take the first candidate that Range-probes live.
+  // Each generate mints a worker on a random Drive account;
+  // many are quota-dead (403) and windows flip, so run wide
+  // parallel rounds until the deadline and take the first
+  // candidate that Range-probes live. NEVER return unprobed.
   const attempt = async () => {
     const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
     if (!pr.ok) return null;
     const html = await pr.text();
     const gen = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
-    if (!gen) { hubDirect.diag += " nogen"; return null; }
+    if (!gen) return null;
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
       { "User-Agent": UA, Referer: u.href }, 15000);
     if (!gr.ok) return null;
-    const gHtml = await gr.text();
-    for (const m of gHtml.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
-      const text = m[2].replace(/<[^>]+>/g, " ");
-      if (!/download/i.test(text) || /telegram/i.test(text)) continue;
-      const cand = directCandidate(m[1].replace(/&amp;/g, "&"));
-      if (cand) return (await probeDirect(cand)) ? cand : { unprobed: cand };
-    }
+    const cands = directCandidates(await gr.text());
+    for (const cand of cands)
+      if (await probeDirect(cand)) return cand;
     return null;
   };
-  let fallback = null;
-  for (let round = 0; round < 6; round++) {
+  while (Date.now() < until) {
     const got = await Promise.all(
-      Array.from({ length: 8 }, () => attempt().catch(() => null)));
-    const hit = got.find((x) => typeof x === "string");
+      Array.from({ length: 16 }, () => attempt().catch(() => null)));
+    const hit = got.find(Boolean);
     if (hit) return hit;
-    // Probe can fail from datacenter egress while the user's
-    // browser succeeds — keep a candidate to redirect to anyway.
-    const un = got.find((x) => x && x.unprobed);
-    if (un) fallback = un.unprobed;
   }
-  return fallback;
+  return null;
+}
+// Race several file pages (primary + alternate source/quality)
+// in parallel; first verified-live direct wins. Phases keep
+// quality preference: first group gets the first window, the
+// rest only if that group is quota-dead everywhere.
+async function hubDirectRace(filePages, deadline) {
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
+  if (!pages.length) return null;
+  const race = async (group, until) => {
+    if (!group.length || Date.now() >= until) return null;
+    return Promise.race([
+      ...group.map((fp) => hubDirect(fp, until).catch(() => null)
+        .then((v) => v || new Promise(() => {}))),
+      new Promise((r) => setTimeout(() => r(null),
+        Math.max(0, until - Date.now()))),
+    ]);
+  };
+  const firstUntil = Math.min(deadline, Date.now() + 28000);
+  const hit = await race(pages.slice(0, 3), firstUntil);
+  if (hit) return hit;
+  return race(pages.slice(3).length ? pages.slice(3) : pages, deadline);
 }
 // Parse a 4KHDHub title page into download blocks: file-title,
 // quality, size, season/episode from the filename, green links
@@ -2140,6 +2195,7 @@ async function hubBlocks(title, year) {
             season: se ? +se[1] : (sn ? +sn[1] : 0),
             ep: se ? +se[2] : null,
             green: greens[0].green,
+          greens: greens.map((g) => g.green),
           });
         }
         if (blocks.length) return { pageUrl, blocks };
@@ -2148,20 +2204,34 @@ async function hubBlocks(title, year) {
   }
   return null;
 }
-const greenDlUrl = (green) =>
-  selfUrl() + "?green=" + encodeURIComponent(green);
+// One URL carrying primary + alternate greens (other source
+// mirrors of the same file, same-quality other files, then
+// other qualities) so the tap handler can fall through when
+// every worker for the primary is Drive-quota-dead.
+const greenDlUrl = (greens) =>
+  selfUrl() + "?green=" + encodeURIComponent(
+    (Array.isArray(greens) ? greens : [greens]).filter(Boolean)
+      .slice(0, 6).join("|"));
 async function hubDownload(title, year) {
   const got = await hubBlocks(title, year);
   if (!got) return [];
-  // Movie / pack blocks only (no single-episode filenames),
-  // one per quality: smallest file (practical download).
+  const movieBlocks = got.blocks.filter((x) => x.ep === null);
   const byQ = new Map();
-  for (const b of got.blocks.filter((x) => x.ep === null)) {
+  for (const b of movieBlocks) {
     if (!byQ.has(b.quality) || b.sizeMB < byQ.get(b.quality).sizeMB) byQ.set(b.quality, b);
   }
   return [...byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB).slice(0, 4)
-    .map((b) => ({ quality: b.quality, size: b.size, filename: b.filename || title,
-      downloadUrl: greenDlUrl(b.green), pageUrl: got.pageUrl }));
+    .map((b) => {
+      const sameQ = movieBlocks.filter((x) => x !== b && x.quality === b.quality)
+        .sort((x, y) => x.sizeMB - y.sizeMB);
+      const otherQ = movieBlocks.filter((x) => x.quality !== b.quality)
+        .sort((x, y) => x.sizeMB - y.sizeMB);
+      const greens = [...(b.greens || [b.green]),
+        ...sameQ.flatMap((x) => x.greens || [x.green]),
+        ...otherQ.flatMap((x) => x.greens || [x.green])];
+      return { quality: b.quality, size: b.size, filename: b.filename || title,
+        downloadUrl: greenDlUrl(greens), pageUrl: got.pageUrl };
+    });
 }
 // Series: seasons with packs + single episodes (episode files
 // exist on the page; the old fallback collapsed them into one
@@ -2177,7 +2247,7 @@ async function hubSeries(title, year) {
   for (const b of got.blocks) {
     const s = ensure(b.season || 0);
     const item = { quality: b.quality, size: b.size, filename: b.filename,
-      downloadUrl: greenDlUrl(b.green), pageUrl: got.pageUrl };
+      greens: b.greens || [b.green], pageUrl: got.pageUrl };
     if (b.ep === null) {
       const cur = s.packsByQ.get(b.quality);
       if (!cur || b.sizeMB < cur.sizeMB) s.packsByQ.set(b.quality, { ...item, sizeMB: b.sizeMB });
@@ -2194,11 +2264,21 @@ async function hubSeries(title, year) {
     .map((s) => ({
       season: s.season,
       packs: [...s.packsByQ.values()].sort((x, y) => x.sizeMB - y.sizeMB)
-        .map(({ sizeMB, ...rest }) => rest),
+        .map(({ sizeMB, greens, ...rest }) => ({
+          ...rest,
+          downloadUrl: greenDlUrl([...greens,
+            ...[...s.packsByQ.values()].filter((x) => x.quality !== rest.quality)
+              .flatMap((x) => x.greens)]),
+        })),
       episodes: [...s.eps.values()].sort((a, b) => a.ep - b.ep).map((e) => ({
         ep: e.ep, label: e.label,
         qualities: [...e.byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB)
-          .map(({ sizeMB, ...rest }) => rest),
+          .map(({ sizeMB, greens, ...rest }) => ({
+            ...rest,
+            downloadUrl: greenDlUrl([...greens,
+              ...[...e.byQ.values()].filter((x) => x.quality !== rest.quality)
+                .flatMap((x) => x.greens)]),
+          })),
       })),
     }));
   return out.length ? { pageUrl: got.pageUrl, seasons: out } : null;
@@ -3774,29 +3854,39 @@ export default async function handler(req, res) {
     // file page, generates + probes a live direct link, 302s to
     // it. ?file=<hubcloud/hubdrive file page> same from the page.
     if (q.green || q.file) {
-      let filePage = null;
+      const deadline = Date.now() + 52000;
+      let filePages = [];
       if (q.green) {
-        const g = parsePublicUrl(String(q.green), true);
-        if (!g || !/^greenmotors\./i.test(g.hostname)) {
+        const greens = String(q.green).split("|").slice(0, 6)
+          .map((g) => parsePublicUrl(g.trim(), true))
+          .filter((g) => g && /^greenmotors\./i.test(g.hostname));
+        if (!greens.length) {
           return res.status(400).json({ error: "Bad download link" });
         }
-        filePage = await hubFilePage(g.href).catch(() => null);
+        filePages = (await Promise.all(greens.map((g) =>
+          hubFilePage(g.href).catch(() => null)))).filter(Boolean);
       } else {
         const f = parsePublicUrl(String(q.file), true);
         if (!f || !/^(hubcloud|hubdrive)\./i.test(f.hostname)) {
           return res.status(400).json({ error: "Bad download link" });
         }
-        filePage = f.href;
+        filePages = [f.href];
       }
-      const direct = filePage ? await hubDirect(filePage).catch(() => null) : null;
+      // Only a Range-probe-verified live file is redirected to;
+      // quota-dead candidates are never handed to the browser.
+      const direct = filePages.length
+        ? await hubDirectRace(filePages, deadline).catch(() => null) : null;
       if (!direct) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(502).send(
           "<!doctype html><title>Download unavailable</title>" +
           "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
-          "display:grid;place-items:center;height:100vh;margin:0'>" +
-          "<div><h2>Download unavailable right now</h2>" +
-          "<p>That file server is busy — go back and tap the quality again.</p></div>");
+          "display:grid;place-items:center;height:100vh;margin:0;text-align:center'>" +
+          "<div><h2>Download servers busy right now</h2>" +
+          "<p>Every file server for this quality is at its limit. " +
+          "Tap retry — a fresh server is picked each time.</p>" +
+          "<p><a href='' style='color:#8ab4ff;font-size:20px'>Retry download</a></p>" +
+          "<p>Or go back and pick another quality.</p></div>");
       }
       const name = decodeURIComponent(direct.split("/").pop().split("?")[0] || "download");
       res.setHeader("Content-Disposition",
