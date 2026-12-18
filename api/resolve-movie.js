@@ -2803,8 +2803,7 @@ export default async function handler(req, res) {
         !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/player-4aq\.pages\.dev\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/vidlink\.pro\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
+        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
       ) {
         return res.status(400).json({ error: "Bad embed URL" });
       }
