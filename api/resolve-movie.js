@@ -2018,34 +2018,62 @@ async function hubFilePage(greenUrl) {
 // live 200/206 file, then 302 the browser straight to it — no
 // mediator page, no gambling ads. HubDrive: POST /ajax.php?
 // ajax=download id=<file id> -> {code:"200", file:<direct>}.
+// Quota-dead workers answer 403 with a JSON error body but a
+// text/html content-type (measured 19 Dec), and quota flips per
+// request — so status/content-type alone chose dead candidates.
+// The body itself must be inspected: a real file range is binary
+// and huge; an error body is small JSON/text starting {, [ or <.
+function errorBody(bytes) {
+  const head = Buffer.from(bytes.subarray(0, 512)).toString("latin1");
+  const t = head.replace(/^[\s\ufeff]+/, "");
+  return !t || t[0] === "{" || t[0] === "[" || t[0] === "<" ||
+    /download quota|quota.*exceeded|forbidden|"error"\s*:/i.test(head);
+}
 async function probeDirect(url, need) {
   // Verify LIVE before redirect. Workers load-balance Drive
   // accounts per request, so one 206 can flip to quota-403 on
-  // the very next hit (measured). Require THREE consecutive
+  // the very next hit (measured). Require consecutive
   // browser-like Range probes to succeed — stable workers pass,
-  // flaky ones are rejected and the generate loop keeps going.
-  // Accept 206, or 200 with huge content-length + media type
-  // (host ignoring Range). Never html/json (quota page).
+  // flaky/quota ones are rejected and the loop tries the NEXT
+  // candidate. Accept only 206 (huge total when stated) or 200
+  // with huge content-length (host ignoring Range), binary
+  // content-type, and a non-error body. 401/403/429, html, json
+  // and text are always rejected.
   const u = parsePublicUrl(url, true);
   if (!u) return false;
-  const headerSets = [
-    { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
-    { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
-    { "User-Agent": UA, Range: "bytes=1048576-1049599", Accept: "*/*" },
-  ];
-  const oks = await Promise.all(headerSets.slice(0, need || 3).map(async (headers) => {
+  const ranges = ["bytes=0-1023", "bytes=1048576-1049599", "bytes=0-1023"];
+  const probeOnce = async (range) => {
     try {
-      const r = await fetchGuarded(encodeURI(u.href), { headers }, 8000, 8192);
+      const r = await fetchGuarded(encodeURI(u.href),
+        { headers: { "User-Agent": UA, Range: range, Accept: "*/*" } },
+        8000, 8192);
       const ct = String(r.headers.get("content-type") || "");
       const cl = parseInt(r.headers.get("content-length") || "0", 10);
-      const media = !/text\/html|application\/json/i.test(ct);
-      const ok = media && (r.status === 206 ||
-        (r.status === 200 && cl > 10 * 1024 * 1024));
-      await r.cancel().catch(() => {});
-      return ok;
+      const total = parseInt(
+        (String(r.headers.get("content-range") || "").match(/\/(\d+)\s*$/) || [])[1] || "0", 10);
+      const binary = !/^(text\/|application\/(json|xml|xhtml))/i.test(ct);
+      const sized = r.status === 206
+        ? (!total || total > 10 * 1024 * 1024)
+        : (r.status === 200 && cl > 10 * 1024 * 1024);
+      if (!binary || !sized) { await r.cancel().catch(() => {}); return false; }
+      try {
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        return bytes.length > 0 && !errorBody(bytes);
+      } catch (e) {
+        // Range-ignoring host streaming the whole huge file:
+        // headers already proved binary + huge; a quota JSON
+        // body is ~295 bytes and never trips the size cap.
+        return /too large/i.test(String((e && e.message) || e)) &&
+          (cl > 10 * 1024 * 1024 || total > 10 * 1024 * 1024);
+      }
     } catch { return false; }
-  }));
-  return oks.every(Boolean);
+  };
+  // Sequential, not parallel: each hit re-rolls the Drive
+  // account, so back-to-back passes are the stability proof.
+  for (const range of ranges.slice(0, Math.max(2, need || 3))) {
+    if (!(await probeOnce(range))) return false;
+  }
+  return true;
 }
 function directCandidate(href) {
   const u = parsePublicUrl(href, true);
@@ -4012,10 +4040,23 @@ export default async function handler(req, res) {
           "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
           "<script>(async()=>{const st=document.getElementById('st');" +
           "const seen=new Set();const until=Date.now()+120000;" +
-          "async function live(u){try{const r=await fetch(u,{headers:{Range:'bytes=0-1023'}});" +
+          // Quota-dead = 403 JSON body (content-type lies as
+          // text/html) and quota flips per hit: inspect the
+          // body, require two back-to-back live ranges, else
+          // reject and the loop moves to the NEXT candidate.
+          "async function once(u,range){try{const r=await fetch(u,{headers:{Range:range}});" +
           "const ct=r.headers.get('content-type')||'';" +
-          "try{r.body&&r.body.cancel()}catch(e){}" +
-          "return (r.status===206||r.status===200)&&!/text\\/html|application\\/json/i.test(ct)}catch(e){return false}}" +
+          "const cl=parseInt(r.headers.get('content-length')||'0',10);" +
+          "const tot=parseInt(((r.headers.get('content-range')||'').match(/\\/(\\d+)\\s*$/)||[])[1]||'0',10);" +
+          "let head='';try{const rd=r.body.getReader();const c=await rd.read();" +
+          "if(c.value)head=new TextDecoder().decode(c.value.slice(0,512));" +
+          "try{await rd.cancel()}catch(e){}}catch(e){}" +
+          "const t=head.replace(/^[\\s\\ufeff]+/,'');" +
+          "if(!t||t[0]==='{'||t[0]==='['||t[0]==='<'||/download quota|quota.*exceeded|forbidden|\"error\"\\s*:/i.test(head))return false;" +
+          "if(/^(text\\/|application\\/(json|xml|xhtml))/i.test(ct))return false;" +
+          "return r.status===206?(!tot||tot>10485760):(r.status===200&&cl>10485760)" +
+          "}catch(e){return false}}" +
+          "async function live(u){return await once(u,'bytes=0-1023')&&await once(u,'bytes=1048576-1049599')}" +
           "while(Date.now()<until){try{" +
           "const j=await (await fetch(location.href+(location.search?'&':'?')+'json=1')).json();" +
           "for(const c of (j.candidates||[])){if(seen.has(c))continue;seen.add(c);" +
