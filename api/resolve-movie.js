@@ -4057,14 +4057,18 @@ export default async function handler(req, res) {
           "return r.status===206?(!tot||tot>10485760):(r.status===200&&cl>10485760)" +
           "}catch(e){return false}}" +
           "async function live(u){return await once(u,'bytes=0-1023')&&await once(u,'bytes=1048576-1049599')}" +
-          "while(Date.now()<until){try{" +
+          "let won=false;" +
+          "async function batch(){try{" +
           "const j=await (await fetch(location.href+(location.search?'&':'?')+'json=1')).json();" +
-          "for(const c of (j.candidates||[])){if(seen.has(c))continue;seen.add(c);" +
-          "st.textContent='Checking file server '+seen.size+'…';" +
-          "if(await live(c)){st.textContent='Download starting — check your downloads.';" +
-          "location.href=c;return}}" +
-          "}catch(e){} st.textContent='Servers busy, trying more…';" +
-          "await new Promise(r=>setTimeout(r,800))}" +
+          "const cs=(j.candidates||[]).filter(c=>!seen.has(c));" +
+          "cs.forEach(c=>seen.add(c));" +
+          "st.textContent='Checking '+seen.size+' file servers…';" +
+          "await Promise.all(cs.map(async c=>{if(!won&&await live(c)&&!won){won=true;" +
+          "st.textContent='Download starting — check your downloads.';location.href=c}}))" +
+          "}catch(e){}}" +
+          "while(Date.now()<until&&!won){" +
+          "await Promise.all([batch(),batch(),batch()]);" +
+          "if(!won)st.textContent='Servers busy, trying more… ('+seen.size+' checked)'}" +
           "st.textContent='Every file server is at its limit right now. Tap Retry or pick another quality.';" +
           "})()</script>");
       }
