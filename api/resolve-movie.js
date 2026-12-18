@@ -2138,7 +2138,7 @@ async function hubDirect(filePage, deadline, need) {
   };
   while (Date.now() < until) {
     const hit = await firstHit(
-      Array.from({ length: 24 }, () => attempt().catch(() => null)), until);
+      Array.from({ length: 10 }, () => attempt().catch(() => null)), until);
     if (hit) return hit;
   }
   return null;
@@ -2169,7 +2169,12 @@ async function azureDirect(green, deadline, need) {
   }
   return null;
 }
+const directCache = new Map();
 async function hubDirectRace(filePages, deadline, greens) {
+  const cacheKey = (greens && greens[0]) || filePages[0] || "";
+  const cached = directCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000 &&
+      await probeDirect(cached.url, 1)) return cached.url;
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
   const race = async (group, until, need) => {
@@ -2186,12 +2191,12 @@ async function hubDirectRace(filePages, deadline, greens) {
       .then((v) => v || new Promise(() => {})));
   const firstUntil = Math.min(deadline, Date.now() + 9000);
   const hit = await Promise.race([
-    race(pages, firstUntil, 2).then((v) => v || new Promise(() => {})),
+    race(pages.slice(0, 3), firstUntil, 1).then((v) => v || new Promise(() => {})),
     ...azure(1),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
-  if (hit) return hit;
+  if (hit) { directCache.set(cacheKey, { url: hit, at: Date.now() }); return hit; }
   // Last tier: single-probe-verified candidate (still never
   // unprobed) — Vercel egress flips quota far more than a
   // residential browser, so a 1x206 candidate usually plays
