@@ -145,13 +145,14 @@ async function fetchUpstreamParallel(url, headers) {
   // a segment relay round exhausted and hls.js gave up. Wider
   // rounds + more of them, bounded by a ~24s budget so the
   // function (maxDuration 30) answers before Vercel kills it.
-  const deadline = Date.now() + 25000;
-  for (let round = 0; round < 8 && Date.now() < deadline; round++) {
+  const deadline = Date.now() + 20000;
+  for (let round = 0; round < 4 && Date.now() < deadline; round++) {
     const attempts = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       attempts.push((async () => {
+        if (i) await new Promise((r) => setTimeout(r, i * 700));
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 4000);
+        const t = setTimeout(() => ctrl.abort(), 6000);
         try {
           const up = await fetch(url, { headers, signal: ctrl.signal });
           if (up.status === 429 || up.status >= 500) {
@@ -224,12 +225,12 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
     + "v.addEventListener('timeupdate',function(){if(v.currentTime>0.5)started=true;});"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){var nt=0;v.src=src;v.addEventListener('loadedmetadata',play);"
     + "v.addEventListener('error',function(){if(nt>=60){fail();return;}nt++;note.style.display='block';var t=v.currentTime;setTimeout(function(){v.src=src;v.load();v.addEventListener('loadedmetadata',function once(){v.removeEventListener('loadedmetadata',once);try{v.currentTime=t;}catch(e){}play();});},Math.min(5000,500*nt));});}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:45,maxMaxBufferLength:120,maxBufferSize:60*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:6,fragLoadingRetryDelay:500,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:90000,levelLoadingTimeOut:90000,fragLoadingTimeOut:90000});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:45,maxMaxBufferLength:120,maxBufferSize:60*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:6,fragLoadingRetryDelay:500,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:90000,levelLoadingTimeOut:90000,fragLoadingTimeOut:25000});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.FRAG_LOADED,function(){tries=0;note.style.display='none';});"
     + "h.on(Hls.Events.ERROR,function(e,d){if(dead)return;"
     + "if(d.frag&&d.details&&/fragLoad/.test(d.details)){var sn=d.frag.sn;fragFails[sn]=(fragFails[sn]||0)+1;"
-    + "if(fragFails[sn]>=3&&skips<12){skips++;var nt2=(d.frag.start||v.currentTime||0)+(d.frag.duration||10)+0.1;note.textContent='Reconnecting…';note.style.display='block';try{v.currentTime=nt2;}catch(x){}try{h.startLoad(nt2);}catch(x){}return;}}"
+    + "if(fragFails[sn]>=2&&skips<20){skips++;var nt2=(d.frag.start||v.currentTime||0)+(d.frag.duration||10)+0.1;note.textContent='Reconnecting…';note.style.display='block';try{v.currentTime=nt2;}catch(x){}try{h.startLoad(nt2);}catch(x){}return;}}"
     + "if(!d.fatal)return;"
     + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR){tries++;note.style.display='block';if(tries===8&&goAlt())return;if(tries>=60){if(goAlt())return;fail();return;}setTimeout(function(){try{h.startLoad();}catch(x){}},Math.min(3000,400*tries));}"
     + "else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){mediaTries++;note.style.display='block';if(mediaTries===2){try{h.swapAudioCodec();}catch(x){}}if(mediaTries>10&&!started){fail();return;}try{h.recoverMediaError();}catch(x){}}"
@@ -1138,12 +1139,16 @@ module.exports = async (req, res) => {
     try {
       const hdrs = { "User-Agent": UA };
       if (req.headers.range) hdrs.Range = req.headers.range;
-      const got = await fetchRelayBuffered(hlsUrl, hdrs);
-      if (!got) return json(res, 502, { error: "Video unavailable" });
-      const { up, buf } = got;
+      // Pipe segments (first byte fast; player retry/skip covers
+      // truncation) — full buffering added seconds per segment and
+      // Ep73 stalled at ~11s. Manifests stay buffered+rewritten.
+      const up = await fetchUpstreamParallel(hlsUrl, hdrs);
+      if (!up || (!up.ok && up.status !== 206) || !up.body) {
+        return json(res, 502, { error: "Video unavailable" });
+      }
       const ctype = up.headers.get("content-type") || "";
-      const isManifest = /mpegurl/i.test(ctype) || buf.slice(0, 7).toString() === "#EXTM3U";
-      if (isManifest) {
+      if (/mpegurl/i.test(ctype)) {
+        const buf = Buffer.from(await up.arrayBuffer());
         cors(res);
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
@@ -1153,12 +1158,19 @@ module.exports = async (req, res) => {
       cors(res);
       res.statusCode = up.status === 206 ? 206 : 200;
       res.setHeader("Content-Type", ctype || "video/mp2t");
-      res.setHeader("Content-Length", String(buf.length));
+      const cl = up.headers.get("content-length");
+      if (cl) res.setHeader("Content-Length", cl);
       const cr = up.headers.get("content-range");
       if (cr) res.setHeader("Content-Range", cr);
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Cache-Control", "public, s-maxage=1800, stale-while-revalidate=600");
-      return res.end(buf);
+      const reader = up.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) res.write(Buffer.from(value));
+      }
+      return res.end();
     } catch (e) {
       return json(res, 502, { error: "Video unavailable" });
     }
