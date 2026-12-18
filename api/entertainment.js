@@ -95,7 +95,7 @@ function streamErrorHtml(res) {
   res.statusCode = 502;
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
-  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Video unavailable</title></head><body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center\"><div style=\"padding:24px\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div></body></html>");
+  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Video unavailable</title></head><body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center\"><div style=\"padding:24px\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div><script>try{parent.postMessage({type:\"serials:unavailable\"},\"*\");}catch(e){}</script></body></html>");
 }
 
 // --- HLS relay + player (18 Dec 2026, BB20 Ep73) ---
@@ -220,7 +220,9 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
     + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
     + "<script>(function(){var src=" + src + ",emb=" + embedded + ",startAt=" + startAtJson + ",altUrl=" + altJson + ",v=document.getElementById('v'),note=document.getElementById('note'),tries=0,mediaTries=0,started=false,dead=false,fragFails={},skips=0;"
     + "if(emb){try{src=URL.createObjectURL(new Blob([emb],{type:'application/vnd.apple.mpegurl'}));}catch(e){}}"
-    + "function fail(){if(started||dead)return;dead=true;v.style.display='none';note.style.display='none';document.getElementById('msg').style.display='block';}"
+    + "function fail(){if(started||dead)return;dead=true;v.style.display='none';note.style.display='none';document.getElementById('msg').style.display='block';try{parent.postMessage({type:'serials:unavailable'},'*');}catch(e){}}"
+    + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
+    + "v.addEventListener('playing',function(){try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
     + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}});"
     + "function goAlt(){if(!altUrl||dead)return false;dead=true;location.replace(altUrl+(altUrl.indexOf('?')<0?'?':'&')+'t='+Math.floor(v.currentTime||startAt||0));return true;}"
@@ -982,6 +984,51 @@ function resolveFallbacks(epUrl, part) {
   RESOLVE_INFLIGHT.set(key, p);
   return p;
 }
+// Server buttons (18 Dec 2026, like Movies): opaque codes only in
+// URLs/UI — provider names never shown. First play = race winner
+// (Server 1); ?servers lists every source that resolved so the
+// page can offer Server 2..N without slowing first play.
+const SOURCE_DEFS = [
+  { code: "a", name: "serialhub", fn: resolveViaSerialHub, delay: 0 },
+  { code: "b", name: "yodesi", fn: resolveViaYoDesi, delay: 0 },
+  { code: "c", name: "apnetv", fn: resolveViaApneTV, delay: 200 },
+  { code: "d", name: "vkspeed", fn: resolveViaVkspeed, delay: 600 },
+  { code: "e", name: "youtube", fn: resolveViaYouTube, delay: 1000 },
+  { code: "f", name: "zdk", fn: resolveViaZdk, delay: 1000 },
+];
+function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
+async function resolveOneSource(code, epUrl, part) {
+  const def = SOURCE_DEFS.find((x) => x.code === code);
+  if (!def) throw new Error("bad server");
+  const ck = canonicalEpKey(epUrl) + "|" + part + "|" + code;
+  const hit = RESOLVE_CACHE.get(ck);
+  if (hit && Date.now() - hit.at < 20*60*1000) return hit.alt;
+  const alt = await withDeadline(def.fn(epUrl, part), 12000);
+  RESOLVE_CACHE.set(ck, { at: Date.now(), alt });
+  return alt;
+}
+async function listServers(epUrl, part) {
+  const regional = /-(tamil|telugu|malayalam|kannada|bangla|marathi|bengali)-/.test(epUrl);
+  const settled = await Promise.allSettled(SOURCE_DEFS.map(async (def) => {
+    const delay = def.name === "zdk" && regional ? 0 : def.delay;
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    const t0 = Date.now();
+    const alt = await resolveOneSource(def.code, epUrl, part);
+    return { code: def.code, quality: alt.quality || (alt.embed ? "HD" : ""), embed: !!alt.embed,
+             parts: alt.parts || [1], ms: Date.now() - t0 };
+  }));
+  const servers = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  const cached = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
+  const winner = cached && Date.now() - cached.at < 20*60*1000 ? sourceCode(cached.alt.source) : null;
+  const qn = (x) => parseInt(x.quality, 10) || (x.embed ? 720 : 0);
+  servers.sort((x, y) => {
+    if (x.code === winner) return -1;
+    if (y.code === winner) return 1;
+    if (!!x.embed !== !!y.embed) return x.embed ? 1 : -1; // native before embed
+    return (qn(y) - qn(x)) || (x.ms - y.ms);
+  });
+  return { servers: servers.map(({ms, ...rest}) => rest), winner };
+}
 async function checkPlayable(epUrl) {
   epUrl = normalizeEpUrl(epUrl);
   const cacheKey = canonicalEpKey(epUrl);
@@ -1168,6 +1215,20 @@ module.exports = async (req, res) => {
     }
   }
 
+  // --- Server list: ?servers=1&url=<episode url>&part=N ---
+  if (req.query.servers) {
+    const sUrl = normalizeEpUrl(req.query.url || "");
+    if (!/^https?:\/\/(www\.)?desitashan\.(su|com\.in|net)\//.test(sUrl)) {
+      return json(res, 400, { error: "Bad episode link" });
+    }
+    try {
+      const out = await withDeadline(listServers(sUrl, Math.max(1, parseInt(req.query.part || "1", 10) || 1)), 15000);
+      return json(res, 200, out, { "Cache-Control": "no-store" });
+    } catch (e) {
+      return json(res, 200, { servers: [], winner: null }, { "Cache-Control": "no-store" });
+    }
+  }
+
   // --- Same-invocation stream: ?stream=<episode url>&part=N ---
   // vkcdn5 links are IP-bound to the resolving invocation, so resolve
   // and fetch bytes in ONE invocation per Range request.
@@ -1195,24 +1256,40 @@ module.exports = async (req, res) => {
         }
       }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
+      const serverCode = /^[a-f]$/.test(req.query.server || "") ? req.query.server : null;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
-      if (cached2 && Date.now() - cached2.at < 20*60*1000) candidates.push(cached2.alt);
-      candidates.push(null); // fresh resolve marker
+      if (serverCode) {
+        const sc = RESOLVE_CACHE.get(ck2 + "|" + serverCode);
+        if (sc && Date.now() - sc.at < 20*60*1000) candidates.push(sc.alt);
+        candidates.push("server"); // resolve only this source
+      } else {
+        if (cached2 && Date.now() - cached2.at < 20*60*1000) candidates.push(cached2.alt);
+        candidates.push(null); // fresh resolve marker
+      }
       for (let att = 0; att < candidates.length; att++) {
         let alt = candidates[att];
-        if (!alt) {
-          alt = await withDeadline(resolveFallbacks(epUrl2, part2), 15000);
-          RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
+        if (!alt || alt === "server") {
+          alt = serverCode
+            ? await resolveOneSource(serverCode, epUrl2, part2)
+            : await withDeadline(resolveFallbacks(epUrl2, part2), 15000);
+          if (!serverCode) RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
-        if (alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        if (alt.embed) {
+          cors(res); res.statusCode = 302;
+          let loc = alt.video;
+          const t0 = Math.floor(Number(req.query.t) || 0);
+          if (t0 > 1 && /youtube/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "start=" + t0 + "&autoplay=1";
+          else if (/youtube/.test(loc) && !/autoplay/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "autoplay=1";
+          res.setHeader("Location", loc); return res.end();
+        }
         const useAlt = req.query.alt && alt.altVideo;
         const videoUrl2 = useAlt ? alt.altVideo : alt.video;
         const altStreamUrl = !useAlt
           ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
         if (/\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
         let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
-        if (!up2 || (!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
+        if (!up2 || (!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { if (!serverCode) RESOLVE_CACHE.delete(ck2); else RESOLVE_CACHE.delete(ck2 + "|" + serverCode); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
         const first = await reader.read();
         const head = first.value ? Buffer.from(first.value) : Buffer.alloc(0);
@@ -1233,7 +1310,7 @@ module.exports = async (req, res) => {
             prefix ? rewriteManifest(mtext, videoUrl2, prefix) : null, req.query.t, altStreamUrl);
         }
         const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
-        if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
+        if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { if (!serverCode) RESOLVE_CACHE.delete(ck2); else RESOLVE_CACHE.delete(ck2 + "|" + serverCode); continue; } return streamErrorHtml(res); }
         const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
         const total2 = tm2 ? Number(tm2[1]) : null;
         const len2 = Number(up2.headers.get("content-length") || 0) || null;
