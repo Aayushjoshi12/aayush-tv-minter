@@ -242,8 +242,8 @@ function embedPlayerHtml(res, embedUrl) {
   const src = JSON.stringify(embedUrl);
   res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title></head>"
     + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
-    + "<iframe id=\"f\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen style=\"width:100%;aspect-ratio:16/9;max-height:100vh;border:0;background:#000;display:block\"></iframe>"
-    + "<div id=\"hint\" style=\"padding:8px;text-align:center;opacity:.85;font-size:14px\">If the video does not start by itself, tap ▶ Play on the video.</div>"
+    + "<iframe id=\"f\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen style=\"width:100%;height:100vh;aspect-ratio:16/9;border:0;background:#000;display:block\"></iframe>"
+    + "<div id=\"hint\" style=\"position:fixed;left:0;right:0;bottom:6px;text-align:center;opacity:.85;font-size:14px;pointer-events:none;text-shadow:0 1px 4px #000\">Tap ▶ Play on the video to start.</div>"
     + "<script>document.getElementById('f').src=" + src + ";</script></body></html>");
 }
 function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
@@ -1410,7 +1410,7 @@ module.exports = async (req, res) => {
             if (!/autoplay/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&mute=1&playsinline=1";
             if (t0 > 1) loc += "&start=" + t0;
           } else if (!/autoplay/.test(loc)) {
-            loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&muted=1";
+            loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&muted=1&auto=1&autostart=1";
           }
           return embedPlayerHtml(res, loc);
         }
