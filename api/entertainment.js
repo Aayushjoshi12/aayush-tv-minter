@@ -151,7 +151,7 @@ function hlsPlayerHtml(res, manifestUrl) {
     + "function fail(){v.style.display='none';document.getElementById('msg').style.display='block';}"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.addEventListener('loadedmetadata',play);v.addEventListener('error',fail);}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:8,fragLoadingRetryDelay:500,levelLoadingRetryDelay:500,manifestLoadingRetryDelay:500});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:8,fragLoadingRetryDelay:500,levelLoadingRetryDelay:500,manifestLoadingRetryDelay:500,manifestLoadingTimeOut:30000,levelLoadingTimeOut:30000,fragLoadingTimeOut:30000});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal)return;"
     + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR&&tries<3){tries++;setTimeout(function(){h.startLoad();},1000*tries);}"
@@ -955,7 +955,7 @@ module.exports = async (req, res) => {
       // 8 tries leaves <1% failure, hls.js retries on top.
       for (let i = 0; i < 8; i++) {
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 20000);
+        const t = setTimeout(() => ctrl.abort(), 8000);
         try {
           const hdrs = { "User-Agent": UA };
           if (req.headers.range) hdrs.Range = req.headers.range;
