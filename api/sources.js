@@ -2464,10 +2464,19 @@ async function collectBintv() {
       teams = splitVs(String(ev.event_name));
     }
     if (!teams || !teams.home || !teams.away) continue;
-    // "05/12/2026 06:33:00 PM" Bangladesh wall-clock (UTC+6) -> UTC s.
+    // Bangladesh wall-clock (UTC+6) -> UTC s. Feed format changed
+    // (18 Dec 2026): "2026-12-18 08:30:00 PM" replaced
+    // "18/12/2026 08:30:00 PM" — the old regex matched nothing,
+    // every startTs was null, live events downgraded to
+    // upcoming-with-no-start and vanished from both sections
+    // (Gulf Giants v Dubai Capitals ILT20: no Watch, no card).
     let startTs = null;
-    const dm = String(info.startTime || "").match(
+    const rawStart = String(info.startTime || "");
+    const dm = rawStart.match(
       /(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/i
+    );
+    const iso = rawStart.match(
+      /(\d{4})-(\d{1,2})-(\d{1,2})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i
     );
     if (dm) {
       let hh = +dm[4] % 12;
@@ -2476,8 +2485,16 @@ async function collectBintv() {
         (Date.UTC(+dm[3], +dm[2] - 1, +dm[1], hh, +dm[5], +(dm[6] || 0)) -
           6 * 3600 * 1000) / 1000
       );
+    } else if (iso) {
+      let hh = +iso[4];
+      if (iso[7]) { hh = hh % 12; if (/pm/i.test(iso[7])) hh += 12; }
+      startTs = Math.floor(
+        (Date.UTC(+iso[1], +iso[2] - 1, +iso[3], hh, +iso[5], +(iso[6] || 0)) -
+          6 * 3600 * 1000) / 1000
+      );
     }
     const st = String(ev.status || "").toLowerCase();
+    if (st === "ended" || st === "finished" || st === "ft") continue;
     let status = null;
     if (st === "live") {
       if (startTs && !statusFor(startTs, null, ev.Category)) continue;
@@ -2508,7 +2525,11 @@ async function collectBintv() {
       out.push({
         home: teams.home,
         away: teams.away,
-        league: ev.Category || "",
+        // Placeholder events (teamA === teamB, e.g. "ILT T20 vs
+        // ILT T20") carry the real competition in eventName;
+        // league must say so or no pair/league match can ever
+        // prove which fixture the channel is showing.
+        league: String(info.eventName || ev.Category || ""),
         sport: ev.Category || "",
         startTs,
         status,
@@ -2838,6 +2859,15 @@ async function collectZicotv() {
     "vcdn-4758.website",
     "sportio.cc", // parked for-sale lander, proven 6 Dec 2026 (probe from Vercel times out, so hard-block)
     "bestembeds.buzz", // CF Website Access Blocked, proven 6 Dec 2026
+    // Popunder/wrong-match embeds (18 Dec 2026): zicotvgo "own"
+    // DAZN regional players played a different match entirely
+    // (Trabzonspor BK v Galatasaray basketball card played
+    // Gaziantep FK football) with a popunder on tap. The event
+    // title on the source is not programme proof. Daddy-family
+    // captcha embeds likewise never list (hideAdServer backstop).
+    "zicotvgo.sbs",
+    "dlhd.st",
+    "dembed.st",
   ];
   for (const e of arr) {
     if (!e || typeof e !== "object") continue;
@@ -3046,11 +3076,15 @@ function dropChannelFeeds(sources) {
 }
 
 function hideAdServer(sources) {
-  // Captcha embed removed (18 Dec 2026): the Daddy-family iframe
-  // (dlhd/thedaddy/dembed) shows a robot/Turnstile check instead of
-  // playing, incl. only-source matches and the old Sky F1 keep.
-  // Matches with no other source correctly disappear from the list.
-  return sources.filter((s) => !isDaddy(s));
+  // Captcha/popunder embeds removed (18 Dec 2026): the
+  // Daddy-family iframe (dlhd/thedaddy/dembed) shows a
+  // robot/Turnstile check instead of playing, and zicotvgo
+  // "own" players pop under + play a different match
+  // (Trabzonspor basketball -> GFK football). Incl. only-source
+  // matches and the old Sky F1 keep: those matches correctly
+  // disappear from the list instead of playing wrong/captcha.
+  return sources.filter((s) => !isDaddy(s) &&
+    !/zicotvgo\.sbs\//i.test(String((s && (s.ref || s.iframe)) || "")));
 }
 
 // Same-feed dedupe (6 Dec 2026): a ppv embed and its taifood
@@ -3163,6 +3197,37 @@ function namesMatch(a, b) {
 }
 
 
+// Sport-family guard (18 Dec 2026, Trabzonspor wrong match):
+// the same club names play football AND basketball on the same
+// day (Trabzonspor/Galatasaray), so a pair-name match alone can
+// merge a football source onto the basketball card. Known
+// families that differ never merge/match; unknown/other/empty
+// stays compatible (upstreams mislabel sport often).
+function sportFamily(sport, league) {
+  const t = String(sport || "").toLowerCase();
+  if (!t || /^(other|others|sports?|unknown)$/.test(t.trim())) return "";
+  if (/american[- ]football|\bnfl\b|ncaa football/.test(t)) return "american-football";
+  if (/basket/.test(t)) return "basketball";
+  if (/soccer|football|futsal/.test(t)) return "football";
+  if (/ice[- ]hockey|\bhockey\b|\bnhl\b/.test(t)) return "hockey";
+  if (/cricket/.test(t)) return "cricket";
+  if (/tennis/.test(t)) return "tennis";
+  if (/volley/.test(t)) return "volleyball";
+  if (/handball/.test(t)) return "handball";
+  if (/rugby/.test(t)) return "rugby";
+  if (/baseball|\bmlb\b/.test(t)) return "baseball";
+  if (/darts/.test(t)) return "darts";
+  if (/boxing|fighting|\bmma\b|ufc/.test(t)) return "fighting";
+  if (/golf/.test(t)) return "golf";
+  if (/motorsport|formula|motogp/.test(t)) return "motorsport";
+  if (/esports?|counter-strike|dota|valorant|league of legends/.test(t)) return "esports";
+  return "";
+}
+function sportsConflict(aSport, aLeague, bSport, bLeague) {
+  const a = sportFamily(aSport, aLeague), b = sportFamily(bSport, bLeague);
+  return !!(a && b && a !== b);
+}
+
 // --- Motorsport event identity (6 Dec 2026) ----------------------
 // Motorsport titles are not "Home vs Away": upstreams name the
 // same session "Yas Marina vs Feature Race" (pit, league
@@ -3244,15 +3309,8 @@ function motorsportChannelSources(info) {
   // and keep it past hideAdServer: the direct natives it would
   // be hidden behind cannot play in Chrome. The cdnlivetv
   // native stays as a racer for browsers that decode EAC3.
+  // Daddy stream-60 removed 18 Dec 2026 with the captcha embeds.
   return [
-    {
-      kind: "iframe",
-      ref: "https://dlhd.st/stream/stream-60.php", // see collectDaddy (7 Dec 2026 dlhd switch)
-      quality: "HD",
-      _rankOverride: 6.5,
-      _keepAdServer: true,
-      _keepChannel: true, // schedule-proven F1/F2 session channel
-    },
     {
       kind: "cdnlivetv",
       ref: name + "||",
@@ -3471,9 +3529,15 @@ module.exports = async (req, res) => {
     return;
   }
 
+  const qExtra = {
+    sport: String(q.sport || "").trim(),
+    league: String(q.league || "").trim(),
+    startTs: parseInt(q.startTs, 10) > 0 ? parseInt(q.startTs, 10) : null,
+  };
   const cacheKey = listMode
     ? "list"
-    : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away));
+    : "single|" + norm(expandAliases(home)) + "|" + norm(expandAliases(away)) +
+      "|" + norm(qExtra.sport) + "|" + norm(qExtra.league) + "|" + (qExtra.startTs || "");
   // Snapshot serving (6 Dec 2026 stale fix): fresh <30s served
   // as-is; past 30s rebuild INLINE (single-flight) and serve
   // the fresh snapshot. The old stale-while-revalidate branch
@@ -3504,9 +3568,9 @@ module.exports = async (req, res) => {
       }
     }
     if (debug) {
-      built = await buildOut(listMode, home, away, debug, cacheKey);
+      built = await buildOut(listMode, home, away, debug, cacheKey, qExtra);
     } else {
-      const bp = buildOut(listMode, home, away, false, cacheKey)
+      const bp = buildOut(listMode, home, away, false, cacheKey, qExtra)
         .then((r) => { cacheSet(cacheKey, r.out); return r; });
       buildsInFlight.set(cacheKey, bp);
       try { built = await bp; } finally { buildsInFlight.delete(cacheKey); }
@@ -3530,7 +3594,7 @@ module.exports = async (req, res) => {
   json(res, 200, payload);
 };
 
-async function buildOut(listMode, home, away, debug, cacheKey) {
+async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
 
   const jobs = [];
@@ -3567,7 +3631,12 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
   add("bintv", collectBintv);
-  add("s4u", collectS4u);
+  // s4u leg NOT collected (18 Dec 2026): its watch/resolve route
+  // is gated dead (every sampled resolve 502s; client dropped
+  // the kind on 12 Dec), yet the leg listed it as Server 1 —
+  // 48 phantom matches with no playable card and shifted server
+  // numbering on the rest. Do not re-add without a proven
+  // resolve+playback route.
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
@@ -3617,7 +3686,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       const eMs = motorsportInfo(e.home, e.away, e.league, e.sport);
       let m = matches.find(
         (mm) =>
-          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
+          (!sportsConflict(mm.sport, mm.league, e.sport, e.league) &&
+            (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
             ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
               (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
@@ -3645,7 +3715,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         m.away = cleanName(e.away);
       }
       if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
-      if (!m.sport && e.sport) m.sport = decodeEntities(e.sport);
+      if ((!m.sport || /^(other|others)$/i.test(m.sport)) && e.sport && !/^(other|others)$/i.test(e.sport)) m.sport = decodeEntities(e.sport);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
@@ -3697,7 +3767,12 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
     out = { matches: outMatches, fetchedAt: new Date().toISOString(), buildMs: _ph };
   } else {
     const qMs = motorsportInfo(home, away, "", "");
+    const qSport = (qExtra && qExtra.sport) || "";
+    const qLeague = (qExtra && qExtra.league) || "";
+    const qStart = (qExtra && qExtra.startTs) || null;
     const hits = all.filter((e) => {
+      if (sportsConflict(qSport, qLeague, e.sport, e.league)) return false;
+      if (qStart && e.startTs && Math.abs(e.startTs - qStart) > 6 * 3600) return false;
       if (motorsportCompatible(qMs, motorsportInfo(e.home, e.away, e.league, e.sport))) return true;
       // Both teams must match as a PAIR (either orientation).
       // The old filter also accepted a candidate whose short
@@ -3710,6 +3785,23 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         (namesMatch(e.home, away) && namesMatch(e.away, home))
       );
     });
+    // Placeholder league-event entries ("ILT T20 vs ILT T20",
+    // home === away) can never pair-match a real fixture. They
+    // count ONLY when the caller proves league + start (the
+    // exact-list Watch handoff does) and exactly one such entry
+    // fits — a guessed channel is the wrong-match bug.
+    if (!hits.length && qLeague && qStart) {
+      const leagueWords = coreWords(qLeague).filter((w) => w.length > 1);
+      const ph = all.filter((e) => {
+        if (norm(e.home) !== norm(e.away)) return false;
+        if (!e.startTs || Math.abs(e.startTs - qStart) > 45 * 60) return false;
+        if (sportsConflict(qSport, qLeague, e.sport, e.league)) return false;
+        const ew = coreWords(e.league || e.home).filter((w) => !/^20\d\d$/.test(w));
+        return ew.length >= 2 && ew.every((w) => leagueWords.some((v) => wordMatch(w, v)));
+      });
+      const phKeys = new Set(ph.map((e) => norm(e.home) + "|" + e.startTs));
+      if (phKeys.size === 1) hits.push(...ph);
+    }
     const qChs = motorsportChannelSources(
       qMs && !qMs.series && hits.length
         ? motorsportInfo(hits[0].home, hits[0].away, hits[0].league, hits[0].sport) || qMs
