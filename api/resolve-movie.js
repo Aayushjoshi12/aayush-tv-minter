@@ -2596,6 +2596,41 @@ export default async function handler(req, res) {
   }
   const q = req.query;
 
+  // --- Real posters (?posters=tt..,tt.. | ?posterq=title) ---
+  // Cinemeta/metahub poster URLs 404 for obscure titles (18 Dec
+  // screenshot: rows of initials placeholders). IMDb's public
+  // suggestion API carries a real Amazon poster when one exists,
+  // but sends no CORS header, so proxy it here. Batch by IMDb id
+  // (one suggestion call per id, parallel, capped) or one title
+  // search. Returns {ok, posters:{tt..:url}, items:[{id,title,year,poster,qid}]}.
+  if (q.posters || q.posterq) {
+    try {
+      const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36", Accept: "application/json" };
+      const sug = async (term) => {
+        const r = await fetchWithTimeout("https://v3.sg.media-imdb.com/suggestion/x/" + encodeURIComponent(term) + ".json", H, 7000, null, 256 * 1024).catch(() => null);
+        if (!r || !r.ok) return [];
+        const d = await r.json().catch(() => null);
+        return (d && Array.isArray(d.d)) ? d.d : [];
+      };
+      const imgOf = (x) => (x && x.i && x.i.imageUrl) ? x.i.imageUrl.replace(/\._V1_.*\.jpg$/, "._V1_UX300_.jpg") : "";
+      if (q.posterq) {
+        const rows = await sug(String(q.posterq).slice(0, 120));
+        const items = rows.filter((x) => /^tt\d+$/.test(x.id || "")).map((x) => ({ id: x.id, title: x.l || "", year: x.y || "", poster: imgOf(x), qid: x.qid || "" }));
+        const posters = {}; items.forEach((x) => { if (x.poster) posters[x.id] = x.poster; });
+        return res.status(200).json({ ok: true, posters, items });
+      }
+      const ids = [...new Set(String(q.posters).split(",").map((s) => s.trim()).filter((s) => /^tt\d{7,9}$/.test(s)))].slice(0, 40);
+      const posters = {};
+      await Promise.all(ids.map(async (id) => {
+        const rows = await sug(id);
+        const hit = rows.find((x) => x.id === id) || rows[0];
+        const u = imgOf(hit);
+        if (u) posters[id] = u;
+      }));
+      return res.status(200).json({ ok: true, posters });
+    } catch { return res.status(200).json({ ok: false, posters: {} }); }
+  }
+
   if (q.hollysearch) {
     try {
       const query=String(q.hollysearch).slice(0,120);
