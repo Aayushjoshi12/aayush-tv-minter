@@ -2184,10 +2184,10 @@ async function hubDirectRace(filePages, deadline, greens) {
   const azure = (need) => (greens || []).slice(0, 2).map((g) =>
     azureDirect(g, deadline, need).catch(() => null)
       .then((v) => v || new Promise(() => {})));
-  const firstUntil = Math.min(deadline, Date.now() + 12000);
+  const firstUntil = Math.min(deadline, Date.now() + 9000);
   const hit = await Promise.race([
-    race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
-    ...azure(3),
+    race(pages, firstUntil, 2).then((v) => v || new Promise(() => {})),
+    ...azure(1),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
