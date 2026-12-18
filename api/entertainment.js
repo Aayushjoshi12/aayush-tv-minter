@@ -86,6 +86,18 @@ function json(res, status, obj, headers) {
   res.end(JSON.stringify(obj));
 }
 
+// ?stream= is loaded in the site player iframe, so its errors must
+// never be JSON (18 Dec 2026: older episode showed raw
+// {"error":"Video unavailable"} + Chrome pretty-print checkbox).
+// Serve a clean in-player unavailable page instead.
+function streamErrorHtml(res) {
+  cors(res);
+  res.statusCode = 502;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Video unavailable</title></head><body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center\"><div style=\"padding:24px\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div></body></html>");
+}
+
 // Basic per-IP token bucket. Serverless caveat: buckets live in
 // this instance's memory only, so the effective limit is
 // per-warm-instance, not global — it blunts bursts/abuse from one
@@ -680,14 +692,14 @@ module.exports = async (req, res) => {
         }
         if (/\.m3u8/.test(alt.video)) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
         const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
-        if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return json(res, 502, { error: "upstream HTTP " + up2.status }); }
+        if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
         const first = await reader.read();
         const head = first.value ? Buffer.from(first.value) : Buffer.alloc(0);
         const crm2 = (up2.headers.get("content-range") || "").match(/bytes (\d+)-/);
         if (crm2) start2 = Number(crm2[1]);
         const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
-        if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return json(res, 502, { error: "upstream not video" }); }
+        if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
         const total2 = tm2 ? Number(tm2[1]) : null;
         const len2 = Number(up2.headers.get("content-length") || 0) || null;
@@ -701,7 +713,7 @@ module.exports = async (req, res) => {
         for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) res.write(Buffer.from(value)); }
         return res.end();
       }
-    } catch (e) { try { return json(res, 502, { error: "Video unavailable" }); } catch(_){} }
+    } catch (e) { try { return streamErrorHtml(res); } catch(_){} }
   }
 
   // --- Video Range proxy: ?video=<encoded Yandex MP4 URL> ---
