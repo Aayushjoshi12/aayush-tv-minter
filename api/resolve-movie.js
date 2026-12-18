@@ -2010,9 +2010,93 @@ async function hubFilePage(greenUrl) {
     return /^https:\/\/(hubdrive|hubcloud)\.[a-z]+\//i.test(file) ? file : null;
   } catch { return null; }
 }
-async function hubDownload(title, year) {
+// Direct-file generation (19 Dec 2026): HubCloud file page ->
+// "Generate Direct Download Link" (gamerxyt hubcloud.php?host=&id=
+// &token=) -> "Download File" anchor on a workers.dev / pixeldrain
+// host. Each generate mints a different worker; some are Google
+// Drive quota-dead (403), so loop generate+Range-probe until a
+// live 200/206 file, then 302 the browser straight to it — no
+// mediator page, no gambling ads. HubDrive: POST /ajax.php?
+// ajax=download id=<file id> -> {code:"200", file:<direct>}.
+async function probeDirect(url) {
+  try {
+    const u = parsePublicUrl(url, true);
+    if (!u) return false;
+    const r = await fetchGuarded(encodeURI(u.href),
+      { headers: { "User-Agent": UA, Range: "bytes=0-1023" } },
+      15000, 8192);
+    const ct = String(r.headers.get("content-type") || "");
+    const ok = (r.status === 200 || r.status === 206) &&
+      !/text\/html|application\/json/i.test(ct);
+    await r.cancel().catch(() => {});
+    return ok;
+  } catch { return false; }
+}
+function directCandidate(href) {
+  const u = parsePublicUrl(href, true);
+  if (!u) return null;
+  if (/pixeldrain\./i.test(u.hostname)) {
+    const m = u.pathname.match(/\/u\/([A-Za-z0-9]+)/);
+    if (m) return `https://pixeldrain.dev/api/file/${m[1]}?download`;
+  }
+  return encodeURI(u.href);
+}
+async function hubDirect(filePage) {
+  const u = parsePublicUrl(filePage, true);
+  if (!u) return null;
+  if (/^hubdrive\./i.test(u.hostname)) {
+    const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
+    if (!id) return null;
+    for (let i = 0; i < 4; i++) {
+      try {
+        const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
+          { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
+            "Content-Type": "application/x-www-form-urlencoded" },
+            body: "id=" + encodeURIComponent(id) }, 20000, 65536);
+        const j = await r.json().catch(() => null);
+        const cand = j && String(j.code) === "200" && j.file
+          ? directCandidate(j.file) : null;
+        if (cand && await probeDirect(cand)) return cand;
+      } catch {}
+    }
+    return null;
+  }
+  if (!/^hubcloud\./i.test(u.hostname)) return null;
+  // Generate mints a fresh worker host each time and many are
+  // Drive-quota-dead, so run rounds of parallel generates and
+  // take the first candidate that Range-probes live.
+  const attempt = async () => {
+    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
+    if (!pr.ok) return null;
+    const html = await pr.text();
+    const gen = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
+    if (!gen) return null;
+    const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
+      { "User-Agent": UA, Referer: u.href }, 15000);
+    if (!gr.ok) return null;
+    const gHtml = await gr.text();
+    for (const m of gHtml.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+      const text = m[2].replace(/<[^>]+>/g, " ");
+      if (!/download/i.test(text) || /telegram/i.test(text)) continue;
+      const cand = directCandidate(m[1].replace(/&amp;/g, "&"));
+      if (cand && await probeDirect(cand)) return cand;
+    }
+    return null;
+  };
+  for (let round = 0; round < 4; round++) {
+    const got = await Promise.all(
+      Array.from({ length: 6 }, () => attempt().catch(() => null)));
+    const hit = got.find(Boolean);
+    if (hit) return hit;
+  }
+  return null;
+}
+// Parse a 4KHDHub title page into download blocks: file-title,
+// quality, size, season/episode from the filename, green links
+// (HubCloud first — its generate flow is the reliable one).
+async function hubBlocks(title, year) {
   const words = normWords(String(title).split("—")[0]);
-  if (!words.length) return [];
+  if (!words.length) return null;
   for (const base of HUB_BASES) {
     try {
       const sr = await fetchWithTimeout(
@@ -2021,48 +2105,98 @@ async function hubDownload(title, year) {
       const sHtml = await sr.text();
       const links = [...new Set(
         [...sHtml.matchAll(/href="\/([a-z0-9][a-z0-9-]*)\/"/gi)].map((m) => m[1])
-      )].filter((s) => words.every((w) => s.includes(w)));
-      // Prefer slug containing year, then shortest.
+      )].filter((x) => words.every((w) => x.includes(w)));
       links.sort((x, y) =>
         ((year && y.includes(year)) - (year && x.includes(year))) || x.length - y.length);
       for (const slug of links.slice(0, 3)) {
         const pageUrl = `${base}/${slug}/`;
-        const pr = await fetchWithTimeout(pageUrl, { "User-Agent": UA }, 12000);
+        const pr = await fetchWithTimeout(pageUrl, { "User-Agent": UA }, 15000, null, 4 * 1024 * 1024);
         if (!pr.ok) continue;
         const html = await pr.text();
         if (!pageMatchesTitle(html, title)) continue;
-        // Quality blocks: "... 1080p ... 6.6 GB <a href=greenmotors...>"
         const blocks = [];
-        for (const m of html.matchAll(/href="(https:\/\/greenmotors\.[a-z]+\/\?id=[^"]+)"/gi)) {
-          const before = html.slice(Math.max(0, m.index - 900), m.index)
-            .replace(/<[^>]+>/g, " ");
-          const q = [...before.matchAll(/(\d{3,4})p/g)].pop();
-          const sz = [...before.matchAll(/([0-9.]+)\s*(GB|MB)/gi)].pop();
+        for (const part of html.split(/class="(?:download-item|episode-download-item)[ "]/).slice(1)) {
+          const ft = ((part.match(/class="(?:episode-)?file-title">\s*([^<]+)/) || [])[1] || "").trim();
+          const greens = [...part.matchAll(/href="(https:\/\/greenmotors\.[a-z]+\/\?id=[^"]+)"[^>]*>(?:\s*<span>)?([^<]*)/gi)]
+            .map((m) => ({ green: m[1], label: m[2] }));
+          if (!greens.length) continue;
+          greens.sort((a, b) => /hubcloud/i.test(b.label) - /hubcloud/i.test(a.label));
+          const text = part.replace(/<[^>]+>/g, " ");
+          const q = (ft.match(/(\d{3,4})p/) || text.match(/(\d{3,4})p/) || [])[1];
           if (!q) continue;
+          const sz = text.match(/([0-9.]+)\s*(GB|MB)/i);
+          const se = ft.match(/S(\d{1,2})E(\d{1,3})/i);
+          const sn = ft.match(/S(\d{1,2})(?![0-9E])/i);
           blocks.push({
-            quality: q[1] + "p",
+            quality: q + "p",
             size: sz ? sz[1] + " " + sz[2].toUpperCase() : "",
             sizeMB: sz ? parseFloat(sz[1]) * (/GB/i.test(sz[2]) ? 1024 : 1) : 1e9,
-            green: m[1],
+            filename: ft.trim(),
+            season: se ? +se[1] : (sn ? +sn[1] : 0),
+            ep: se ? +se[2] : null,
+            green: greens[0].green,
           });
         }
-        if (!blocks.length) continue;
-        // One per quality: smallest file (practical download).
-        const byQ = new Map();
-        for (const b of blocks) {
-          if (!byQ.has(b.quality) || b.sizeMB < byQ.get(b.quality).sizeMB) byQ.set(b.quality, b);
-        }
-        const picks = [...byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB).slice(0, 4);
-        const out = [];
-        for (const p of picks) {
-          const file = await hubFilePage(p.green);
-          if (file) out.push({ quality: p.quality, size: p.size, filename: title, downloadUrl: file, pageUrl });
-        }
-        if (out.length) return out;
+        if (blocks.length) return { pageUrl, blocks };
       }
     } catch { continue; }
   }
-  return [];
+  return null;
+}
+const greenDlUrl = (green) =>
+  selfUrl() + "?green=" + encodeURIComponent(green);
+async function hubDownload(title, year) {
+  const got = await hubBlocks(title, year);
+  if (!got) return [];
+  // Movie / pack blocks only (no single-episode filenames),
+  // one per quality: smallest file (practical download).
+  const byQ = new Map();
+  for (const b of got.blocks.filter((x) => x.ep === null)) {
+    if (!byQ.has(b.quality) || b.sizeMB < byQ.get(b.quality).sizeMB) byQ.set(b.quality, b);
+  }
+  return [...byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB).slice(0, 4)
+    .map((b) => ({ quality: b.quality, size: b.size, filename: b.filename || title,
+      downloadUrl: greenDlUrl(b.green), pageUrl: got.pageUrl }));
+}
+// Series: seasons with packs + single episodes (episode files
+// exist on the page; the old fallback collapsed them into one
+// season-0 pack list, so "Show single episodes" was empty).
+async function hubSeries(title, year) {
+  const got = await hubBlocks(title, year);
+  if (!got) return null;
+  const seasons = new Map();
+  const ensure = (n) => {
+    if (!seasons.has(n)) seasons.set(n, { season: n, packsByQ: new Map(), eps: new Map() });
+    return seasons.get(n);
+  };
+  for (const b of got.blocks) {
+    const s = ensure(b.season || 0);
+    const item = { quality: b.quality, size: b.size, filename: b.filename,
+      downloadUrl: greenDlUrl(b.green), pageUrl: got.pageUrl };
+    if (b.ep === null) {
+      const cur = s.packsByQ.get(b.quality);
+      if (!cur || b.sizeMB < cur.sizeMB) s.packsByQ.set(b.quality, { ...item, sizeMB: b.sizeMB });
+    } else {
+      if (!s.eps.has(b.ep)) s.eps.set(b.ep, { ep: b.ep, label: "Episode " + b.ep, byQ: new Map() });
+      const e = s.eps.get(b.ep);
+      const cur = e.byQ.get(b.quality);
+      if (!cur || b.sizeMB < cur.sizeMB) e.byQ.set(b.quality, { ...item, sizeMB: b.sizeMB });
+    }
+  }
+  const out = [...seasons.values()]
+    .filter((s) => s.packsByQ.size || s.eps.size)
+    .sort((a, b) => a.season - b.season)
+    .map((s) => ({
+      season: s.season,
+      packs: [...s.packsByQ.values()].sort((x, y) => x.sizeMB - y.sizeMB)
+        .map(({ sizeMB, ...rest }) => rest),
+      episodes: [...s.eps.values()].sort((a, b) => a.ep - b.ep).map((e) => ({
+        ep: e.ep, label: e.label,
+        qualities: [...e.byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB)
+          .map(({ sizeMB, ...rest }) => rest),
+      })),
+    }));
+  return out.length ? { pageUrl: got.pageUrl, seasons: out } : null;
 }
 
 // ---------- TV series downloads (?series= / ?ep=) ----------
@@ -3525,11 +3659,11 @@ export default async function handler(req, res) {
         info = null;
       }
       if (!info || !info.seasons.length) {
-        const hub = await hubDownload(title, year).catch(() => []);
-        if (hub.length) {
+        const hub = await hubSeries(title, year).catch(() => null);
+        if (hub) {
           return res.status(200).json({
-            ok: true, source: "moviesmod", pageUrl: hub[0].pageUrl || "",
-            seasons: [{ season: 0, packs: hub }],
+            ok: true, source: "moviesmod", pageUrl: hub.pageUrl,
+            seasons: hub.seasons,
           });
         }
         return res.status(200).json({
@@ -3628,6 +3762,42 @@ export default async function handler(req, res) {
         });
       }
       return res.status(200).json({ ok: true, source: "moviesmod", ...file });
+    }
+
+    // --- Direct file: quality tap -> file download starts ---
+    // ?green=<greenmotors url> decodes to the HubCloud/HubDrive
+    // file page, generates + probes a live direct link, 302s to
+    // it. ?file=<hubcloud/hubdrive file page> same from the page.
+    if (q.green || q.file) {
+      let filePage = null;
+      if (q.green) {
+        const g = parsePublicUrl(String(q.green), true);
+        if (!g || !/^greenmotors\./i.test(g.hostname)) {
+          return res.status(400).json({ error: "Bad download link" });
+        }
+        filePage = await hubFilePage(g.href).catch(() => null);
+      } else {
+        const f = parsePublicUrl(String(q.file), true);
+        if (!f || !/^(hubcloud|hubdrive)\./i.test(f.hostname)) {
+          return res.status(400).json({ error: "Bad download link" });
+        }
+        filePage = f.href;
+      }
+      const direct = filePage ? await hubDirect(filePage).catch(() => null) : null;
+      if (!direct) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.status(502).send(
+          "<!doctype html><title>Download unavailable</title>" +
+          "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
+          "display:grid;place-items:center;height:100vh;margin:0'>" +
+          "<div><h2>Download unavailable right now</h2>" +
+          "<p>That file server is busy — go back and tap the quality again.</p></div>");
+      }
+      const name = decodeURIComponent(direct.split("/").pop().split("?")[0] || "download");
+      res.setHeader("Content-Disposition",
+        "attachment; filename*=UTF-8''" + encodeURIComponent(name));
+      res.setHeader("Location", direct);
+      return res.status(302).end();
     }
 
     // --- MoviesMod one-click download: ALL qualities ---
