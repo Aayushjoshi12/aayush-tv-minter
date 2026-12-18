@@ -808,81 +808,10 @@ async function resolveViaApneTV(epUrl, part) {
   throw missError("ApneTV: episode not found", inconclusive);
 }
 
-// --- Official YouTube full-episode fallback (18 Dec 2026) ---
-// Older episodes vanish from every desi backup (Ganesh Kartikeya
-// 4 Apr 2026, the finale: SerialHub/YoDesi/Vkspeed all absent,
-// mirrors Turnstile-gated, Bollyzone links dead ad loops). The
-// channels themselves upload full episodes to YouTube (Sony SAB:
-// "Tarakasur Ka Ant | ... | Full Episode 156 | 4 Apr 2026").
-// Search public Invidious instances (candidate failover, same
-// self-healing pattern as other resolvers), strict-match title:
-// every show token (fuzzy prefix, Kartikeya~Kartikey) + exact
-// air date + "full episode", never teaser/promo. Verify via
-// oEmbed before returning the nocookie embed; ?stream= redirects
-// the player iframe to it. No tokens stored.
-const YT_SEARCH_HOSTS = [
-  "https://inv.nadeko.net",
-  "https://invidious.nerdvpn.de",
-  "https://yt.artemislena.eu",
-  "https://invidious.jing.rocks",
-];
-const MONTHS = { january:["jan","january"], february:["feb","february"], march:["mar","march"], april:["apr","april"], may:["may"], june:["jun","june"], july:["jul","july"], august:["aug","august"], september:["sep","sept","september"], october:["oct","october"], november:["nov","november"], december:["dec","december"] };
+// Video-site fallback REMOVED 18 Dec 2026 per user: Desi-Tashan-like
+// sources only (ApneTV network/MegaPlays, YoDesi, SerialHub,
+// Vkspeed, ZDK).
 function normTitle(s){ return String(s||"").toLowerCase().replace(/&amp;/g,"&").replace(/[^a-z0-9]+/g," ").trim(); }
-async function resolveViaYouTube(epUrl, part) {
-  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})-full-episode-/i);
-  if (!m) throw new Error("YouTube: cannot parse show/date from episode URL");
-  const showSlug = m[1], day = Number(m[2]), month = m[3].toLowerCase(), year = m[4];
-  const showWords = showSlug.replace(/-/g, " ");
-  const monForms = MONTHS[month] || [month];
-  const queries = [
-    showWords + " " + day + " " + monForms[0] + " " + year + " full episode",
-    showWords + " full episode " + day + " " + month + " " + year,
-  ];
-  const showTokens = showSlug.split("-").filter((t) => t.length > 2 && !/^\d+$/.test(t));
-  function titleMatches(title) {
-    const t = normTitle(title);
-    if (!/full ep/.test(t)) return false;
-    if (/\b(teaser|promo|preview|shorts)\b/.test(t)) return false;
-    const dateRe = new RegExp("\\b" + day + " (?:st |nd |rd |th )?(?:" + monForms.join("|") + ") " + year + "\\b");
-    const dateRe2 = new RegExp("\\b(?:" + monForms.join("|") + ") " + day + " " + year + "\\b");
-    if (!dateRe.test(t) && !dateRe2.test(t)) return false;
-    const tTokens = t.split(" ");
-    return showTokens.every((tok) =>
-      tTokens.some((tt) => tt === tok || tt.startsWith(tok.slice(0, 6)) || tok.startsWith(tt.slice(0, 6))));
-  }
-  let inconclusive = false;
-  for (const q of queries) {
-    for (const host of YT_SEARCH_HOSTS) {
-      let html;
-      try {
-        html = await fetchText(host + "/search?q=" + encodeURIComponent(q) + "&type=video", {}, 6000);
-      } catch (e) { inconclusive = true; continue; }
-      const seen = new Set();
-      for (const vm of html.matchAll(/href="\/watch\?v=([\w-]{11})"[^>]*>([\s\S]*?)<\/a>/g)) {
-        const id = vm[1];
-        const title = vm[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-        if (!title || seen.has(id)) continue; // thumbnail anchor has no title
-        seen.add(id);
-        if (!title || !titleMatches(title)) continue;
-        // Verify embeddable + exact title via oEmbed.
-        try {
-          const oe = await fetchJson(
-            "https://www.youtube.com/oembed?url=" +
-              encodeURIComponent("https://www.youtube.com/watch?v=" + id) + "&format=json",
-            {}, 5000);
-          if (!oe || !titleMatches(oe.title)) continue;
-          const embed = "https://www.youtube-nocookie.com/embed/" + id + "?autoplay=1&rel=0";
-          return { title: oe.title, video: embed, playUrl: embed, subtitles: [], parts: [1], part: 1, source: "youtube", quality: "HD", embed: true };
-        } catch (e) { inconclusive = true; }
-      }
-      // A host answered cleanly; other hosts would return the same
-      // index, so only fall through on fetch failure.
-      break;
-    }
-  }
-  throw missError("YouTube: episode not found", inconclusive);
-}
-
 // --- ZDK Serials last-resort fallback (18 Dec 2026) ---
 // Only genuinely different catalogue found: WordPress, ps_episode
 // custom type, regional channels current same-day (Tamil/Telugu/
@@ -890,7 +819,7 @@ async function resolveViaYouTube(epUrl, part) {
 // Bigg Boss (Tamil/Telugu Ep103 17 Dec 2026 verified in catalogue)
 // that every other ungated source misses. Watch page embeds
 // upbolt.to/e/<id>; returned as embed (player iframe redirects,
-// same path as YouTube fallback). Strict show-token + exact-date
+// embed path). Strict show-token + exact-date
 // title match via WP REST search; no tokens stored.
 async function resolveViaZdk(epUrl, part) {
   const m = epUrl.match(/\/([a-z0-9-]+)-(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})-full-episode-/i);
@@ -1048,16 +977,9 @@ async function resolveFallbacksRace(epUrl, part) {
     // ApneTV-network (another Desi-Tashan-like catalogue, no gate)
     // joins at 400ms: redundancy for just-aired episodes the 720p
     // sources lag on; quality varies 360-720p by show.
-    new Promise((res) => setTimeout(res, 250)).then(() =>
-      resolveViaApneTV(epUrl, part)
-    ),
+    resolveViaApneTV(epUrl, part), // PRIMARY desi source
     new Promise((res) => setTimeout(res, 1400)).then(() =>
       resolveViaVkspeed(epUrl, part)
-    ),
-    // Official-channel YouTube full episode joins last (18 Dec
-    // 2026): rescues older episodes every desi backup dropped.
-    new Promise((res) => setTimeout(res, 2200)).then(() =>
-      resolveViaYouTube(epUrl, part)
     ),
     // ZDK regional catalogue joins last (18 Dec 2026): only source
     // covering regional Bigg Boss; embed player.
@@ -1111,9 +1033,8 @@ function resolveFallbacks(epUrl, part) {
 const SOURCE_DEFS = [
   { code: "a", name: "serialhub", fn: resolveViaSerialHub, delay: 0 },
   { code: "b", name: "yodesi", fn: resolveViaYoDesi, delay: 0 },
-  { code: "c", name: "apnetv", fn: resolveViaApneTV, delay: 200 },
+  { code: "c", name: "apnetv", fn: resolveViaApneTV, delay: 0 },
   { code: "d", name: "vkspeed", fn: resolveViaVkspeed, delay: 600 },
-  { code: "e", name: "youtube", fn: resolveViaYouTube, delay: 1000 },
   { code: "f", name: "zdk", fn: resolveViaZdk, delay: 1000 },
 ];
 function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
@@ -1233,6 +1154,7 @@ function parseCategoryPage(html, host) {
 // latest/show/posters fail over across hosts and keep last-good.
 const LIST_HOSTS = [
   "https://www.desitashan.su",
+  "https://www.desitv.su", // fresher regional feed (BB Telugu 18 Dec first), list only - player gated
   "https://apnetv.com.in",
   "https://desitv.com.in",
   "https://gogoserial.org.in",
@@ -1376,15 +1298,15 @@ module.exports = async (req, res) => {
       // No probe fetch, no whole-chunk buffering: peek first bytes,
       // validate, then pipe — first byte reaches browser immediately.
       if (req.query.alt) {
-        for (const fn of [resolveViaZdk, resolveViaYouTube]) {
+        for (const fn of [resolveViaZdk]) {
           try {
             const a2 = await withDeadline(fn(epUrl2, part2), 9000);
-            if (a2 && a2.embed) { let l2=a2.video; if(/youtube/.test(l2)&&!/autoplay/.test(l2))l2+=(l2.includes("?")?"&":"?")+"autoplay=1&mute=1&playsinline=1"; else if(!/youtube/.test(l2)&&!/autoplay/.test(l2))l2+=(l2.includes("?")?"&":"?")+"autoplay=1&muted=1"; return embedPlayerHtml(res, l2); }
+            if (a2 && a2.embed) { let l2=a2.video; if(!/autoplay/.test(l2))l2+=(l2.includes("?")?"&":"?")+"autoplay=1&muted=1"; return embedPlayerHtml(res, l2); }
           } catch (_) {}
         }
       }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
-      const serverCode = /^[a-f]$/.test(req.query.server || "") ? req.query.server : null;
+      const serverCode = /^[a-df]$/.test(req.query.server || "") ? req.query.server : null;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
       if (serverCode) {
@@ -1406,10 +1328,7 @@ module.exports = async (req, res) => {
         if (alt.embed) {
           let loc = alt.video;
           const t0 = Math.floor(Number(req.query.t) || 0);
-          if (/youtube/.test(loc)) {
-            if (!/autoplay/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&mute=1&playsinline=1";
-            if (t0 > 1) loc += "&start=" + t0;
-          } else if (!/autoplay/.test(loc)) {
+          if (!/autoplay/.test(loc)) {
             loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&muted=1&auto=1&autostart=1";
           }
           return embedPlayerHtml(res, loc);
