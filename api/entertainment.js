@@ -98,6 +98,68 @@ function streamErrorHtml(res) {
   res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Video unavailable</title></head><body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center\"><div style=\"padding:24px\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div></body></html>");
 }
 
+// --- HLS relay + player (18 Dec 2026, BB20 Ep73) ---
+// MegaPlays quality decides the container: 360p/192p are MP4, but
+// 480p/720p (Bigg Boss 20 17 Nov: only 480p offered) are HLS — the
+// proxy ?t= URL serves an #EXTM3U manifest (421 TS segments, same
+// host, ?t=..&n=N), no .m3u8 in the path. The old ?stream= MP4 pipe
+// rejected the manifest text as "not ftyp" -> clean unavailable in
+// Chrome while check/resolve said playable. Direct browser playback
+// is impossible: the manifest/segment host 403s ANY request carrying
+// an Origin header (verified 18 Dec: Origin -> 403 always; no Origin
+// -> 200 from a second egress, any/no Referer, CORS *), and hls.js
+// fetch always sends Origin cross-origin. It is NOT IP-bound.
+// Fix: ?stream= serves a small hls.js player page whose manifest is
+// relayed by ?hls= below (server fetch sends no Origin, segment URLs
+// rewritten back through ?hls=). Strict host allowlist, https only,
+// tokens never stored — they ride the click-time resolve only.
+const HLS_HOSTS = /^(proxy|vod)\.megaplays\.se$|^vz-[a-z0-9-]+\.b-cdn\.net$/;
+function hlsAllowed(u) {
+  try {
+    const x = new URL(u);
+    return x.protocol === "https:" && HLS_HOSTS.test(x.hostname);
+  } catch (_) { return false; }
+}
+function rewriteManifest(text, baseUrl) {
+  const wrap = (u) => {
+    try {
+      const abs = new URL(u, baseUrl).href;
+      return hlsAllowed(abs) ? "?hls=" + encodeURIComponent(abs) : u;
+    } catch (_) { return u; }
+  };
+  return text.split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t.startsWith("#")) {
+      return line.replace(/URI="([^"]+)"/g, (m, u) => 'URI="' + wrap(u) + '"');
+    }
+    return wrap(t);
+  }).join("\n");
+}
+function hlsPlayerHtml(res, manifestUrl) {
+  cors(res);
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  const src = JSON.stringify(manifestUrl);
+  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title>"
+    + "<script src=\"https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js\"></script></head>"
+    + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
+    + "<video id=\"v\" controls autoplay playsinline style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
+    + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
+    + "<script>(function(){var src=" + src + ",v=document.getElementById('v'),tries=0;"
+    + "function fail(){v.style.display='none';document.getElementById('msg').style.display='block';}"
+    + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
+    + "if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.addEventListener('loadedmetadata',play);v.addEventListener('error',fail);}"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30});h.loadSource(src);h.attachMedia(v);"
+    + "h.on(Hls.Events.MANIFEST_PARSED,play);"
+    + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal)return;"
+    + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR&&tries<3){tries++;setTimeout(function(){h.startLoad();},1000*tries);}"
+    + "else if(d.type===Hls.ErrorTypes.MEDIA_ERROR&&tries<3){tries++;h.recoverMediaError();}"
+    + "else fail();});}"
+    + "else fail();})();</script></body></html>");
+}
+
 // Basic per-IP token bucket. Serverless caveat: buckets live in
 // this instance's memory only, so the effective limit is
 // per-warm-instance, not global — it blunts bursts/abuse from one
@@ -845,7 +907,7 @@ module.exports = async (req, res) => {
   // ?video= serves 2MB Range chunks to a playing <video> (many
   // requests per episode + seek bursts): generous scoped bucket.
   // Resolve/list/sub calls are one-per-tap: 60/min, burst 30.
-  const isVideoProxy = !!(req.query && (req.query.video || req.query.stream));
+  const isVideoProxy = !!(req.query && (req.query.video || req.query.stream || req.query.hls));
   const isCheck = !!(req.query && req.query.check);
   const isPosters = !!(req.query && req.query.posters);
   // Checks: a Latest grid (50) + show page (20+) verify in one burst;
@@ -879,6 +941,65 @@ module.exports = async (req, res) => {
     }
   }
 
+  // --- HLS relay: ?hls=<encoded manifest/segment URL> ---
+  // Server-side fetch (no Origin header) + manifest rewrite; see
+  // HLS relay note above. Allowlisted stream hosts only.
+  if (req.query.hls) {
+    let hlsUrl = req.query.hls;
+    try { hlsUrl = decodeURIComponent(hlsUrl); } catch (_) {}
+    if (!hlsAllowed(hlsUrl)) return json(res, 400, { error: "hls url host not allowed" });
+    try {
+      let up = null;
+      for (let i = 0; i < 3; i++) {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 20000);
+        try {
+          const hdrs = { "User-Agent": UA };
+          if (req.headers.range) hdrs.Range = req.headers.range;
+          up = await fetch(hlsUrl, { headers: hdrs, signal: ctrl.signal });
+        } finally { clearTimeout(t); }
+        // Upstream throws occasional flaky 502s (verified 18 Dec);
+        // retry those, never a definitive 403/404.
+        if (up.status !== 502 && up.status !== 503) break;
+        try { await up.body.cancel(); } catch (_) {}
+        up = null;
+      }
+      if (!up || (!up.ok && up.status !== 206) || !up.body) {
+        return json(res, 502, { error: "Video unavailable" });
+      }
+      const ctype = up.headers.get("content-type") || "";
+      const reader = up.body.getReader();
+      const first = await reader.read();
+      const head = first.value ? Buffer.from(first.value) : Buffer.alloc(0);
+      const isManifest = /mpegurl/i.test(ctype) || head.slice(0, 7).toString() === "#EXTM3U";
+      if (isManifest) {
+        let text = head.toString("utf8");
+        for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) text += Buffer.from(value).toString("utf8"); }
+        cors(res);
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        res.setHeader("Cache-Control", "no-store");
+        return res.end(rewriteManifest(text, hlsUrl));
+      }
+      cors(res);
+      res.statusCode = up.status === 206 ? 206 : 200;
+      res.setHeader("Content-Type", ctype || "video/mp2t");
+      const len = up.headers.get("content-length");
+      if (len) res.setHeader("Content-Length", len);
+      const cr = up.headers.get("content-range");
+      if (cr) res.setHeader("Content-Range", cr);
+      res.setHeader("Accept-Ranges", "bytes");
+      // Segments are immutable for the token's life; let the CDN
+      // absorb seeks/replays instead of re-relaying every byte.
+      res.setHeader("Cache-Control", "public, s-maxage=1800, stale-while-revalidate=600");
+      res.write(head);
+      for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) res.write(Buffer.from(value)); }
+      return res.end();
+    } catch (e) {
+      return json(res, 502, { error: "Video unavailable" });
+    }
+  }
+
   // --- Same-invocation stream: ?stream=<episode url>&part=N ---
   // vkcdn5 links are IP-bound to the resolving invocation, so resolve
   // and fetch bytes in ONE invocation per Range request.
@@ -908,7 +1029,8 @@ module.exports = async (req, res) => {
           alt = await withDeadline(resolveFallbacks(epUrl2, part2), 15000);
           RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
-        if (/\.m3u8/.test(alt.video) || alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        if (alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        if (/\.m3u8/.test(alt.video)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video)); }
         const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
         if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
@@ -916,6 +1038,13 @@ module.exports = async (req, res) => {
         const head = first.value ? Buffer.from(first.value) : Buffer.alloc(0);
         const crm2 = (up2.headers.get("content-range") || "").match(/bytes (\d+)-/);
         if (crm2) start2 = Number(crm2[1]);
+        // HLS manifest behind a token URL (MegaPlays 480p/720p):
+        // serve the hls.js player page relaying via ?hls= instead
+        // of rejecting the manifest text as not-MP4 (BB20 Ep73).
+        if (head.slice(0, 7).toString() === "#EXTM3U" || /mpegurl/i.test(up2.headers.get("content-type") || "")) {
+          try { await reader.cancel(); } catch (_) {}
+          return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video));
+        }
         const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
         if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
