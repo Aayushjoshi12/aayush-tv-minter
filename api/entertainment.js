@@ -187,6 +187,9 @@ async function fetchRelayBuffered(url, headers) {
       const buf = Buffer.from(await up.arrayBuffer());
       const len = Number(up.headers.get("content-length") || 0);
       if (len && buf.length !== len) continue; // truncated: retry
+      if (buf.length < 188) continue; // 1-byte/error bodies seen live
+      const isM3u = buf.slice(0, 7).toString() === "#EXTM3U";
+      if (!isM3u && buf[0] !== 0x47) continue; // TS sync byte
       if (!buf.length) continue;
       return { up, buf };
     } catch (_) { /* truncated/aborted body: retry */ }
@@ -1139,16 +1142,12 @@ module.exports = async (req, res) => {
     try {
       const hdrs = { "User-Agent": UA };
       if (req.headers.range) hdrs.Range = req.headers.range;
-      // Pipe segments (first byte fast; player retry/skip covers
-      // truncation) — full buffering added seconds per segment and
-      // Ep73 stalled at ~11s. Manifests stay buffered+rewritten.
-      const up = await fetchUpstreamParallel(hlsUrl, hdrs);
-      if (!up || (!up.ok && up.status !== 206) || !up.body) {
-        return json(res, 502, { error: "Video unavailable" });
-      }
+      const got = await fetchRelayBuffered(hlsUrl, hdrs);
+      if (!got) return json(res, 502, { error: "Video unavailable" });
+      const { up, buf } = got;
       const ctype = up.headers.get("content-type") || "";
-      if (/mpegurl/i.test(ctype)) {
-        const buf = Buffer.from(await up.arrayBuffer());
+      const isManifest = /mpegurl/i.test(ctype) || buf.slice(0, 7).toString() === "#EXTM3U";
+      if (isManifest) {
         cors(res);
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
@@ -1158,19 +1157,12 @@ module.exports = async (req, res) => {
       cors(res);
       res.statusCode = up.status === 206 ? 206 : 200;
       res.setHeader("Content-Type", ctype || "video/mp2t");
-      const cl = up.headers.get("content-length");
-      if (cl) res.setHeader("Content-Length", cl);
+      res.setHeader("Content-Length", String(buf.length));
       const cr = up.headers.get("content-range");
       if (cr) res.setHeader("Content-Range", cr);
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Cache-Control", "public, s-maxage=1800, stale-while-revalidate=600");
-      const reader = up.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) res.write(Buffer.from(value));
-      }
-      return res.end();
+      return res.end(buf);
     } catch (e) {
       return json(res, 502, { error: "Video unavailable" });
     }
