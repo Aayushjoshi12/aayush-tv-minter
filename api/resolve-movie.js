@@ -2187,7 +2187,7 @@ async function hubDirectRace(filePages, deadline, greens) {
   const firstUntil = Math.min(deadline, Date.now() + 12000);
   const hit = await Promise.race([
     race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
-    ...azure(need),
+    ...azure(3),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
