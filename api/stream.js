@@ -65,7 +65,12 @@ export default async function handler(req, res) {
   if (req.query.ytlive) {
     // kantipurtvhd verified official 18 Dec 2026: vanity
     // @KantipurTVHD, channel "Kantipur TV HD", ekantipur links.
-    const HANDLES = { ap1hdtelevision:1, himalayatvnepal:1, nepaltelevision:1, primetelevisionhd:1, imagetvchannel:1, avenueskhabar:1, mountaintvofficial:1, kantipurtvhd:1 };
+    // 19 Dec 2026: +10 official Nepali handles (News24,
+    // Sagarmatha, Janata, NTV News/Plus, Galaxy 4K, Kantipur
+    // Max, Yoho, Business Plus, Global), oEmbed-author verified
+    // on their own videos; programme-live only, none live at
+    // the 00:55 NPT probe. Author check below still applies.
+    const HANDLES = { ap1hdtelevision:1, himalayatvnepal:1, nepaltelevision:1, primetelevisionhd:1, imagetvchannel:1, avenueskhabar:1, mountaintvofficial:1, kantipurtvhd:1, news24tvchannel:1, sagarmathatvnepal:1, janatatelevisionn:1, ntvnewsnepal:1, ntvplusnepal:1, galaxy4k:1, kantipurmaxhd:1, yohotv:1, businessplustelevision3224:1, globaltvhd:1 };
     const h = String(req.query.ytlive).toLowerCase();
     if (!HANDLES[h]) return res.status(400).json({ error: "Unknown handle" });
     res.setHeader("Cache-Control", "no-store");
