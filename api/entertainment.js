@@ -120,11 +120,11 @@ function hlsAllowed(u) {
     return x.protocol === "https:" && HLS_HOSTS.test(x.hostname);
   } catch (_) { return false; }
 }
-function rewriteManifest(text, baseUrl) {
+function rewriteManifest(text, baseUrl, prefix) {
   const wrap = (u) => {
     try {
       const abs = new URL(u, baseUrl).href;
-      return hlsAllowed(abs) ? "?hls=" + encodeURIComponent(abs) : u;
+      return hlsAllowed(abs) ? (prefix || "") + "?hls=" + encodeURIComponent(abs) : u;
     } catch (_) { return u; }
   };
   return text.split(/\r?\n/).map((line) => {
@@ -136,18 +136,51 @@ function rewriteManifest(text, baseUrl) {
     return wrap(t);
   }).join("\n");
 }
-function hlsPlayerHtml(res, manifestUrl) {
+// Parallel attempts, first success wins: from Vercel egress the
+// MegaPlays proxy 502s far more often than from a home IP and a
+// sequential retry round took 8-30s live (18 Dec); 4-wide rounds
+// cut both latency and failure rate. Losers are cancelled.
+async function fetchUpstreamParallel(url, headers) {
+  for (let round = 0; round < 3; round++) {
+    const attempts = [];
+    for (let i = 0; i < 4; i++) {
+      attempts.push((async () => {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const up = await fetch(url, { headers, signal: ctrl.signal });
+          if (up.status === 502 || up.status === 503) {
+            try { await up.body.cancel(); } catch (_) {}
+            throw new Error("upstream " + up.status);
+          }
+          return up;
+        } finally { clearTimeout(t); }
+      })());
+    }
+    try {
+      const winner = await Promise.any(attempts);
+      for (const a of attempts) {
+        a.then((up) => { if (up !== winner) { try { up.body.cancel(); } catch (_) {} } }, () => {});
+      }
+      return winner;
+    } catch (_) { /* next round */ }
+  }
+  return null;
+}
+function hlsPlayerHtml(res, manifestUrl, embeddedManifest) {
   cors(res);
   res.statusCode = 200;
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   const src = JSON.stringify(manifestUrl);
+  const embedded = embeddedManifest ? JSON.stringify(embeddedManifest) : "null";
   res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title>"
     + "<script src=\"https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js\"></script></head>"
     + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
     + "<video id=\"v\" controls autoplay playsinline style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
     + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
-    + "<script>(function(){var src=" + src + ",v=document.getElementById('v'),tries=0;"
+    + "<script>(function(){var src=" + src + ",emb=" + embedded + ",v=document.getElementById('v'),tries=0;"
+    + "if(emb){try{src=URL.createObjectURL(new Blob([emb],{type:'application/vnd.apple.mpegurl'}));}catch(e){}}"
     + "function fail(){v.style.display='none';document.getElementById('msg').style.display='block';}"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.addEventListener('loadedmetadata',play);v.addEventListener('error',fail);}"
@@ -949,25 +982,9 @@ module.exports = async (req, res) => {
     try { hlsUrl = decodeURIComponent(hlsUrl); } catch (_) {}
     if (!hlsAllowed(hlsUrl)) return json(res, 400, { error: "hls url host not allowed" });
     try {
-      let up = null;
-      // Upstream 502s ~50% of manifest/segment fetches (measured
-      // 18 Dec: 5/10 manifest, 6/10 segment), so retry deep:
-      // 8 tries leaves <1% failure, hls.js retries on top.
-      for (let i = 0; i < 8; i++) {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 8000);
-        try {
-          const hdrs = { "User-Agent": UA };
-          if (req.headers.range) hdrs.Range = req.headers.range;
-          up = await fetch(hlsUrl, { headers: hdrs, signal: ctrl.signal });
-        } finally { clearTimeout(t); }
-        // Upstream throws occasional flaky 502s (verified 18 Dec);
-        // retry those, never a definitive 403/404.
-        if (up.status !== 502 && up.status !== 503) break;
-        try { await up.body.cancel(); } catch (_) {}
-        up = null;
-        await new Promise((r) => setTimeout(r, 200 * (i + 1)));
-      }
+      const hdrs = { "User-Agent": UA };
+      if (req.headers.range) hdrs.Range = req.headers.range;
+      const up = await fetchUpstreamParallel(hlsUrl, hdrs);
       if (!up || (!up.ok && up.status !== 206) || !up.body) {
         return json(res, 502, { error: "Video unavailable" });
       }
@@ -1051,8 +1068,15 @@ module.exports = async (req, res) => {
         // serve the hls.js player page relaying via ?hls= instead
         // of rejecting the manifest text as not-MP4 (BB20 Ep73).
         if (head.slice(0, 7).toString() === "#EXTM3U" || /mpegurl/i.test(up2.headers.get("content-type") || "")) {
-          try { await reader.cancel(); } catch (_) {}
-          return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video));
+          // Embed the manifest just fetched (segments rewritten to
+          // absolute relay URLs) so hls.js need not re-fetch it
+          // through the flaky upstream a second time.
+          let mtext = head.toString("utf8");
+          for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) mtext += Buffer.from(value).toString("utf8"); }
+          const host = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+          const prefix = /^[a-z0-9.-]+$/i.test(host) ? "https://" + host + "/api/entertainment" : "";
+          return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video),
+            prefix ? rewriteManifest(mtext, alt.video, prefix) : null);
         }
         const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
         if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
