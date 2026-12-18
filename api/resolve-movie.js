@@ -2036,7 +2036,7 @@ async function probeDirect(url) {
   for (const headers of headerSets) {
     let ok = false;
     try {
-      const r = await fetchGuarded(encodeURI(u.href), { headers }, 12000, 8192);
+      const r = await fetchGuarded(encodeURI(u.href), { headers }, 8000, 8192);
       const ct = String(r.headers.get("content-type") || "");
       const cl = parseInt(r.headers.get("content-length") || "0", 10);
       const media = !/text\/html|application\/json/i.test(ct);
@@ -2108,12 +2108,16 @@ async function hubDirect(filePage, deadline) {
   // many are quota-dead (403) and windows flip, so run wide
   // parallel rounds until the deadline and take the first
   // candidate that Range-probes live. NEVER return unprobed.
+  let genCache = null;
   const attempt = async () => {
-    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
-    if (!pr.ok) return null;
-    const html = await pr.text();
-    const gen = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
-    if (!gen) return null;
+    if (!genCache) {
+      const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
+      if (!pr.ok) return null;
+      const html = await pr.text();
+      genCache = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1] || null;
+      if (!genCache) return null;
+    }
+    const gen = genCache;
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
       { "User-Agent": UA, Referer: u.href }, 15000);
     if (!gr.ok) return null;
@@ -2124,7 +2128,7 @@ async function hubDirect(filePage, deadline) {
   };
   while (Date.now() < until) {
     const got = await Promise.all(
-      Array.from({ length: 16 }, () => attempt().catch(() => null)));
+      Array.from({ length: 24 }, () => attempt().catch(() => null)));
     const hit = got.find(Boolean);
     if (hit) return hit;
   }
@@ -2134,7 +2138,29 @@ async function hubDirect(filePage, deadline) {
 // in parallel; first verified-live direct wins. Phases keep
 // quality preference: first group gets the first window, the
 // rest only if that group is quota-dead everywhere.
-async function hubDirectRace(filePages, deadline) {
+const AZURE_RESOLVER =
+  "https://aayush-tv-movies-geesc6d8g6fchvfk.koreacentral-01.azurewebsites.net/api/resolve-movie";
+// Second egress (Azure Korea): its resolver generates from a
+// different IP pool where quota windows differ. Its redirect
+// is only accepted after OUR probe verifies it live.
+async function azureDirect(green, deadline) {
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetchGuarded(
+        AZURE_RESOLVER + "?green=" + encodeURIComponent(green),
+        { headers: { "User-Agent": UA }, redirect: "manual" },
+        Math.max(5000, Math.min(55000, deadline - Date.now())), 65536);
+      const loc = r.headers.get("location");
+      await r.cancel().catch(() => {});
+      if (loc) {
+        const cand = directCandidate(loc);
+        if (cand && await probeDirect(cand)) return cand;
+      }
+    } catch {}
+  }
+  return null;
+}
+async function hubDirectRace(filePages, deadline, greens) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
   const race = async (group, until) => {
@@ -2146,10 +2172,24 @@ async function hubDirectRace(filePages, deadline) {
         Math.max(0, until - Date.now()))),
     ]);
   };
-  const firstUntil = Math.min(deadline, Date.now() + 28000);
-  const hit = await race(pages.slice(0, 3), firstUntil);
+  const azure = (greens || []).slice(0, 2).map((g) =>
+    azureDirect(g, deadline).catch(() => null)
+      .then((v) => v || new Promise(() => {})));
+  const firstUntil = Math.min(deadline, Date.now() + 30000);
+  const hit = await Promise.race([
+    race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
+    ...azure,
+    new Promise((r) => setTimeout(() => r(null),
+      Math.max(0, firstUntil - Date.now()))),
+  ]);
   if (hit) return hit;
-  return race(pages.slice(3).length ? pages.slice(3) : pages, deadline);
+  return Promise.race([
+    race(pages.slice(3).length ? pages.slice(3) : pages, deadline)
+      .then((v) => v || new Promise(() => {})),
+    ...azure,
+    new Promise((r) => setTimeout(() => r(null),
+      Math.max(0, deadline - Date.now()))),
+  ]);
 }
 // Parse a 4KHDHub title page into download blocks: file-title,
 // quality, size, season/episode from the filename, green links
@@ -3856,6 +3896,7 @@ export default async function handler(req, res) {
     if (q.green || q.file) {
       const deadline = Date.now() + 52000;
       let filePages = [];
+      let greenList = [];
       if (q.green) {
         const greens = String(q.green).split("|").slice(0, 6)
           .map((g) => parsePublicUrl(g.trim(), true))
@@ -3863,6 +3904,7 @@ export default async function handler(req, res) {
         if (!greens.length) {
           return res.status(400).json({ error: "Bad download link" });
         }
+        greenList = greens.map((g) => g.href);
         filePages = (await Promise.all(greens.map((g) =>
           hubFilePage(g.href).catch(() => null)))).filter(Boolean);
       } else {
@@ -3875,7 +3917,7 @@ export default async function handler(req, res) {
       // Only a Range-probe-verified live file is redirected to;
       // quota-dead candidates are never handed to the browser.
       const direct = filePages.length
-        ? await hubDirectRace(filePages, deadline).catch(() => null) : null;
+        ? await hubDirectRace(filePages, deadline, greenList).catch(() => null) : null;
       if (!direct) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(502).send(
