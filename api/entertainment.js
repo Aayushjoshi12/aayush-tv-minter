@@ -151,7 +151,7 @@ function hlsPlayerHtml(res, manifestUrl) {
     + "function fail(){v.style.display='none';document.getElementById('msg').style.display='block';}"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.addEventListener('loadedmetadata',play);v.addEventListener('error',fail);}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:8,fragLoadingRetryDelay:500,levelLoadingRetryDelay:500,manifestLoadingRetryDelay:500});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal)return;"
     + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR&&tries<3){tries++;setTimeout(function(){h.startLoad();},1000*tries);}"
@@ -950,7 +950,10 @@ module.exports = async (req, res) => {
     if (!hlsAllowed(hlsUrl)) return json(res, 400, { error: "hls url host not allowed" });
     try {
       let up = null;
-      for (let i = 0; i < 3; i++) {
+      // Upstream 502s ~50% of manifest/segment fetches (measured
+      // 18 Dec: 5/10 manifest, 6/10 segment), so retry deep:
+      // 8 tries leaves <1% failure, hls.js retries on top.
+      for (let i = 0; i < 8; i++) {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 20000);
         try {
@@ -963,6 +966,7 @@ module.exports = async (req, res) => {
         if (up.status !== 502 && up.status !== 503) break;
         try { await up.body.cancel(); } catch (_) {}
         up = null;
+        await new Promise((r) => setTimeout(r, 200 * (i + 1)));
       }
       if (!up || (!up.ok && up.status !== 206) || !up.body) {
         return json(res, 502, { error: "Video unavailable" });
@@ -1031,7 +1035,12 @@ module.exports = async (req, res) => {
         }
         if (alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
         if (/\.m3u8/.test(alt.video)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video)); }
-        const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
+        let up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
+        for (let i = 0; i < 4 && (up2.status === 502 || up2.status === 503); i++) {
+          try { await up2.body.cancel(); } catch (_) {}
+          await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+          up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
+        }
         if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
         const first = await reader.read();
