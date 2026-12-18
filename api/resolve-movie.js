@@ -2018,7 +2018,7 @@ async function hubFilePage(greenUrl) {
 // live 200/206 file, then 302 the browser straight to it — no
 // mediator page, no gambling ads. HubDrive: POST /ajax.php?
 // ajax=download id=<file id> -> {code:"200", file:<direct>}.
-async function probeDirect(url) {
+async function probeDirect(url, need) {
   // Verify LIVE before redirect. Workers load-balance Drive
   // accounts per request, so one 206 can flip to quota-403 on
   // the very next hit (measured). Require THREE consecutive
@@ -2033,7 +2033,7 @@ async function probeDirect(url) {
     { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
     { "User-Agent": UA, Range: "bytes=1048576-1049599", Accept: "*/*" },
   ];
-  for (const headers of headerSets) {
+  for (const headers of headerSets.slice(0, need || 3)) {
     let ok = false;
     try {
       const r = await fetchGuarded(encodeURI(u.href), { headers }, 8000, 8192);
@@ -2076,7 +2076,7 @@ function directCandidates(html) {
     : /workers\.dev/i.test(c) ? 2 : 1;
   return out.sort((a, b) => rank(a) - rank(b));
 }
-async function hubDirect(filePage, deadline) {
+async function hubDirect(filePage, deadline, need) {
   const u = parsePublicUrl(filePage, true);
   if (!u) return null;
   const until = deadline || Date.now() + 45000;
@@ -2094,7 +2094,7 @@ async function hubDirect(filePage, deadline) {
           const cands = j && String(j.code) === "200" && j.file
             ? [directCandidate(j.file)].filter(Boolean) : [];
           for (const cand of cands)
-            if (await probeDirect(cand)) return cand;
+            if (await probeDirect(cand, need)) return cand;
         } catch {}
         return null;
       }));
@@ -2123,7 +2123,7 @@ async function hubDirect(filePage, deadline) {
     if (!gr.ok) return null;
     const cands = directCandidates(await gr.text());
     for (const cand of cands)
-      if (await probeDirect(cand)) return cand;
+      if (await probeDirect(cand, need)) return cand;
     return null;
   };
   while (Date.now() < until) {
@@ -2143,7 +2143,7 @@ const AZURE_RESOLVER =
 // Second egress (Azure Korea): its resolver generates from a
 // different IP pool where quota windows differ. Its redirect
 // is only accepted after OUR probe verifies it live.
-async function azureDirect(green, deadline) {
+async function azureDirect(green, deadline, need) {
   while (Date.now() < deadline) {
     try {
       const r = await fetchGuarded(
@@ -2154,7 +2154,7 @@ async function azureDirect(green, deadline) {
       await r.cancel().catch(() => {});
       if (loc) {
         const cand = directCandidate(loc);
-        if (cand && await probeDirect(cand)) return cand;
+        if (cand && await probeDirect(cand, need)) return cand;
       }
     } catch {}
   }
@@ -2163,30 +2163,41 @@ async function azureDirect(green, deadline) {
 async function hubDirectRace(filePages, deadline, greens) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
-  const race = async (group, until) => {
+  const race = async (group, until, need) => {
     if (!group.length || Date.now() >= until) return null;
     return Promise.race([
-      ...group.map((fp) => hubDirect(fp, until).catch(() => null)
+      ...group.map((fp) => hubDirect(fp, until, need).catch(() => null)
         .then((v) => v || new Promise(() => {}))),
       new Promise((r) => setTimeout(() => r(null),
         Math.max(0, until - Date.now()))),
     ]);
   };
-  const azure = (greens || []).slice(0, 2).map((g) =>
-    azureDirect(g, deadline).catch(() => null)
+  const azure = (need) => (greens || []).slice(0, 2).map((g) =>
+    azureDirect(g, deadline, need).catch(() => null)
       .then((v) => v || new Promise(() => {})));
   const firstUntil = Math.min(deadline, Date.now() + 30000);
   const hit = await Promise.race([
     race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
-    ...azure,
+    ...azure(3),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
   if (hit) return hit;
-  return Promise.race([
-    race(pages.slice(3).length ? pages.slice(3) : pages, deadline)
+  const hit2 = await Promise.race([
+    race(pages, Math.min(deadline, Date.now() + 12000), 3)
       .then((v) => v || new Promise(() => {})),
-    ...azure,
+    ...azure(3),
+    new Promise((r) => setTimeout(() => r(null), 12000)),
+  ]);
+  if (hit2) return hit2;
+  // Last tier: single-probe-verified candidate (still never
+  // unprobed) — Vercel egress flips quota far more than a
+  // residential browser, so a 1x206 candidate usually plays
+  // for the user even when 3x-stable is unreachable here.
+  return Promise.race([
+    race(pages, deadline, 1)
+      .then((v) => v || new Promise(() => {})),
+    ...azure(1),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, deadline - Date.now()))),
   ]);
