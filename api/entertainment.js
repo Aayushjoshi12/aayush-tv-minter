@@ -483,6 +483,124 @@ async function resolveViaVkspeed(epUrl, part) {
   };
 }
 
+// --- ApneTV-network fallback: another Desi-Tashan-like source ---
+// (18 Dec 2026, user: "find another like sedi tashan")
+// apnetv.com.in, gogoserial.org.in and desitashan.com.in run the
+// same catalogue platform as Desi Tashan (feed.xml, /category/<show>/,
+// /search.php?s=, hex-guid episode URLs, updated same-evening) but
+// with NO Turnstile gate and a MegaPlays player instead of Freezod.
+// Verified live 18 Dec 2026: latest feed carries 18 Dec episodes;
+// Mann Sundar 17 Dec and Anupama 18 Dec resolve to playable MP4
+// (720p for Anupama, 360p for Mann Sundar — quality varies by show).
+// Catalogue depth is recent weeks only, so this is redundancy for
+// just-aired episodes YoDesi/SerialHub lag on, not an archive.
+// Rev-eng: episode page -> hindi.megaplays.se/embed.php?slug=
+// <show>-<ordinal-date>-full-episode&part=N (slug is predictable,
+// incl. doubled-vowel variants like anupamaa) -> var RT -> proxy
+// qualities -> direct MP4, same chain as YoDesi. Resolver tries the
+// direct slug first (one fetch), then each host's category/search
+// catalogue with strict show+date link match, hosts in failover
+// order so one domain dying does not break the source.
+const APNE_HOSTS = [
+  "https://apnetv.com.in",
+  "https://gogoserial.org.in",
+  "https://desitashan.com.in",
+];
+async function megaPlaysResolve(slug, part, referer, definitiveNoRt) {
+  const embedUrl =
+    "https://hindi.megaplays.se/embed.php?slug=" + slug +
+    "&part=" + part + "&ap=1";
+  const embPage = await fetchText(embedUrl, { Referer: referer }, 5000);
+  const rt = (embPage.match(/var RT = "([^"]+)"/) || [])[1];
+  if (!rt) throw missError("ApneTV: no RT token in embed page", !definitiveNoRt);
+  const q = await fetchJson(
+    MEGAPLAYS_PROXY + "/?action=qualities&rt=" + encodeURIComponent(rt),
+    { Referer: embedUrl },
+    TIMEOUT_MS
+  );
+  if (!q || q.status !== "ok" || !q.qualities) {
+    throw missError("ApneTV: qualities endpoint refused", true);
+  }
+  const labels = Object.keys(q.qualities).sort(
+    (a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0)
+  );
+  const label = labels[0];
+  const token = q.qualities[label];
+  if (!token) throw missError("ApneTV: no quality token from proxy", true);
+  const video = MEGAPLAYS_PROXY + "/?t=" + encodeURIComponent(token);
+  return {
+    video,
+    playUrl: video,
+    quality: /^\d+p$/.test(label) ? label : "720p",
+  };
+}
+async function resolveViaApneTV(epUrl, part) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
+  );
+  if (!m) throw new Error("ApneTV: cannot parse show/date from episode URL");
+  const showSlug = m[1];
+  const dateSlug = m[2].toLowerCase();
+  let inconclusive = false;
+  // Slug variants: aliases plus doubled trailing vowel (anupama ->
+  // anupamaa on this network's player slugs, verified 18 Dec 2026).
+  const variants = slugVariants(showSlug);
+  for (const v of [...variants]) {
+    if (/[aeiou]$/.test(v)) variants.push(v + v.slice(-1));
+  }
+  // 1) Direct predictable player slug — fastest, no catalogue fetch.
+  for (const variant of variants) {
+    const slug = variant + "-" + dateSlug + "-full-episode";
+    try {
+      const r = await megaPlaysResolve(slug, part, APNE_HOSTS[0] + "/", true);
+      return {
+        title: "", subtitles: [], parts: [part], part,
+        source: "apnetv", ...r,
+      };
+    } catch (e) { if (e && e.inconclusive) inconclusive = true; }
+  }
+  // 2) Catalogue on each host in failover order: category page,
+  // then search; link must carry show slug AND exact date.
+  for (const host of APNE_HOSTS) {
+    let epPageUrl = null;
+    let hostCleanAbsent = false;
+    for (const variant of slugVariants(showSlug)) {
+      const linkRe = new RegExp(
+        'href="(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'
+      );
+      const q = encodeURIComponent(variant.replace(/-/g, " "));
+      for (const u of [host + "/category/" + variant + "/",
+                       host + "/search.php?s=" + q]) {
+        try {
+          const html = await fetchText(u, {}, 4000);
+          const lm = html.match(linkRe);
+          if (lm) { epPageUrl = host + lm[1].replace(/&amp;/g, "&"); break; }
+        } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
+      }
+      if (epPageUrl) break;
+    }
+    // All three hosts share one catalogue: a clean absence on the
+    // first reachable host is definitive — crawling the mirrors
+    // only delays the negative past the check deadline.
+    if (!epPageUrl && !inconclusive) break;
+    if (!epPageUrl) continue;
+    try {
+      const page = await fetchText(epPageUrl, {}, 4000);
+      const embeds = {};
+      for (const em of page.matchAll(
+        /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)(?:&amp;|&)part=(\d+)/g
+      )) embeds[Number(em[2])] = em[1];
+      const parts = Object.keys(embeds).map(Number).sort((a, b) => a - b);
+      if (!parts.length) { inconclusive = true; continue; }
+      const usePart = embeds[part] ? part : parts[0];
+      const r = await megaPlaysResolve(embeds[usePart], usePart, epPageUrl);
+      const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
+      return { title, subtitles: [], parts, part: usePart, source: "apnetv", ...r };
+    } catch (e) { inconclusive = true; }
+  }
+  throw missError("ApneTV: episode not found", inconclusive);
+}
+
 // --- Official YouTube full-episode fallback (18 Dec 2026) ---
 // Older episodes vanish from every desi backup (Ganesh Kartikeya
 // 4 Apr 2026, the finale: SerialHub/YoDesi/Vkspeed all absent,
@@ -609,7 +727,13 @@ async function resolveFallbacks(epUrl, part) {
   const attempts = [
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
-    new Promise((res) => setTimeout(res, 700)).then(() =>
+    // ApneTV-network (another Desi-Tashan-like catalogue, no gate)
+    // joins at 900ms: redundancy for just-aired episodes the 720p
+    // sources lag on; quality varies 360-720p by show.
+    new Promise((res) => setTimeout(res, 900)).then(() =>
+      resolveViaApneTV(epUrl, part)
+    ),
+    new Promise((res) => setTimeout(res, 1600)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
     // Official-channel YouTube full episode joins last (18 Dec
