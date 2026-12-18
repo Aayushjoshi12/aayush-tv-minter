@@ -3806,7 +3806,10 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         const ew = coreWords(e.league || e.home).filter((w) => !/^20\d\d$/.test(w));
         return ew.length >= 2 && ew.every((w) => leagueWords.some((v) => wordMatch(w, v)));
       });
-      const phKeys = new Set(ph.map((e) => norm(e.home) + "|" + e.startTs));
+      // Duplicate placeholder rows for one event (ILT20 / ILT T20,
+      // starts 26s apart) are one fit, not ambiguity.
+      const phKeys = new Set(ph.map((e) =>
+        coreWords(e.league || e.home).filter((w) => !/^20\d\d$/.test(w)).join(" ")));
       if (phKeys.size === 1) hits.push(...ph);
     }
     const qChs = motorsportChannelSources(
