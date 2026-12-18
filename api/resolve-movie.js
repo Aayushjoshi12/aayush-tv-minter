@@ -2161,19 +2161,19 @@ async function hubCandidate(filePage) {
       const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
         { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
           "Content-Type": "application/x-www-form-urlencoded" },
-          body: "id=" + encodeURIComponent(id) }, 10000, 65536);
+          body: "id=" + encodeURIComponent(id) }, 6000, 65536);
       const j = await r.json().catch(() => null);
       return j && String(j.code) === "200" && j.file
         ? [directCandidate(j.file)].filter(Boolean) : [];
     }
     if (!/^hubcloud\./i.test(u.hostname)) return [];
-    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 10000);
+    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 7000);
     if (!pr.ok) return [];
     const gen = ((await pr.text()).match(
       /href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
     if (!gen) return [];
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
-      { "User-Agent": UA, Referer: u.href }, 12000);
+      { "User-Agent": UA, Referer: u.href }, 9000);
     if (!gr.ok) return [];
     return directCandidates(await gr.text());
   } catch { return []; }
@@ -2181,15 +2181,23 @@ async function hubCandidate(filePage) {
 async function hubCandidates(filePages, want, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   const out = [];
-  while (out.length < want && Date.now() < deadline) {
-    const batch = [];
-    for (let i = 0; i < 12; i++) batch.push(pages[i % pages.length]);
-    const got = await Promise.all(batch.map((fp) =>
-      hubCandidate(fp).catch(() => [])));
-    for (const list of got) for (const c of list)
-      if (c && !out.includes(c)) out.push(c);
-    if (!got.some((l) => l.length)) break;
-  }
+  // Early return: resolve as soon as enough candidates land
+  // instead of waiting for the slowest generate in the batch.
+  await new Promise((resolve) => {
+    let left = 0;
+    const timer = setTimeout(resolve,
+      Math.max(0, deadline - Date.now()));
+    const done = () => { clearTimeout(timer); resolve(); };
+    for (let i = 0; i < 18; i++) {
+      left++;
+      hubCandidate(pages[i % pages.length]).catch(() => [])
+        .then((list) => {
+          for (const c of list)
+            if (c && !out.includes(c)) out.push(c);
+          if (out.length >= want || --left === 0) done();
+        });
+    }
+  });
   return out.slice(0, want);
 }
 // Race several file pages (primary + alternate source/quality)
@@ -3988,7 +3996,7 @@ export default async function handler(req, res) {
       // live file. Non-browser callers keep the probed 302 race.
       if (q.json) {
         const cands = filePages.length
-          ? await hubCandidates(filePages, 10, Date.now() + 25000)
+          ? await hubCandidates(filePages, 6, Date.now() + 15000)
               .catch(() => []) : [];
         return res.status(200).json({ ok: !!cands.length, candidates: cands });
       }
