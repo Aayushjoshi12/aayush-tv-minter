@@ -3046,21 +3046,11 @@ function dropChannelFeeds(sources) {
 }
 
 function hideAdServer(sources) {
-  if (sources.some((s) => DIRECT_KINDS[s.kind] || isDirectPlayerEmbed(s))) {
-    const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
-    if (kept.length) return kept;
-  }
-  // Server ad-block (8 Dec 2026, user: minimise ads server-side):
-  // Daddy/dembed carries overlay ads (Attention/Reward/18+) that
-  // no server proxy can strip (verification is domain-locked to
-  // their site). So whenever ANY alternative source exists, drop
-  // Daddy servers entirely; only-source Daddy stays (picture
-  // beats no match, sandbox still blocks ad tabs).
-  if (sources.length > 1 && sources.some((s) => !isDaddy(s))) {
-    const kept = sources.filter((s) => !isDaddy(s) || s._keepAdServer);
-    if (kept.length) return kept;
-  }
-  return sources;
+  // Captcha embed removed (18 Dec 2026): the Daddy-family iframe
+  // (dlhd/thedaddy/dembed) shows a robot/Turnstile check instead of
+  // playing, incl. only-source matches and the old Sky F1 keep.
+  // Matches with no other source correctly disappear from the list.
+  return sources.filter((s) => !isDaddy(s));
 }
 
 // Same-feed dedupe (6 Dec 2026): a ppv embed and its taifood
