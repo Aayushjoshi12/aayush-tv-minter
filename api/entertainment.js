@@ -145,8 +145,8 @@ async function fetchUpstreamParallel(url, headers) {
   // a segment relay round exhausted and hls.js gave up. Wider
   // rounds + more of them, bounded by a ~24s budget so the
   // function (maxDuration 30) answers before Vercel kills it.
-  const deadline = Date.now() + 24000;
-  for (let round = 0; round < 8 && Date.now() < deadline; round++) {
+  const deadline = Date.now() + 45000;
+  for (let round = 0; round < 12 && Date.now() < deadline; round++) {
     const attempts = [];
     for (let i = 0; i < 3; i++) {
       attempts.push((async () => {
@@ -220,7 +220,7 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest) {
     + "v.addEventListener('timeupdate',function(){if(v.currentTime>0.5)started=true;});"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){var nt=0;v.src=src;v.addEventListener('loadedmetadata',play);"
     + "v.addEventListener('error',function(){if(nt>=60){fail();return;}nt++;note.style.display='block';var t=v.currentTime;setTimeout(function(){v.src=src;v.load();v.addEventListener('loadedmetadata',function once(){v.removeEventListener('loadedmetadata',once);try{v.currentTime=t;}catch(e){}play();});},Math.min(5000,500*nt));});}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:90,maxMaxBufferLength:300,maxBufferSize:120*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:12,levelLoadingMaxRetry:12,fragLoadingMaxRetry:12,fragLoadingRetryDelay:1000,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:60000,levelLoadingTimeOut:60000,fragLoadingTimeOut:60000});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:90,maxMaxBufferLength:300,maxBufferSize:120*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:12,levelLoadingMaxRetry:12,fragLoadingMaxRetry:12,fragLoadingRetryDelay:1000,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:90000,levelLoadingTimeOut:90000,fragLoadingTimeOut:90000});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.FRAG_LOADED,function(){tries=0;note.style.display='none';});"
     + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal||dead)return;"
