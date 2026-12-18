@@ -926,11 +926,17 @@ function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
   const now = Math.floor(Date.now() / 1000);
   // Long sports outlive the 3h default slot (ILT20 cricket was
-  // dropped at 3h21 while still live, 18 Dec 2026): mirror the
-  // client caps — cricket 6h, tennis/golf 8h, baseball 5h.
+  // dropped at 3h21 while still live, 18 Dec 2026), but a flat
+  // 6h cricket cap kept the finished T20 listed live on its
+  // channel replay. Mirror the streams.html format caps:
+  // Test 9h, T20 4h, other cricket 6h, tennis/golf 8h,
+  // baseball 5h. The hint must carry league + sport or the
+  // format word (T20) is invisible — callers pass both.
   const hint = String(sportHint || "");
   const slot = /tennis|golf/i.test(hint) ? 8 * 3600
-    : /cricket/i.test(hint) ? 6 * 3600
+    : /cricket|big bash|one[- ]day|\bodi\b|t20|twenty20/i.test(hint)
+      ? (/\btest\b|trans[- ]tasman|ashes/i.test(hint) ? 9 * 3600
+        : /t20|big bash|twenty20/i.test(hint) ? 4 * 3600 : 6 * 3600)
     : /baseball|mlb/i.test(hint) ? 5 * 3600 : 3 * 3600;
   let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + slot;
   const cap = liveCapSec(sportHint);
@@ -2504,10 +2510,10 @@ async function collectBintv() {
     if (st === "ended" || st === "finished" || st === "ft") continue;
     let status = null;
     if (st === "live") {
-      if (startTs && !statusFor(startTs, null, ev.Category)) continue;
+      if (startTs && !statusFor(startTs, null, (ev.Category || "") + " " + (info.eventName || ""))) continue;
       status = "live";
     } else if (startTs) {
-      status = statusFor(startTs, null, ev.Category);
+      status = statusFor(startTs, null, (ev.Category || "") + " " + (info.eventName || ""));
       if (!status) continue;
     } else {
       continue;
@@ -3422,7 +3428,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     // Tottenham) just because the rebuild has not landed yet.
     // Parallel, 1.5s race, fail-open keep on timeout/outage.
     const matches = (await Promise.all(data.matches.map(async (m) => {
-      let status = finalStatus(m.status, m.startTs, m.sources, m.sport || m.league);
+      let status = finalStatus(m.status, m.startTs, m.sources, (m.sport || "") + " " + (m.league || ""));
       if (status === "live" && ageSec >= 5) {
         const v = await Promise.race([
           verifyMergedLive(m.home, m.away, m.league, m.sport),
@@ -3752,7 +3758,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         m.status = await Promise.race([
           (async () => {
             let st = await gateSfOnlyLive(
-              finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
+              finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || "")), sources);
             if (st === "live") {
               const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
               if (v !== "keep") st = v;
@@ -3760,7 +3766,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
             return st;
           })(),
           new Promise((r) => setTimeout(
-            () => r(finalStatus(m.status, m.startTs, sources, m.sport || m.league)), 3500)),
+            () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
         ]);
         delete m._rank;
         delete m._nh;
@@ -3804,7 +3810,13 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         if (!e.startTs || Math.abs(e.startTs - qStart) > 45 * 60) return false;
         if (sportsConflict(qSport, qLeague, e.sport, e.league)) return false;
         const ew = coreWords(e.league || e.home).filter((w) => !/^20\d\d$/.test(w));
-        return ew.length >= 2 && ew.every((w) => leagueWords.some((v) => wordMatch(w, v)));
+        if (ew.length < 2) return false;
+        if (ew.every((w) => leagueWords.some((v) => wordMatch(w, v)))) return true;
+        // Abbreviated league ("ILT20" for International League
+        // T20): initials of the spelled-out words + any numeric
+        // format word, as one token, is the same proof.
+        const acronym = ew.map((w) => (/\d/.test(w) ? w : w[0])).join("");
+        return leagueWords.includes(acronym);
       });
       // Duplicate placeholder rows for one event (ILT20 / ILT T20,
       // starts 26s apart) are one fit, not ambiguity.
