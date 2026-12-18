@@ -1405,14 +1405,13 @@ async function imdbLookup(imdbId) {
   // fallback entry (e.g. the movie endpoint answers a series id
   // with a "Mirror" record that has no year). Only accept a
   // result with a real name AND a year.
-  // year absent on newer metas (Griffin: year null, releaseInfo 2025)
   const meta = results.find(
-    (m) => m && m.name && String(m.year || m.releaseInfo || "").trim()
+    (m) => m && m.name && m.year && String(m.year).trim()
   );
   if (!meta) return null;
   // Series years come as a range ("2008–2013"); keep the first
   // year for matching the index.
-  const yearM = /(\d{4})/.exec(String(meta.year || meta.releaseInfo));
+  const yearM = /(\d{4})/.exec(String(meta.year));
   return {
     name: meta.name,
     year: yearM ? yearM[1] : "",
@@ -2578,6 +2577,18 @@ async function hollyResolve(title, year, imdb) {
 }
 
 export default async function handler(req, res) {
+  // Monitoring (18 Dec): structured timing log + Server-Timing +
+  // request id on every response. No query values/secrets logged,
+  // only the route key name. Additive headers, contract unchanged.
+  const __t0 = Date.now();
+  const __rid = Math.random().toString(36).slice(2, 10);
+  res.setHeader("X-Request-Id", __rid);
+  const __json = res.json.bind(res);
+  res.json = (body) => { try { res.setHeader("Server-Timing", "total;dur=" + (Date.now() - __t0)); } catch {} return __json(body); };
+  res.on("finish", () => {
+    console.log(JSON.stringify({ svc: "resolve-movie", rid: __rid, route: Object.keys(req.query || {})[0] || "root", status: res.statusCode, ms: Date.now() - __t0, cold: !globalThis.__rmWarm }));
+    globalThis.__rmWarm = true;
+  });
   // Responses carry signed/time-limited stream URLs (or live
   // manifests): never stored by browser/CDN caches. Without
   // this Vercel sent "public, max-age=0, must-revalidate".
@@ -2596,6 +2607,17 @@ export default async function handler(req, res) {
     return res.status(429).json({ error: "Too many requests" });
   }
   const q = req.query;
+
+  // --- Health (?health=1): uptime/cold/deps, no secrets ---
+  if (q.health) {
+    const dep = async (name, url) => { const s = Date.now(); try { const r = await fetchWithTimeout(url, { "User-Agent": "Mozilla/5.0" }, 6000, null, 65536); return { name, status: r ? r.status : 0, ms: Date.now() - s }; } catch { return { name, status: 0, ms: Date.now() - s }; } };
+    const deps = await Promise.all([
+      dep("cinemeta", "https://v3-cinemeta.strem.io/catalog/movie/top/search=Inception.json"),
+      dep("holly-worker", "https://holly-resolver.aayushjoshi592.workers.dev/"),
+      dep("imdb-suggest", "https://v3.sg.media-imdb.com/suggestion/x/tt1375666.json"),
+    ]);
+    return res.status(200).json({ ok: deps.every((d) => d.status >= 200 && d.status < 400), service: "resolve-movie", cold: !globalThis.__rmWarm, uptimeMs: Math.round(process.uptime() * 1000), deps, ts: new Date().toISOString() });
+  }
 
   // --- Real posters (?posters=tt..,tt.. | ?posterq=title) ---
   // Cinemeta/metahub poster URLs 404 for obscure titles (18 Dec
@@ -3323,14 +3345,12 @@ export default async function handler(req, res) {
         // Prefer the exact year when the index has several films
         // with the same name (e.g. Dune 1984 vs Dune 2021).
         const exact = meta.year
-          ? items.filter((i) => Math.abs(+i.year - +meta.year) <= 1)
+          ? items.filter((i) => i.year === meta.year)
           : [];
-        const out = exact.length ? exact : items.length ? items
-          : [{ title: meta.name, year: meta.year, series: meta.type === "series", imdb: "tt" + imdbM[1], siteName: "", poster: "" }];
         return res.status(200).json({
           ok: true,
           source: "moviesmod",
-          items: out,
+          items: exact.length ? exact : items,
           resolvedTitle: meta.name,
           resolvedYear: meta.year,
           resolvedType: meta.type,
