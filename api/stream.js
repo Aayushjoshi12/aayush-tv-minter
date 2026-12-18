@@ -63,17 +63,38 @@ export default async function handler(req, res) {
   // Channel live_stream embeds fail when multiple lives exist, so
   // resolve the current live video id from @handle/live.
   if (req.query.ytlive) {
-    const HANDLES = { ap1hdtelevision:1, himalayatvnepal:1, nepaltelevision:1, PrimeTelevisionHD:1, imagetvchannel:1, avenueskhabar:1, mountaintvofficial:1 };
-    const h = String(req.query.ytlive);
+    // kantipurtvhd verified official 18 Dec 2026: vanity
+    // @KantipurTVHD, channel "Kantipur TV HD", ekantipur links.
+    const HANDLES = { ap1hdtelevision:1, himalayatvnepal:1, nepaltelevision:1, primetelevisionhd:1, imagetvchannel:1, avenueskhabar:1, mountaintvofficial:1, kantipurtvhd:1 };
+    const h = String(req.query.ytlive).toLowerCase();
     if (!HANDLES[h]) return res.status(400).json({ error: "Unknown handle" });
+    res.setHeader("Cache-Control", "no-store");
     try {
       const r = await fetch("https://www.youtube.com/@" + h + "/live", { headers: { "User-Agent": "Mozilla/5.0" } });
       const html = await r.text();
-      const live = /"isLive":true/.test(html);
-      const m = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
-      res.setHeader("Cache-Control", "no-store");
+      // ONLY the channel's own canonical live video: the watch id
+      // YouTube itself marks current for @handle/live (canonical
+      // link, or currentVideoEndpoint in ytInitialData). Never the
+      // first "videoId" in the page — that is a recommendation and
+      // returned other channels' videos for Avenues TV (18 Dec
+      // 2026: a BBC Nepali re-upload instead of its own live).
+      // Not live => canonical is the channel URL and there is no
+      // currentVideoEndpoint, so this stays honest offline.
+      const m = html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})"/) ||
+        html.match(/"currentVideoEndpoint":\{[^}]{0,500}?"url":"\/watch\?v=([A-Za-z0-9_-]{11})"/);
+      const live = /"isLive":true/.test(html) || /"isLiveNow":true/.test(html);
       if (!live || !m) return res.status(200).json({ live: false });
-      return res.status(200).json({ live: true, videoId: m[1] });
+      // Author-verify server-side too (client checks as well):
+      // oEmbed must name this exact handle as the owner, else the
+      // id is not this channel's live and must never play as it.
+      const o = await fetch("https://www.youtube.com/oembed?url=" +
+        encodeURIComponent("https://www.youtube.com/watch?v=" + m[1]) + "&format=json",
+        { headers: { "User-Agent": "Mozilla/5.0" } });
+      if (!o.ok) return res.status(200).json({ live: false });
+      const od = await o.json().catch(() => null);
+      const author = String((od && od.author_url) || "").toLowerCase();
+      if (!author.endsWith("/@" + h)) return res.status(200).json({ live: false, mismatch: true });
+      return res.status(200).json({ live: true, videoId: m[1], author: od.author_url });
     } catch { return res.status(502).json({ error: "YouTube check failed" }); }
   }
   // Channel mint relay (8 Dec 2026): extension in owner's Chrome
