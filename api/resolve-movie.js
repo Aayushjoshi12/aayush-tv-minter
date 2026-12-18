@@ -2143,6 +2143,55 @@ async function hubDirect(filePage, deadline, need) {
   }
   return null;
 }
+
+// Collect generated direct candidates WITHOUT probing them here:
+// Drive-quota 403s are per-egress-IP, so a candidate dead from
+// Vercel is often live from the user's own connection (measured
+// 19 Dec: sandbox 1/4 live, Vercel race 52s -> 502, user blank
+// tab). The preparing page probes each candidate from the
+// browser (workers send CORS * + attachment disposition) and
+// starts the first live one.
+async function hubCandidate(filePage) {
+  const u = parsePublicUrl(filePage, true);
+  if (!u) return [];
+  try {
+    if (/^hubdrive\./i.test(u.hostname)) {
+      const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
+      if (!id) return [];
+      const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
+        { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
+          "Content-Type": "application/x-www-form-urlencoded" },
+          body: "id=" + encodeURIComponent(id) }, 10000, 65536);
+      const j = await r.json().catch(() => null);
+      return j && String(j.code) === "200" && j.file
+        ? [directCandidate(j.file)].filter(Boolean) : [];
+    }
+    if (!/^hubcloud\./i.test(u.hostname)) return [];
+    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 10000);
+    if (!pr.ok) return [];
+    const gen = ((await pr.text()).match(
+      /href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
+    if (!gen) return [];
+    const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
+      { "User-Agent": UA, Referer: u.href }, 12000);
+    if (!gr.ok) return [];
+    return directCandidates(await gr.text());
+  } catch { return []; }
+}
+async function hubCandidates(filePages, want, deadline) {
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
+  const out = [];
+  while (out.length < want && Date.now() < deadline) {
+    const batch = [];
+    for (let i = 0; i < 12; i++) batch.push(pages[i % pages.length]);
+    const got = await Promise.all(batch.map((fp) =>
+      hubCandidate(fp).catch(() => [])));
+    for (const list of got) for (const c of list)
+      if (c && !out.includes(c)) out.push(c);
+    if (!got.some((l) => l.length)) break;
+  }
+  return out.slice(0, want);
+}
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
 // quality preference: first group gets the first window, the
@@ -3931,6 +3980,44 @@ export default async function handler(req, res) {
           return res.status(400).json({ error: "Bad download link" });
         }
         filePages = [f.href];
+      }
+      // Browser navigation: answer at once with a preparing page
+      // (no more blank tab for ~52s ending in 502). Its script
+      // pulls candidate batches (?json=1) and Range-probes them
+      // from the user's own connection, then starts the first
+      // live file. Non-browser callers keep the probed 302 race.
+      if (q.json) {
+        const cands = filePages.length
+          ? await hubCandidates(filePages, 10, Date.now() + 25000)
+              .catch(() => []) : [];
+        return res.status(200).json({ ok: !!cands.length, candidates: cands });
+      }
+      if (/text\/html/i.test(String((req.headers || {}).accept || ""))) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        return res.status(200).send(
+          "<!doctype html><title>Preparing download</title>" +
+          "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
+          "display:grid;place-items:center;height:100vh;margin:0;text-align:center'>" +
+          "<div><h2>Preparing your download…</h2>" +
+          "<p id='st'>Finding a live file server. Keep this tab open.</p>" +
+          "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
+          "<script>(async()=>{const st=document.getElementById('st');" +
+          "const seen=new Set();const until=Date.now()+120000;" +
+          "async function live(u){try{const r=await fetch(u,{headers:{Range:'bytes=0-1023'}});" +
+          "const ct=r.headers.get('content-type')||'';" +
+          "try{r.body&&r.body.cancel()}catch(e){}" +
+          "return (r.status===206||r.status===200)&&!/text\\/html|application\\/json/i.test(ct)}catch(e){return false}}" +
+          "while(Date.now()<until){try{" +
+          "const j=await (await fetch(location.href+(location.search?'&':'?')+'json=1')).json();" +
+          "for(const c of (j.candidates||[])){if(seen.has(c))continue;seen.add(c);" +
+          "st.textContent='Checking file server '+seen.size+'…';" +
+          "if(await live(c)){st.textContent='Download starting — check your downloads.';" +
+          "location.href=c;return}}" +
+          "}catch(e){} st.textContent='Servers busy, trying more…';" +
+          "await new Promise(r=>setTimeout(r,800))}" +
+          "st.textContent='Every file server is at its limit right now. Tap Retry or pick another quality.';" +
+          "})()</script>");
       }
       // Only a Range-probe-verified live file is redirected to;
       // quota-dead candidates are never handed to the browser.
