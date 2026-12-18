@@ -141,9 +141,9 @@ function rewriteManifest(text, baseUrl, prefix) {
 // sequential retry round took 8-30s live (18 Dec); 4-wide rounds
 // cut both latency and failure rate. Losers are cancelled.
 async function fetchUpstreamParallel(url, headers) {
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 4; round++) {
     const attempts = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       attempts.push((async () => {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 8000);
@@ -184,7 +184,7 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest) {
     + "function fail(){v.style.display='none';document.getElementById('msg').style.display='block';}"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=src;v.addEventListener('loadedmetadata',play);v.addEventListener('error',fail);}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:8,fragLoadingRetryDelay:500,levelLoadingRetryDelay:500,manifestLoadingRetryDelay:500,manifestLoadingTimeOut:30000,levelLoadingTimeOut:30000,fragLoadingTimeOut:30000});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:60,maxMaxBufferLength:180,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:8,fragLoadingRetryDelay:500,levelLoadingRetryDelay:500,manifestLoadingRetryDelay:500,manifestLoadingTimeOut:30000,levelLoadingTimeOut:30000,fragLoadingTimeOut:30000});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal)return;"
     + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR&&tries<3){tries++;setTimeout(function(){h.startLoad();},1000*tries);}"
