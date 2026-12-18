@@ -145,13 +145,13 @@ async function fetchUpstreamParallel(url, headers) {
   // a segment relay round exhausted and hls.js gave up. Wider
   // rounds + more of them, bounded by a ~24s budget so the
   // function (maxDuration 30) answers before Vercel kills it.
-  const deadline = Date.now() + 45000;
-  for (let round = 0; round < 12 && Date.now() < deadline; round++) {
+  const deadline = Date.now() + 25000;
+  for (let round = 0; round < 8 && Date.now() < deadline; round++) {
     const attempts = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 2; i++) {
       attempts.push((async () => {
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 7000);
+        const t = setTimeout(() => ctrl.abort(), 5000);
         try {
           const up = await fetch(url, { headers, signal: ctrl.signal });
           if (up.status === 429 || up.status >= 500) {
