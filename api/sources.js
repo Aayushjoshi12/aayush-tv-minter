@@ -925,7 +925,14 @@ function liveCapSec(sportHint) {
 function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
   const now = Math.floor(Date.now() / 1000);
-  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
+  // Long sports outlive the 3h default slot (ILT20 cricket was
+  // dropped at 3h21 while still live, 18 Dec 2026): mirror the
+  // client caps — cricket 6h, tennis/golf 8h, baseball 5h.
+  const hint = String(sportHint || "");
+  const slot = /tennis|golf/i.test(hint) ? 8 * 3600
+    : /cricket/i.test(hint) ? 6 * 3600
+    : /baseball|mlb/i.test(hint) ? 5 * 3600 : 3 * 3600;
+  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + slot;
   const cap = liveCapSec(sportHint);
   if (cap) end = Math.min(end, startTs + cap);
   if (now >= startTs && now < end) return "live";
