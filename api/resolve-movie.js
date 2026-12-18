@@ -1977,6 +1977,94 @@ async function moviesModAllQualities(title, year, siteCode, slug) {
   return results;
 }
 
+
+// ---------- 4KHDHub download fallback (19 Dec 2026) ----------
+// Modlist sites moved behind Cloudflare challenge for datacenter
+// IPs (moviesmod.fi -> moviesmod.free "Just a moment" 403 from
+// Vercel + VM), so ?dlall= returned noSource for every title and
+// the Download button was dead. 4KHDHub pages are reachable
+// server-side: search ?s=<title> -> /<slug>/ page with quality
+// blocks, each linking greenmotors.club/?id=<b64>. That redirect
+// page stores localStorage 'o'; decoding it (b64, b64, ROT13,
+// b64 -> JSON, then b64 of .o) yields the HubDrive/HubCloud file
+// page directly — no mediator timers/ads for the user.
+const HUB_BASES = ["https://4khdhub.lol", "https://4khdhub.one"];
+function rot13(s) {
+  return String(s).replace(/[a-zA-Z]/g, (c) => {
+    const b = c <= "Z" ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - b + 13) % 26) + b);
+  });
+}
+async function hubFilePage(greenUrl) {
+  try {
+    const r = await fetchWithTimeout(greenUrl, { "User-Agent": UA }, 12000);
+    if (!r.ok) return null;
+    const html = await r.text();
+    const m = html.match(/s\('o','([^']+)'/);
+    if (!m) return null;
+    const a = Buffer.from(m[1], "base64").toString("utf8");
+    const b = Buffer.from(a, "base64").toString("utf8");
+    const j = JSON.parse(Buffer.from(rot13(b), "base64").toString("utf8"));
+    if (!j || !j.o) return null;
+    const file = Buffer.from(j.o, "base64").toString("utf8");
+    return /^https:\/\/(hubdrive|hubcloud)\.[a-z]+\//i.test(file) ? file : null;
+  } catch { return null; }
+}
+async function hubDownload(title, year) {
+  const words = normWords(String(title).split("—")[0]);
+  if (!words.length) return [];
+  for (const base of HUB_BASES) {
+    try {
+      const sr = await fetchWithTimeout(
+        `${base}/?s=${encodeURIComponent(title)}`, { "User-Agent": UA }, 12000);
+      if (!sr.ok) continue;
+      const sHtml = await sr.text();
+      const links = [...new Set(
+        [...sHtml.matchAll(/href="\/([a-z0-9][a-z0-9-]*)\/"/gi)].map((m) => m[1])
+      )].filter((s) => words.every((w) => s.includes(w)));
+      // Prefer slug containing year, then shortest.
+      links.sort((x, y) =>
+        ((year && y.includes(year)) - (year && x.includes(year))) || x.length - y.length);
+      for (const slug of links.slice(0, 3)) {
+        const pageUrl = `${base}/${slug}/`;
+        const pr = await fetchWithTimeout(pageUrl, { "User-Agent": UA }, 12000);
+        if (!pr.ok) continue;
+        const html = await pr.text();
+        if (!pageMatchesTitle(html, title)) continue;
+        // Quality blocks: "... 1080p ... 6.6 GB <a href=greenmotors...>"
+        const blocks = [];
+        for (const m of html.matchAll(/href="(https:\/\/greenmotors\.[a-z]+\/\?id=[^"]+)"/gi)) {
+          const before = html.slice(Math.max(0, m.index - 900), m.index)
+            .replace(/<[^>]+>/g, " ");
+          const q = [...before.matchAll(/(\d{3,4})p/g)].pop();
+          const sz = [...before.matchAll(/([0-9.]+)\s*(GB|MB)/gi)].pop();
+          if (!q) continue;
+          blocks.push({
+            quality: q[1] + "p",
+            size: sz ? sz[1] + " " + sz[2].toUpperCase() : "",
+            sizeMB: sz ? parseFloat(sz[1]) * (/GB/i.test(sz[2]) ? 1024 : 1) : 1e9,
+            green: m[1],
+          });
+        }
+        if (!blocks.length) continue;
+        // One per quality: smallest file (practical download).
+        const byQ = new Map();
+        for (const b of blocks) {
+          if (!byQ.has(b.quality) || b.sizeMB < byQ.get(b.quality).sizeMB) byQ.set(b.quality, b);
+        }
+        const picks = [...byQ.values()].sort((x, y) => x.sizeMB - y.sizeMB).slice(0, 4);
+        const out = [];
+        for (const p of picks) {
+          const file = await hubFilePage(p.green);
+          if (file) out.push({ quality: p.quality, size: p.size, filename: title, downloadUrl: file, pageUrl });
+        }
+        if (out.length) return out;
+      }
+    } catch { continue; }
+  }
+  return [];
+}
+
 // ---------- TV series downloads (?series= / ?ep=) ----------
 //
 // A series page links its files through blog archives, but unlike
@@ -3437,6 +3525,13 @@ export default async function handler(req, res) {
         info = null;
       }
       if (!info || !info.seasons.length) {
+        const hub = await hubDownload(title, year).catch(() => []);
+        if (hub.length) {
+          return res.status(200).json({
+            ok: true, source: "moviesmod", pageUrl: hub[0].pageUrl || "",
+            seasons: [{ season: 0, packs: hub }],
+          });
+        }
         return res.status(200).json({
           ok: true,
           source: null,
@@ -3561,6 +3656,7 @@ export default async function handler(req, res) {
         );
         if (qualities.length) break;
       }
+      if (!qualities.length) qualities = await hubDownload(title, year).catch(() => []);
       if (!qualities.length) {
         return res.status(200).json({
           ok: true,
@@ -3594,6 +3690,10 @@ export default async function handler(req, res) {
           () => null
         );
         if (dl) break;
+      }
+      if (!dl) {
+        const hub = await hubDownload(title, year).catch(() => []);
+        if (hub.length) dl = hub[0];
       }
       if (dl) {
         return res.status(200).json({
