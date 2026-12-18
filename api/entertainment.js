@@ -920,8 +920,77 @@ async function resolveViaZdk(epUrl, part) {
   catch (e) { throw missError("ZDK: watch page failed", true); }
   const emb = page.match(/https:\/\/upbolt\.to\/e\/[a-z0-9]+/i);
   if (!emb) throw missError("ZDK: no embed on watch page", true);
+  // Direct stream (18 Dec 2026 late, user: BB Tamil must autoplay
+  // like Mann Sundar, not sit on embed inner-play). MRET traffic
+  // from his Chrome: POST /dl (Document) -> JW8 player -> Media
+  // 206 on upbolt.to/<uuid>. Rev-eng that chain server-side:
+  // GET embed page, submit its form if present (cookies carried),
+  // parse JW sources (packed or plain) for the direct media URL.
+  // Click-time only, nothing stored. Any failure -> embed fallback.
+  try {
+    const direct = await upboltDirect(emb[0], hit.link);
+    if (direct && direct.video) {
+      return { title: hit.title.rendered, video: direct.video, playUrl: direct.video,
+        subtitles: [], parts: [1], part: 1, source: "zdk",
+        quality: direct.quality || "HD", embed: false };
+    }
+  } catch (_) { /* embed fallback below */ }
   return { title: hit.title.rendered, video: emb[0], playUrl: emb[0],
     subtitles: [], parts: [1], part: 1, source: "zdk", quality: "HD", embed: true };
+}
+function upboltParse(html) {
+  if (!html) return null;
+  const texts = [html];
+  const un = unpackPackedJs(html);
+  if (un) texts.push(un);
+  for (const t of texts) {
+    const files = [...t.matchAll(/file\s*:\s*["']([^"']+)["'](?:\s*,\s*label\s*:\s*["']([^"']+)["'])?/g)]
+      .map((x) => ({ file: x[1].replace(/\\\//g, "/"), label: x[2] || "" }))
+      .filter((x) => /^https:\/\/upbolt\.to\//.test(x.file) && !/\/e\//.test(x.file));
+    if (files.length) {
+      files.sort((a, b) => (parseInt(b.label, 10) || 0) - (parseInt(a.label, 10) || 0));
+      return { video: files[0].file, quality: files[0].label || "HD" };
+    }
+    const uuid = t.match(/https:\/\/upbolt\.to\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    if (uuid) return { video: uuid[0], quality: "HD" };
+  }
+  return null;
+}
+async function upboltFetch(url, referer, cookie, body) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const headers = { "User-Agent": UA, Referer: referer,
+      Accept: "text/html,application/xhtml+xml" };
+    if (cookie) headers.Cookie = cookie;
+    if (body) headers["Content-Type"] = "application/x-www-form-urlencoded";
+    const r = await fetch(url, { method: body ? "POST" : "GET", headers, body, signal: ctrl.signal });
+    const setCookie = (r.headers.getSetCookie ? r.headers.getSetCookie() : [])
+      .map((c) => c.split(";")[0]).join("; ");
+    return { ok: r.ok, status: r.status, text: await r.text(), cookie: setCookie || cookie };
+  } finally { clearTimeout(t); }
+}
+async function upboltDirect(embedUrl, referer) {
+  let r = await upboltFetch(embedUrl, referer, "");
+  if (!r.ok) return null;
+  let direct = upboltParse(r.text);
+  if (direct) return direct;
+  // XFileSharing-style embed: page carries a form posting to /dl;
+  // submitting it returns the JW player page (MRET: POST /dl).
+  const form = r.text.match(/<form[^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (!form) return null;
+  const action = new URL(form[1].replace(/&amp;/g, "&"), embedUrl).href;
+  if (!/^https:\/\/upbolt\.to\//.test(action)) return null;
+  const fields = new URLSearchParams();
+  for (const inp of form[2].matchAll(/<input[^>]*>/gi)) {
+    const name = (inp[0].match(/name=["']([^"']+)["']/i) || [])[1];
+    const value = (inp[0].match(/value=["']([^"']*)["']/i) || [])[1] || "";
+    if (name) fields.set(name, value);
+  }
+  if (![...fields.keys()].length) return null;
+  r = await upboltFetch(action, embedUrl, r.cookie, fields.toString());
+  if (!r.ok) return null;
+  return upboltParse(r.text);
 }
 
 // --- Playability check (30 Nov 2026) ---
@@ -1060,15 +1129,23 @@ async function resolveOneSource(code, epUrl, part) {
 }
 async function listServers(epUrl, part) {
   const regional = /-(tamil|telugu|malayalam|kannada|bangla|marathi|bengali)-/.test(epUrl);
-  const settled = await Promise.allSettled(SOURCE_DEFS.map(async (def) => {
+  const jobs = SOURCE_DEFS.map(async (def) => {
     const delay = def.name === "zdk" && regional ? 0 : def.delay;
     if (delay) await new Promise((r) => setTimeout(r, delay));
     const t0 = Date.now();
     const alt = await resolveOneSource(def.code, epUrl, part);
     return { code: def.code, quality: alt.quality || (alt.embed ? "HD" : ""), embed: !!alt.embed,
              parts: alt.parts || [1], ms: Date.now() - t0 };
-  }));
-  const servers = settled.filter((r) => r.status === "fulfilled").map((r) => r.value);
+  });
+  // Partial list (18 Dec late): regional episodes only resolve on
+  // one slow source while others hang to deadline — the old
+  // allSettled+15s cap returned NO servers, so no buttons showed.
+  // Return whatever resolved within 8s.
+  const done = [];
+  jobs.forEach((j) => j.then((v) => done.push(v), () => {}));
+  await Promise.race([Promise.allSettled(jobs),
+    new Promise((r) => setTimeout(r, 8000))]);
+  const servers = done;
   const cached = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
   const winner = cached && Date.now() - cached.at < 20*60*1000 ? sourceCode(cached.alt.source) : null;
   const qn = (x) => parseInt(x.quality, 10) || (x.embed ? 720 : 0);
