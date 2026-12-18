@@ -196,6 +196,56 @@ async function fetchRelayBuffered(url, headers) {
   }
   return null;
 }
+
+// Autoplay (18 Dec 2026 late): Watch tap -> async resolve -> iframe
+// load loses user activation, so unmuted autoplay is blocked and
+// Mann Sundar sat paused at 0:00. Muted autoplay is always allowed:
+// start muted+playing, then try to unmute (Watch tap activation /
+// MEI often allows it); if unmute pauses, revert to muted playing.
+// A visible "Tap for sound" button unmutes on interaction.
+const AUTOPLAY_JS = "var snd=document.getElementById('snd');"
+  + "function showSnd(){if(snd&&v.muted)snd.style.display='block';}"
+  + "function hideSnd(){if(snd)snd.style.display='none';}"
+  + "function play(){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){showSnd();});}"
+  + "var unmuteTried=false;"
+  + "v.addEventListener('playing',function(){if(unmuteTried)return;unmuteTried=true;"
+  + "setTimeout(function(){try{v.muted=false;}catch(e){}"
+  + "setTimeout(function(){if(v.paused&&!v.ended){v.muted=true;var p=v.play();if(p&&p.catch)p.catch(function(){});showSnd();}else hideSnd();},400);},600);});"
+  + "if(snd)snd.addEventListener('click',function(){v.muted=false;hideSnd();var p=v.play();if(p&&p.catch)p.catch(function(){});});"
+  + "document.addEventListener('pointerdown',function(){if(v.muted&&!v.paused){v.muted=false;hideSnd();}},{once:true});";
+const SOUND_BTN = "<button id=\"snd\" style=\"display:none;position:fixed;right:12px;bottom:52px;z-index:5;background:rgba(0,0,0,.75);color:#fff;border:1px solid rgba(255,255,255,.4);border-radius:99px;padding:8px 14px;font:600 14px system-ui;cursor:pointer\">🔊 Tap for sound</button>";
+function nativePlayerHtml(res, rawUrl, startAt) {
+  cors(res); res.statusCode = 200;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  const src = JSON.stringify(rawUrl);
+  const startAtJson = JSON.stringify(Math.max(0, Number(startAt) || 0));
+  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title></head>"
+    + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
+    + "<video id=\"v\" controls autoplay muted playsinline preload=\"auto\" style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
+    + SOUND_BTN
+    + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
+    + "<script>(function(){var v=document.getElementById('v'),startAt=" + startAtJson + ",started=false,retried=false;"
+    + AUTOPLAY_JS
+    + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
+    + "v.addEventListener('playing',function(){started=true;try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
+    + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}play();});"
+    + "v.addEventListener('canplay',function(){if(v.paused)play();});"
+    + "v.addEventListener('error',function(){if(started)return;if(!retried){retried=true;setTimeout(function(){v.load();play();},800);return;}"
+    + "v.style.display='none';hideSnd();document.getElementById('msg').style.display='block';try{parent.postMessage({type:'serials:unavailable'},'*');}catch(e){}});"
+    + "v.src=" + src + ";v.load();play();})();</script></body></html>");
+}
+function embedPlayerHtml(res, embedUrl) {
+  cors(res); res.statusCode = 200;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  const src = JSON.stringify(embedUrl);
+  res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title></head>"
+    + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
+    + "<iframe id=\"f\" allow=\"autoplay; fullscreen; encrypted-media; picture-in-picture\" allowfullscreen style=\"width:100%;aspect-ratio:16/9;max-height:100vh;border:0;background:#000;display:block\"></iframe>"
+    + "<div id=\"hint\" style=\"padding:8px;text-align:center;opacity:.85;font-size:14px\">If the video does not start by itself, tap ▶ Play on the video.</div>"
+    + "<script>document.getElementById('f').src=" + src + ";</script></body></html>");
+}
 function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
   cors(res);
   res.statusCode = 200;
@@ -215,7 +265,8 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
   res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title>"
     + "<script src=\"https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js\"></script></head>"
     + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
-    + "<video id=\"v\" controls autoplay playsinline style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
+    + "<video id=\"v\" controls autoplay muted playsinline style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
+    + SOUND_BTN
     + "<div id=\"note\" style=\"display:none;padding:10px;text-align:center;opacity:.8;font-size:14px\">Reconnecting…</div>"
     + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
     + "<script>(function(){var src=" + src + ",emb=" + embedded + ",startAt=" + startAtJson + ",altUrl=" + altJson + ",v=document.getElementById('v'),note=document.getElementById('note'),tries=0,mediaTries=0,started=false,dead=false,fragFails={},skips=0;"
@@ -223,7 +274,7 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
     + "function fail(){if(started||dead)return;dead=true;v.style.display='none';note.style.display='none';document.getElementById('msg').style.display='block';try{parent.postMessage({type:'serials:unavailable'},'*');}catch(e){}}"
     + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
     + "v.addEventListener('playing',function(){try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
-    + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
+    + AUTOPLAY_JS
     + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}});"
     + "function goAlt(){if(!altUrl||dead)return false;dead=true;location.replace(altUrl+(altUrl.indexOf('?')<0?'?':'&')+'t='+Math.floor(v.currentTime||startAt||0));return true;}"
     + "v.addEventListener('playing',function(){started=true;tries=0;mediaTries=0;note.style.display='none';});"
@@ -1251,7 +1302,7 @@ module.exports = async (req, res) => {
         for (const fn of [resolveViaZdk, resolveViaYouTube]) {
           try {
             const a2 = await withDeadline(fn(epUrl2, part2), 9000);
-            if (a2 && a2.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", a2.video); return res.end(); }
+            if (a2 && a2.embed) { let l2=a2.video; if(/youtube/.test(l2)&&!/autoplay/.test(l2))l2+=(l2.includes("?")?"&":"?")+"autoplay=1&mute=1&playsinline=1"; else if(!/youtube/.test(l2)&&!/autoplay/.test(l2))l2+=(l2.includes("?")?"&":"?")+"autoplay=1&muted=1"; return embedPlayerHtml(res, l2); }
           } catch (_) {}
         }
       }
@@ -1276,18 +1327,26 @@ module.exports = async (req, res) => {
           if (!serverCode) RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
         if (alt.embed) {
-          cors(res); res.statusCode = 302;
           let loc = alt.video;
           const t0 = Math.floor(Number(req.query.t) || 0);
-          if (t0 > 1 && /youtube/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "start=" + t0 + "&autoplay=1";
-          else if (/youtube/.test(loc) && !/autoplay/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "autoplay=1";
-          res.setHeader("Location", loc); return res.end();
+          if (/youtube/.test(loc)) {
+            if (!/autoplay/.test(loc)) loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&mute=1&playsinline=1";
+            if (t0 > 1) loc += "&start=" + t0;
+          } else if (!/autoplay/.test(loc)) {
+            loc += (loc.includes("?") ? "&" : "?") + "autoplay=1&muted=1";
+          }
+          return embedPlayerHtml(res, loc);
         }
         const useAlt = req.query.alt && alt.altVideo;
         const videoUrl2 = useAlt ? alt.altVideo : alt.video;
         const altStreamUrl = !useAlt
           ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
         if (/\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
+        if (!req.query.raw && !req.headers.range) {
+          const rawUrl = "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2
+            + (serverCode ? "&server=" + serverCode : "") + (req.query.alt ? "&alt=1" : "") + "&raw=1";
+          return nativePlayerHtml(res, rawUrl, req.query.t);
+        }
         let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
         if (!up2 || (!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { if (!serverCode) RESOLVE_CACHE.delete(ck2); else RESOLVE_CACHE.delete(ck2 + "|" + serverCode); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
