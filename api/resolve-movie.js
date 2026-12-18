@@ -2033,20 +2033,19 @@ async function probeDirect(url, need) {
     { "User-Agent": UA, Range: "bytes=0-1023", Accept: "*/*" },
     { "User-Agent": UA, Range: "bytes=1048576-1049599", Accept: "*/*" },
   ];
-  for (const headers of headerSets.slice(0, need || 3)) {
-    let ok = false;
+  const oks = await Promise.all(headerSets.slice(0, need || 3).map(async (headers) => {
     try {
       const r = await fetchGuarded(encodeURI(u.href), { headers }, 8000, 8192);
       const ct = String(r.headers.get("content-type") || "");
       const cl = parseInt(r.headers.get("content-length") || "0", 10);
       const media = !/text\/html|application\/json/i.test(ct);
-      ok = media && (r.status === 206 ||
+      const ok = media && (r.status === 206 ||
         (r.status === 200 && cl > 10 * 1024 * 1024));
       await r.cancel().catch(() => {});
-    } catch {}
-    if (!ok) return false;
-  }
-  return true;
+      return ok;
+    } catch { return false; }
+  }));
+  return oks.every(Boolean);
 }
 function directCandidate(href) {
   const u = parsePublicUrl(href, true);
@@ -2076,6 +2075,22 @@ function directCandidates(html) {
     : /workers\.dev/i.test(c) ? 2 : 1;
   return out.sort((a, b) => rank(a) - rank(b));
 }
+// First non-null wins immediately — a round must not wait for
+// its slowest attempt (that made quality taps hang ~40s).
+function firstHit(promises, until) {
+  return new Promise((resolve) => {
+    let left = promises.length;
+    if (!left) return resolve(null);
+    const timer = setTimeout(() => resolve(null),
+      Math.max(0, until - Date.now()));
+    for (const p of promises) {
+      Promise.resolve(p).catch(() => null).then((v) => {
+        if (v) { clearTimeout(timer); resolve(v); }
+        else if (--left === 0) { clearTimeout(timer); resolve(null); }
+      });
+    }
+  });
+}
 async function hubDirect(filePage, deadline, need) {
   const u = parsePublicUrl(filePage, true);
   if (!u) return null;
@@ -2084,7 +2099,7 @@ async function hubDirect(filePage, deadline, need) {
     const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
     if (!id) return null;
     while (Date.now() < until) {
-      const got = await Promise.all(Array.from({ length: 8 }, async () => {
+      const hit0 = await firstHit(Array.from({ length: 8 }, async () => {
         try {
           const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
             { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
@@ -2097,9 +2112,8 @@ async function hubDirect(filePage, deadline, need) {
             if (await probeDirect(cand, need)) return cand;
         } catch {}
         return null;
-      }));
-      const hit = got.find(Boolean);
-      if (hit) return hit;
+      }), until);
+      if (hit0) return hit0;
     }
     return null;
   }
@@ -2123,9 +2137,8 @@ async function hubDirect(filePage, deadline, need) {
     return null;
   };
   while (Date.now() < until) {
-    const got = await Promise.all(
-      Array.from({ length: 24 }, () => attempt().catch(() => null)));
-    const hit = got.find(Boolean);
+    const hit = await firstHit(
+      Array.from({ length: 24 }, () => attempt().catch(() => null)), until);
     if (hit) return hit;
   }
   return null;
@@ -2171,9 +2184,10 @@ async function hubDirectRace(filePages, deadline, greens) {
   const azure = (need) => (greens || []).slice(0, 2).map((g) =>
     azureDirect(g, deadline, need).catch(() => null)
       .then((v) => v || new Promise(() => {})));
-  const firstUntil = Math.min(deadline, Date.now() + 20000);
+  const firstUntil = Math.min(deadline, Date.now() + 12000);
   const hit = await Promise.race([
     race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
+    ...azure(need),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
