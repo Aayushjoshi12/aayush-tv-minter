@@ -2108,16 +2108,12 @@ async function hubDirect(filePage, deadline, need) {
   // many are quota-dead (403) and windows flip, so run wide
   // parallel rounds until the deadline and take the first
   // candidate that Range-probes live. NEVER return unprobed.
-  let genCache = null;
   const attempt = async () => {
-    if (!genCache) {
-      const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
-      if (!pr.ok) return null;
-      const html = await pr.text();
-      genCache = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1] || null;
-      if (!genCache) return null;
-    }
-    const gen = genCache;
+    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
+    if (!pr.ok) return null;
+    const html = await pr.text();
+    const gen = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
+    if (!gen) return null;
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
       { "User-Agent": UA, Referer: u.href }, 15000);
     if (!gr.ok) return null;
@@ -2175,21 +2171,13 @@ async function hubDirectRace(filePages, deadline, greens) {
   const azure = (need) => (greens || []).slice(0, 2).map((g) =>
     azureDirect(g, deadline, need).catch(() => null)
       .then((v) => v || new Promise(() => {})));
-  const firstUntil = Math.min(deadline, Date.now() + 30000);
+  const firstUntil = Math.min(deadline, Date.now() + 20000);
   const hit = await Promise.race([
     race(pages.slice(0, 3), firstUntil).then((v) => v || new Promise(() => {})),
-    ...azure(3),
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, firstUntil - Date.now()))),
   ]);
   if (hit) return hit;
-  const hit2 = await Promise.race([
-    race(pages, Math.min(deadline, Date.now() + 12000), 3)
-      .then((v) => v || new Promise(() => {})),
-    ...azure(3),
-    new Promise((r) => setTimeout(() => r(null), 12000)),
-  ]);
-  if (hit2) return hit2;
   // Last tier: single-probe-verified candidate (still never
   // unprobed) — Vercel egress flips quota far more than a
   // residential browser, so a 1x206 candidate usually plays
@@ -2197,7 +2185,7 @@ async function hubDirectRace(filePages, deadline, greens) {
   return Promise.race([
     race(pages, deadline, 1)
       .then((v) => v || new Promise(() => {})),
-    ...azure(1),
+
     new Promise((r) => setTimeout(() => r(null),
       Math.max(0, deadline - Date.now()))),
   ]);
