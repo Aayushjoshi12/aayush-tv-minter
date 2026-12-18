@@ -600,6 +600,11 @@ const APNE_HOSTS = [
   "https://apnetv.com.in",
   "https://gogoserial.org.in",
   "https://desitashan.com.in",
+  // 4th skin rev-eng'd 18 Dec 2026 (user: "do rev eng 4th one"):
+  // desitv.com.in feed.xml = same 50 episodes/order/timestamps as
+  // apnetv (titles reworded), same hex-guid URLs, same MegaPlays
+  // player, no gate. Failover vs domain death only.
+  "https://desitv.com.in",
 ];
 async function megaPlaysResolve(slug, part, referer, definitiveNoRt) {
   const embedUrl =
@@ -771,6 +776,47 @@ async function resolveViaYouTube(epUrl, part) {
   throw missError("YouTube: episode not found", inconclusive);
 }
 
+// --- ZDK Serials last-resort fallback (18 Dec 2026) ---
+// Only genuinely different catalogue found: WordPress, ps_episode
+// custom type, regional channels current same-day (Tamil/Telugu/
+// Marathi/Bengali/Kannada/Malayalam + Hindi). Covers regional
+// Bigg Boss (Tamil/Telugu Ep103 17 Dec 2026 verified in catalogue)
+// that every other ungated source misses. Watch page embeds
+// upbolt.to/e/<id>; returned as embed (player iframe redirects,
+// same path as YouTube fallback). Strict show-token + exact-date
+// title match via WP REST search; no tokens stored.
+async function resolveViaZdk(epUrl, part) {
+  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})-full-episode-/i);
+  if (!m) throw new Error("ZDK: cannot parse show/date from episode URL");
+  const showSlug = m[1].replace(/-season-\d+$/, "");
+  const day = Number(m[2]), month = m[3].toLowerCase(), year = m[4];
+  const ord = day + (day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd" : day % 10 === 3 && day !== 13 ? "rd" : "th");
+  const tokens = showSlug.split("-").filter((t) => t.length > 1 && !/^\d+$/.test(t));
+  const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+  let eps;
+  try {
+    eps = await fetchJson(
+      "https://zdkserials.site/wp-json/wp/v2/ps_episode?search=" + q +
+        "&per_page=10&_fields=link,title",
+      {}, 6000);
+  } catch (e) { throw missError("ZDK: search failed", true); }
+  if (!Array.isArray(eps)) throw missError("ZDK: bad search response", true);
+  const dateForms = [ord + " " + month + " " + year, day + " " + month + " " + year];
+  const hit = eps.find((e) => {
+    const t = normTitle(e && e.title && e.title.rendered);
+    return dateForms.some((d) => t.includes(d)) &&
+      tokens.every((tok) => t.split(" ").includes(tok));
+  });
+  if (!hit || !hit.link) throw missError("ZDK: episode not found", false);
+  let page;
+  try { page = await fetchText(hit.link, {}, 6000); }
+  catch (e) { throw missError("ZDK: watch page failed", true); }
+  const emb = page.match(/https:\/\/upbolt\.to\/e\/[a-z0-9]+/i);
+  if (!emb) throw missError("ZDK: no embed on watch page", true);
+  return { title: hit.title.rendered, video: emb[0], playUrl: emb[0],
+    subtitles: [], parts: [1], part: 1, source: "zdk", quality: "HD", embed: true };
+}
+
 // --- Playability check (30 Nov 2026) ---
 // "If a serial can't play, it should not be there" (user, 30 Nov).
 // Same link-finding as the resolvers, but stops at "the episode link
@@ -835,6 +881,11 @@ async function resolveFallbacksRace(epUrl, part) {
     // 2026): rescues older episodes every desi backup dropped.
     new Promise((res) => setTimeout(res, 2500)).then(() =>
       resolveViaYouTube(epUrl, part)
+    ),
+    // ZDK regional catalogue joins last (18 Dec 2026): only source
+    // covering regional Bigg Boss; embed player.
+    new Promise((res) => setTimeout(res, 2800)).then(() =>
+      resolveViaZdk(epUrl, part)
     ),
   ];
   try {
