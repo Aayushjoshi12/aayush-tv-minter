@@ -720,7 +720,7 @@ function withDeadline(promise, ms) {
     new Promise((_, rej) => setTimeout(() => rej(new Error("deadline")), ms)),
   ]);
 }
-async function resolveFallbacks(epUrl, part) {
+async function resolveFallbacksRace(epUrl, part) {
   // Staggered race: 720p sources first, 360p Vkspeed joins after
   // 1.5s if neither has answered. First success wins; if all fail,
   // rethrow YoDesi's parts error when it carried one.
@@ -728,9 +728,9 @@ async function resolveFallbacks(epUrl, part) {
     resolveViaSerialHub(epUrl, part),
     resolveViaYoDesi(epUrl, part),
     // ApneTV-network (another Desi-Tashan-like catalogue, no gate)
-    // joins at 900ms: redundancy for just-aired episodes the 720p
+    // joins at 400ms: redundancy for just-aired episodes the 720p
     // sources lag on; quality varies 360-720p by show.
-    new Promise((res) => setTimeout(res, 900)).then(() =>
+    new Promise((res) => setTimeout(res, 400)).then(() =>
       resolveViaApneTV(epUrl, part)
     ),
     new Promise((res) => setTimeout(res, 1600)).then(() =>
@@ -753,6 +753,20 @@ async function resolveFallbacks(epUrl, part) {
     throw missError("not on any fallback", errs.some((e) => !e || e.inconclusive || !/episode not found/.test(e.message || "")));
   }
 }
+// In-flight dedupe (18 Dec 2026 BB20 Ep73 false-unavailable): the
+// page gate resolve, hover prefetch and ?stream= can hit the same
+// invocation together; without sharing they triple upstream load
+// and one slow leg set timed out into a false "unavailable".
+const RESOLVE_INFLIGHT = new Map();
+function resolveFallbacks(epUrl, part) {
+  const key = canonicalEpKey(epUrl) + "|" + part;
+  if (RESOLVE_INFLIGHT.has(key)) return RESOLVE_INFLIGHT.get(key);
+  const p = resolveFallbacksRace(epUrl, part).finally(() => {
+    if (RESOLVE_INFLIGHT.get(key) === p) RESOLVE_INFLIGHT.delete(key);
+  });
+  RESOLVE_INFLIGHT.set(key, p);
+  return p;
+}
 async function checkPlayable(epUrl) {
   epUrl = normalizeEpUrl(epUrl);
   const cacheKey = canonicalEpKey(epUrl);
@@ -768,7 +782,7 @@ async function checkPlayable(epUrl) {
   if (CHECK_INFLIGHT.has(cacheKey)) return CHECK_INFLIGHT.get(cacheKey);
   const p = (async () => {
     try {
-      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 8500);
+      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 15000);
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
@@ -891,7 +905,7 @@ module.exports = async (req, res) => {
       for (let att = 0; att < candidates.length; att++) {
         let alt = candidates[att];
         if (!alt) {
-          alt = await withDeadline(resolveFallbacks(epUrl2, part2), 8500);
+          alt = await withDeadline(resolveFallbacks(epUrl2, part2), 15000);
           RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
         if (/\.m3u8/.test(alt.video) || alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
@@ -1291,18 +1305,23 @@ module.exports = async (req, res) => {
     // trying them serially, which stacked their timeouts past the
     // function limit on dead episodes (6 Dec 2026).
     try {
-      const alt = await withDeadline(resolveFallbacks(epUrl, part), 8500);
+      const alt = await withDeadline(resolveFallbacks(epUrl, part), 15000);
       RESOLVE_CACHE.set(canonicalEpKey(epUrl) + "|" + part, { at: Date.now(), alt });
       if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: alt.source });
       return json(res, 200, alt, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
     } catch (e2) {
-      if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: null });
+      // Only a definitive all-sources-absent verdict may poison
+      // the check cache; deadline/inconclusive is transient and
+      // must never make a playable episode read unavailable.
+      const definitive = !!(e2 && !e2.inconclusive && e2.message !== "deadline" && !e2.parts);
+      if (part === 1 && definitive) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: null });
       if (e2 && e2.parts) {
-        return json(res, 404, { error: "part " + part + " not available", parts: e2.parts });
+        return json(res, 404, { error: "part " + part + " not available", parts: e2.parts, definitive: false });
       }
       return json(res, 502, {
         error: "Could not play this episode yet. Please try again later.",
-      });
+        definitive,
+      }, { "Cache-Control": "no-store" });
     }
   }
 };
