@@ -2619,6 +2619,54 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: deps.every((d) => d.status >= 200 && d.status < 400), service: "resolve-movie", cold: !globalThis.__rmWarm, uptimeMs: Math.round(process.uptime() * 1000), deps, ts: new Date().toISOString() });
   }
 
+  // --- Slim browse catalogs (?catalog=popular|series-top|movie-top) ---
+  // 18 Dec audit: the 3 raw Cinemeta catalogs the Movies home page
+  // fetched on every load totalled ~971KB decoded / ~179KB wire
+  // (series-top alone 596KB, 84% of it per-episode `videos` the page
+  // never reads; links/trailers/cast likewise unused), median ~1.6s,
+  // and browse rendering waited on them. This proxy keeps only the
+  // fields the page uses (~77KB decoded / ~11KB gzip total, -92%),
+  // caches in-instance for 1h, and lets the CDN cache it
+  // (s-maxage + stale-while-revalidate) so repeat loads skip both
+  // Cinemeta and this function. IDs/fields the race/search use are
+  // untouched; detail/hero still fetch full meta by title as before.
+  // Upstream failure serves the stale copy if one exists, else 502
+  // so the page falls back to fetching Cinemeta directly.
+  if (q.catalog) {
+    const CATALOGS = {
+      "popular": "https://v3-cinemeta.strem.io/catalog/movie/popular.json",
+      "series-top": "https://v3-cinemeta.strem.io/catalog/series/top.json",
+      "movie-top": "https://v3-cinemeta.strem.io/catalog/movie/top.json",
+    };
+    const key = String(q.catalog);
+    if (!CATALOGS[key]) return res.status(400).json({ error: "Bad catalog" });
+    const cache = globalThis.__catalogCache || (globalThis.__catalogCache = {});
+    const hit = cache[key];
+    res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
+    if (hit && Date.now() - hit.at < 3600 * 1000) return res.status(200).json(hit.body);
+    try {
+      const r = await fetchWithTimeout(CATALOGS[key], { "User-Agent": "Mozilla/5.0", Accept: "application/json" }, 9000, null, 4 * 1024 * 1024);
+      if (!r || !r.ok) throw new Error("upstream " + (r && r.status));
+      const d = await r.json();
+      const metas = (Array.isArray(d && d.metas) ? d.metas : []).map((m) => {
+        const o = {};
+        for (const f of ["imdb_id", "id", "name", "type", "year", "releaseInfo", "poster", "background", "imdbRating", "genres", "popularity"]) {
+          if (m && m[f] !== undefined) o[f] = m[f];
+        }
+        if (m && m.popularities && m.popularities.moviedb !== undefined) o.popularities = { moviedb: m.popularities.moviedb };
+        return o;
+      });
+      if (!metas.length) throw new Error("empty catalog");
+      const body = { metas };
+      cache[key] = { at: Date.now(), body };
+      return res.status(200).json(body);
+    } catch {
+      if (hit) return res.status(200).json(hit.body); // stale beats empty
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(502).json({ error: "Catalog fetch failed" });
+    }
+  }
+
   // --- Real posters (?posters=tt..,tt.. | ?posterq=title) ---
   // Cinemeta/metahub poster URLs 404 for obscure titles (18 Dec
   // screenshot: rows of initials placeholders). IMDb's public
