@@ -2056,7 +2056,11 @@ async function hubDirect(filePage) {
         const j = await r.json().catch(() => null);
         const cand = j && String(j.code) === "200" && j.file
           ? directCandidate(j.file) : null;
-        if (cand && await probeDirect(cand)) return cand;
+        if (cand) {
+        const ok = await probeDirect(cand);
+        hubDirect.diag += " probe" + (ok ? "ok" : "no") + ":" + new URL(cand).hostname;
+        if (ok) return cand;
+      }
       } catch {}
     }
     return null;
@@ -2067,19 +2071,25 @@ async function hubDirect(filePage) {
   // take the first candidate that Range-probes live.
   const attempt = async () => {
     const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 12000);
+    hubDirect.diag = (hubDirect.diag || "") + " page" + pr.status;
     if (!pr.ok) return null;
     const html = await pr.text();
     const gen = (html.match(/href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
-    if (!gen) return null;
+    if (!gen) { hubDirect.diag += " nogen"; return null; }
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
       { "User-Agent": UA, Referer: u.href }, 15000);
+    hubDirect.diag += " gen" + gr.status;
     if (!gr.ok) return null;
     const gHtml = await gr.text();
     for (const m of gHtml.matchAll(/<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
       const text = m[2].replace(/<[^>]+>/g, " ");
       if (!/download/i.test(text) || /telegram/i.test(text)) continue;
       const cand = directCandidate(m[1].replace(/&amp;/g, "&"));
-      if (cand && await probeDirect(cand)) return cand;
+      if (cand) {
+        const ok = await probeDirect(cand);
+        hubDirect.diag += " probe" + (ok ? "ok" : "no") + ":" + new URL(cand).hostname;
+        if (ok) return cand;
+      }
     }
     return null;
   };
@@ -3785,6 +3795,7 @@ export default async function handler(req, res) {
       }
       const direct = filePage ? await hubDirect(filePage).catch(() => null) : null;
       if (!direct) {
+        res.setHeader("X-Dl-Diag", String(hubDirect.diag || "none").slice(0, 300));
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(502).send(
           "<!doctype html><title>Download unavailable</title>" +
