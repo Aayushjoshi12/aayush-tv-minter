@@ -144,7 +144,15 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
 const FETCH_MS = 5000;
-const CACHE_TTL_MS = 30000;
+// 60s (was 30s, 18 Dec 2026 perf audit): a rebuild costs ~3.9s
+// (12 collector legs, slowest ~3.5s) and the list client polls
+// every 45s, so a 30s TTL made almost every origin poll pay the
+// full rebuild (cold list measured 4.48s, cold single 4.57s).
+// 60s halves rebuilds for that poller while staying under the
+// client's 90s stale-hero threshold; serve-time revalidation
+// (status recompute + ESPN FT check at age>=5s) still runs on
+// every serve, so finished matches still drop immediately.
+const CACHE_TTL_MS = 60000;
 
 const TVAPP_API = "https://mret.balenshah.tech/tvapp-api";
 const FB_API = "https://mret.balenshah.tech/footybite-api";
