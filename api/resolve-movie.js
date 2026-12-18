@@ -1405,13 +1405,14 @@ async function imdbLookup(imdbId) {
   // fallback entry (e.g. the movie endpoint answers a series id
   // with a "Mirror" record that has no year). Only accept a
   // result with a real name AND a year.
+  // year absent on newer metas (Griffin: year null, releaseInfo 2025)
   const meta = results.find(
-    (m) => m && m.name && m.year && String(m.year).trim()
+    (m) => m && m.name && String(m.year || m.releaseInfo || "").trim()
   );
   if (!meta) return null;
   // Series years come as a range ("2008–2013"); keep the first
   // year for matching the index.
-  const yearM = /(\d{4})/.exec(String(meta.year));
+  const yearM = /(\d{4})/.exec(String(meta.year || meta.releaseInfo));
   return {
     name: meta.name,
     year: yearM ? yearM[1] : "",
@@ -2802,7 +2803,8 @@ export default async function handler(req, res) {
         !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/player-4aq\.pages\.dev\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
+        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/vidlink\.pro\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
       ) {
         return res.status(400).json({ error: "Bad embed URL" });
       }
@@ -3322,12 +3324,14 @@ export default async function handler(req, res) {
         // Prefer the exact year when the index has several films
         // with the same name (e.g. Dune 1984 vs Dune 2021).
         const exact = meta.year
-          ? items.filter((i) => i.year === meta.year)
+          ? items.filter((i) => Math.abs(+i.year - +meta.year) <= 1)
           : [];
+        const out = exact.length ? exact : items.length ? items
+          : [{ title: meta.name, year: meta.year, series: meta.type === "series", imdb: "tt" + imdbM[1], siteName: "", poster: "" }];
         return res.status(200).json({
           ok: true,
           source: "moviesmod",
-          items: exact.length ? exact : items,
+          items: out,
           resolvedTitle: meta.name,
           resolvedYear: meta.year,
           resolvedType: meta.type,
