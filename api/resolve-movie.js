@@ -4037,14 +4037,26 @@ export default async function handler(req, res) {
           "display:grid;place-items:center;height:100vh;margin:0;text-align:center'>" +
           "<div><h2>Preparing your download…</h2>" +
           "<p id='st'>Finding a live file server. Keep this tab open.</p>" +
+          "<p id='dl' style='display:none'><a id='dla' href='#' " +
+          "style='color:#8ab4ff'>Try direct download</a></p>" +
           "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
           "<script>(async()=>{const st=document.getElementById('st');" +
-          "const seen=new Set();const until=Date.now()+120000;" +
+          "const t0=Date.now();const until=t0+120000;let tries=0;" +
           // Quota-dead = 403 JSON body (content-type lies as
-          // text/html) and quota flips per hit: inspect the
-          // body, require two back-to-back live ranges, else
-          // reject and the loop moves to the NEXT candidate.
-          "async function once(u,range){try{const r=await fetch(u,{headers:{Range:range}});" +
+          // text/html, and no CORS header, so the probe fetch
+          // throws); live 206s send CORS *. Quota flips per
+          // hit and candidates are deterministic per file
+          // page (same ~3 every batch, measured 19 Dec), so
+          // NEVER mark a candidate seen — re-probe the same
+          // ones each round until one flips live. Every
+          // fetch is time-boxed: an unanswered probe used to
+          // stall this page forever (2160p especially).
+          "async function tfetch(u,opts,ms){const c=new AbortController();" +
+          "const t=setTimeout(()=>c.abort(),ms);" +
+          "try{return await fetch(u,{...opts,signal:c.signal,cache:'no-store'})}" +
+          "finally{clearTimeout(t)}}" +
+          "async function once(u,range){try{" +
+          "const r=await tfetch(u,{headers:{Range:range}},8000);" +
           "const ct=r.headers.get('content-type')||'';" +
           "const cl=parseInt(r.headers.get('content-length')||'0',10);" +
           "const tot=parseInt(((r.headers.get('content-range')||'').match(/\\/(\\d+)\\s*$/)||[])[1]||'0',10);" +
@@ -4056,20 +4068,29 @@ export default async function handler(req, res) {
           "if(/^(text\\/|application\\/(json|xml|xhtml))/i.test(ct))return false;" +
           "return r.status===206?(!tot||tot>10485760):(r.status===200&&cl>10485760)" +
           "}catch(e){return false}}" +
-          "async function live(u){return await once(u,'bytes=0-1023')&&await once(u,'bytes=1048576-1049599')}" +
+          // Two back-to-back ranges early (stability proof);
+          // after 20s accept one — quota flips per hit, so
+          // demanding two mostly rejects live servers, and
+          // the download navigation is another hit anyway.
+          "async function live(u){if(!await once(u,'bytes=0-1023'))return false;" +
+          "return Date.now()-t0>20000||await once(u,'bytes=1048576-1049599')}" +
           "let won=false;" +
           "async function batch(){try{" +
-          "const j=await (await fetch(location.href+(location.search?'&':'?')+'json=1')).json();" +
-          "const cs=(j.candidates||[]).filter(c=>!seen.has(c));" +
-          "cs.forEach(c=>seen.add(c));" +
-          "st.textContent='Checking '+seen.size+' file servers…';" +
+          "const j=await (await tfetch(location.href+" +
+          "(location.search?'&':'?')+'json=1',{},20000)).json();" +
+          "const cs=[...new Set(j.candidates||[])];" +
+          "if(cs.length&&Date.now()-t0>15000){" +
+          "const a=document.getElementById('dla');a.href=cs[0];" +
+          "document.getElementById('dl').style.display='block'}" +
+          "tries+=cs.length;" +
+          "st.textContent='Checking file servers… ('+tries+' checks)';" +
           "await Promise.all(cs.map(async c=>{if(!won&&await live(c)&&!won){won=true;" +
           "st.textContent='Download starting — check your downloads.';location.href=c}}))" +
           "}catch(e){}}" +
-          "while(Date.now()<until&&!won){" +
-          "await Promise.all([batch(),batch(),batch()]);" +
-          "if(!won)st.textContent='Servers busy, trying more… ('+seen.size+' checked)'}" +
-          "st.textContent='Every file server is at its limit right now. Tap Retry or pick another quality.';" +
+          "while(Date.now()<until&&!won){await batch();" +
+          "if(!won){st.textContent='Servers busy, trying again… ('+tries+' checks)';" +
+          "await new Promise(r=>setTimeout(r,400))}}" +
+          "if(!won)st.textContent='Every file server is at its limit right now. Tap Retry, Try direct download, or pick another quality.';" +
           "})()</script>");
       }
       // Only a Range-probe-verified live file is redirected to;
