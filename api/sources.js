@@ -46,13 +46,9 @@
 //   fly       ref = FlyEmbed IframeURL (iframe only — its ticket
 //             URL is built at runtime inside an obfuscated player
 //             script; the embed still works)
-//   bintv     ref = BINTV event embed URL (bintvapps.pages.dev/
-//             embed/<match>/<channel>) or a direct manifest URL
-//             from the GitHub feed; resolved at click time via
-//             the app's public streams API to a native HLS or
-//             DASH+ClearKey link. Event-specific (the app maps
-//             named channels onto each match), never a channel
-//             feed, and never iframed (their player carries ads).
+//   bintv     ref = BINTV event embed URL, resolved at click time to
+//             a direct DASH manifest + ClearKey from the page's
+//             STREAM object; iframe field = the embed URL
 //   livetv    ref = LiveTV gowm.php URL, resolved at click time to a
 //             direct .m3u8 from the webplayer's P2P page (tvope
 //             events only — the gowm page's own link, plus the
@@ -163,78 +159,22 @@ const PIT_API = "https://pitsport.st/api/v1";
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // BinTV's old JSON API (api.bintv.link) is dead — it does not even
 // answer (verified 7 Dec 2026). The current BinTV app
-// (bintvapps.pages.dev, rev-eng 12 Dec 2026) is fed by its own
-// public JSON API: GET /api/public/streams lists ~227 matches
-// (105 with streams at check), each stream a named channel
-// (NO DELAY / Willow AQ / TNT SPORTS - AQ ...) already mapped by
-// the app onto that match, as an embed ref
-// bintvapps.pages.dev/embed/<match>/<channel>. Click-time:
-// GET /api/public/streams?match=<m>&channel=<c> returns
-// playback {url, kid?, key?} — native HLS (CORS echoes the site
-// origin) or DASH+ClearKey (CORS *, up to 1080p in samples).
-// No standalone channel list/EPG exists in that API
-// (channelCount 0), so channel mapping comes from the app's own
-// per-match stream assignments, never from guessing a channel.
-// The GitHub Sports_data.json below is kept as a second leg: it
-// still carries direct manifest URLs for a few cricket events
-// the app API misses. Its start times are Bangladesh wall-clock
-// (UTC+6), format "2026-12-12 08:20:00 AM" (older
-// "05/12/2026 06:33:00 PM" also parsed). NOTE: most upcoming
-// football events in the GitHub feed carry ZERO streams, and the
-// old parser only knew the DD/MM/YYYY format, so upcoming events
-// were dropped — together that is why only ~5 live matches ever
-// showed a bintv server before 12 Dec 2026.
-// BINTV moved house 15 Dec 2026: bintvappss.lovable.app 404s
-// (old /api/public/streams gone). New home bintv.lovable.app is
-// a TanStack SSR app; its public homepage embeds every match
-// (slug/sport/status/kickoff/teams) with per-commentator direct
-// HLS streamUrl + backupUrls in the serialized page data. The
-// data server-function route is CSRF-guarded (403 cross-origin),
-// so the collector reads the public homepage instead — no gate
-// defeated. Manifests are CORS-reflecting and play natively.
-// Permanent/self-healing resolver (15 Dec 2026, round 24):
-// BINTV moved twice in days (bintvappss.lovable.app 404 ->
-// bintv.lovable.app), each time breaking the leg until a code
-// push. Now the collector probes an ordered candidate list,
-// caches the winning host+shape, and on 404/empty/unparseable
-// fails over to the next candidate (parallel probe) plus any
-// bintv* host linked from a fetched landing page (discovery:
-// a move announced by redirect/link is picked up with no
-// push). Adding a future host = ONE line in BINTV_HOSTS below,
-// or no push at all via Vercel env BINTV_EXTRA_HOSTS (comma
-// list, prepended). BINTV_HOSTS_OVERRIDE replaces the list
-// (ops/testing). A brand-new domain nobody links to cannot be
-// discovered without external search — that is the honest
-// limit; everything short of it self-heals.
-const BINTV_HOSTS = [
-  "https://bintv.lovable.app",      // current home (15 Dec 2026)
-  "https://bintvappss.lovable.app", // previous app host (404 at check)
-  "https://bintvapps.pages.dev",    // earlier app/embed host
-  "https://bintv.app",              // bintv.link/bintv.cc redirect here
-  "https://bintv.cc",
-  "https://bintv.link",
-  "https://bintv-app.pages.dev",    // linked from bintv.app
-];
-function bintvCandidates() {
-  const env = (v) => String(process.env[v] || "").split(",")
-    .map((x) => x.trim().replace(/\/$/, "")).filter((x) => /^https:\/\//.test(x));
-  const over = env("BINTV_HOSTS_OVERRIDE");
-  const base = over.length ? over : [...env("BINTV_EXTRA_HOSTS"), ...BINTV_HOSTS];
-  return [...new Set(base)];
-}
-const BINTV_HOME = BINTV_HOSTS[0] + "/";
+// (bintvapps.pages.dev) is fed by this public Sports_data.json on
+// GitHub: ~190 events with direct .m3u8/.mpd stream URLs, ClearKey
+// kid/key pairs for the DASH sources, and start times in Bangladesh
+// wall-clock (UTC+6). That feed is the bintv leg's source now.
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
-// s4u removed 12 Dec 2026 (round 19): playback is gated behind
-// the provider's anti-scrape browser check (proof-of-work +
-// layout/automation signals; POST /api/watch without clearance
-// returns 403 gate_failed, gate/watch POSTs send no CORS, the
-// player page is frame-ancestors 'self', and every manifest
-// from the public watch API 403s). No route that does not
-// defeat that gate exists, so the leg/resolve are gone rather
-// than offering dead servers. Do not re-add on the old
-// "CORS * playlist" assumption -- re-prove manifest playback
-// in a real browser first.
+// Sports4U (sports4u.st, added 7 Dec 2026): a fixtures site with a
+// documented public API. /api/events/watchable lists events that
+// have streams; /api/events/<id>/watch returns health-checked
+// stream groups whose URLs are sports4u's own proxied HLS
+// (/watch/<ref>/live.m3u8 -> edge1.sports4u.st, CORS * on playlist
+// and segments — verified from the sandbox), so they play natively
+// in the player with no embed and no ads. The API wants a
+// same-site Referer from non-browser clients.
+const S4U_API = "https://sports4u.st/api";
+const S4U_ORIGIN = "https://sports4u.st";
 const BINTV_REFERER = "https://bintv-sources.pages.dev/";
 const DADDY_HOME = "https://thedaddy.li/";
 const LIVETV_WIDGET =
@@ -625,9 +565,14 @@ function json(res, status, obj) {
     // snapshotAt/ageSec so the client can drop an older snapshot.
     status>=400?"no-store":"public, max-age=0, s-maxage=10, stale-while-revalidate=20"
   );
+  const body = JSON.stringify(obj);
+  if (status === 200 && obj && obj.snapshotAt) {
+    const etag = '"' + obj.snapshotAt + "-" + (obj.offset || 0) + "-" + (obj.limit || 0) + "-" + body.length + '"';
+    res.setHeader("ETag", etag);
+  }
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify(obj));
+  res.end(body);
 }
 
 // Resolved links are signed and time-limited: never cached.
@@ -965,32 +910,16 @@ const LIVE_CAP_SEC = [
 ];
 function liveCapSec(sportHint) {
   const h = String(sportHint || "");
-  // Long sports are capped by FORMAT (12 Dec 2026): uncapped
-  // cricket kept Nepal v Jersey (ODI, finished 5.9h after start)
-  // LIVE on the BINTV app flag at 6.2h. Test cricket gets a full
-  // day's play; one-day formats 6h; T20 4h.
-  if (/cricket|test international|big bash|qualifier playoff|one[- ]day|\bodi\b|asia cup/i.test(h)) {
-    if (/\btest\b|trans[- ]tasman|ashes/i.test(h)) return 9 * 3600;
-    // T20-format competitions whose name carries no "T20" word
-    // (12 Dec 2026: ACC Women's U19 Asia Cup is a 20-over event,
-    // but the hint "Cricket" alone gave it the 6h one-day cap,
-    // so UAE v Nepal U19 Women stayed LIVE ~2h past the finish,
-    // looking like a men's senior fixture). Men's U19 Asia Cup
-    // is 50-over, so the U19 pattern requires the women's side.
-    if (/t20|big bash|twenty20|women'?s?\s+u-?19|u-?19\s+women|women'?s?\s+asia cup|indian premier|\bipl\b|pakistan super|caribbean premier|lanka premier|bangladesh premier|women'?s?\s+premier|the hundred|major league cricket|\bsa20\b/i.test(h)) return 4 * 3600;
-    return 6 * 3600;
-  }
-  if (/tennis|golf/i.test(h)) return 8 * 3600;
-  if (/baseball|mlb/i.test(h)) return 5 * 3600;
+  if (/cricket|tennis|golf|baseball|mlb/i.test(h)) return null; // long sports uncapped
   for (const [re, cap] of LIVE_CAP_SEC) if (re.test(h)) return cap;
   return 3 * 3600; // unknown hint: padded slot length, never forever
 }
 function statusFor(startTs, endsAt, sportHint) {
   if (typeof startTs !== "number" || !startTs) return null;
   const now = Math.floor(Date.now() / 1000);
+  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + 3 * 3600;
   const cap = liveCapSec(sportHint);
-  let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + cap;
-  end = Math.min(end, startTs + cap);
+  if (cap) end = Math.min(end, startTs + cap);
   if (now >= startTs && now < end) return "live";
   if (startTs > now && startTs <= now + 24 * 3600) return "upcoming"; // 24h window (7 Dec 2026: 12h hid tomorrow's slate, list fell 426 -> 107)
   return null;
@@ -1021,7 +950,6 @@ function statusFor(startTs, endsAt, sportHint) {
 // channel-only past kickoff is finished, not "upcoming".
 const PROVEN_KINDS = new Set([
   "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
-  "bintv", // event-specific native since 12 Dec 2026 (app-mapped)
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -1054,15 +982,7 @@ function finalStatus(status, startTs, sources, sportHint) {
     return status;
   }
   if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
-    // BINTV app-LIVE exemption (12 Dec 2026): the app flags the
-    // match LIVE itself and long cricket runs past the generic
-    // 3h window (Australia v NZ still live 6h+ after start) —
-    // every BINTV live match must list. Bounded at 12h from
-    // kickoff so a stale snapshot cannot keep it forever; the
-    // next build without the app LIVE flag drops it.
-    const bintvLive = (sources || []).some((x) => x && x.kind === "bintv") &&
-      now - startTs < liveCapSec(sportHint);
-    if (!bintvLive) return "finished"; // past live window
+    return "finished"; // past live window
   }
   if (!hasProvenSource(sources)) {
     // Channel-only live match (7 Dec 2026): list it live with its
@@ -1234,6 +1154,13 @@ function validateResolveInput(kind, ref, iframeUrl) {
       // body is only parsed for its STREAM object, never echoed.
       const u = parsePublicUrl(ref, true);
       return u ? { ref, iframeUrl: "" } : null;
+    }
+    case "s4u": {
+      // ref = a sports4u event id ("espn:soccer:all:401912589",
+      // "s365:4733519"): provider prefix + colon-separated id.
+      return /^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(ref)
+        ? { ref, iframeUrl: "" }
+        : null;
     }
     case "livetv": {
       const u = parsePublicUrl(ref, true);
@@ -1520,68 +1447,36 @@ async function resolveBintv(ref) {
   }
   if (/\.m3u8($|\?)/i.test(streamUrl)) return { kind: "hls", url: streamUrl };
   // Legacy refs (pre-feed): an embed page whose STREAM object is
-  // extracted below. Permanent resolver: if the ref's host is
-  // dead/moved, retry the same embed path on every candidate
-  // host, then the old public-API playback shape
-  // (/api/public/streams?match=&channel=) on each candidate —
-  // a host move must not strand already-listed servers.
-  const embedUrls = [rawRef];
-  try {
-    const u = new URL(rawRef);
-    for (const h of bintvCandidates()) {
-      if (new URL(h).hostname !== u.hostname) embedUrls.push(h + u.pathname);
-    }
-    const em = u.pathname.match(/\/embed\/([^/]+)\/([^/?#]+)/);
-    if (em) {
-      for (const h of bintvCandidates()) {
-        embedUrls.push(h + "/api/public/streams?match=" +
-          encodeURIComponent(em[1]) + "&channel=" + encodeURIComponent(em[2]));
-      }
-    }
-  } catch (e) {}
+  // extracted below.
+  const embedUrl = rawRef;
   let html = "";
-  for (const embedUrl of [...new Set(embedUrls)]) {
-    try {
-      const r = await fetchWithTimeout(embedUrl, 3000, {
-        headers: { Referer: BINTV_REFERER },
-      });
-      if (!r.ok) continue;
-      html = await r.text();
-      // API playback shape: {playback:{url,kid,key}} or {url,...}
-      try {
-        const j = JSON.parse(html);
-        const pb = (j && (j.playback || j.data || j)) || {};
-        if (pb && typeof pb.url === "string" && parsePublicUrl(pb.url, false)) {
-          if (/\.mpd($|\?)/i.test(pb.url)) {
-            const key = pb.kid && pb.key ? [String(pb.kid), String(pb.key)] : null;
-            return { kind: "dash", url: pb.url, key };
-          }
-          if (/\.m3u8($|\?)/i.test(pb.url)) return { kind: "hls", url: pb.url };
-        }
-      } catch (e) { /* not JSON: STREAM object below */ }
-      if (/var\s+STREAM\s*=/.test(html)) break;
-      html = "";
-    } catch (e) { /* try next candidate */ }
+  try {
+    const r = await fetchWithTimeout(embedUrl, 3000, {
+      headers: { Referer: BINTV_REFERER },
+    });
+    if (!r.ok) return { kind: "iframe", url: embedUrl };
+    html = await r.text();
+  } catch (e) {
+    return { kind: "iframe", url: embedUrl };
   }
-  if (!html) return null; // no iframe fallback: ad-carrying player
   const m = html.match(/var\s+STREAM\s*=\s*(\{[^<]*?\})\s*;?\s*</) ||
     html.match(/var\s+STREAM\s*=\s*(\{[\s\S]*?\})\s*;?\n/);
-  if (!m) return null; // no iframe fallback: ad-carrying player
+  if (!m) return { kind: "iframe", url: embedUrl };
   let s = null;
   try {
     s = JSON.parse(m[1]);
   } catch (e) {
-    return null; // no iframe fallback: ad-carrying player
+    return { kind: "iframe", url: embedUrl };
   }
   if (!s || typeof s.url !== "string" || !parsePublicUrl(s.url, false)) {
-    return null; // no iframe fallback: ad-carrying player
+    return { kind: "iframe", url: embedUrl };
   }
   if (s.kind === "dash") {
     const key = Array.isArray(s.key) && s.key.length === 2 ? [String(s.key[0]), String(s.key[1])] : null;
     return { kind: "dash", url: s.url, key };
   }
   if (s.kind === "hls") return { kind: "hls", url: s.url };
-  return null; // no iframe fallback: ad-carrying player
+  return { kind: "iframe", url: embedUrl };
 }
 
 // Race a list of fetches; return the first {url, text} with
@@ -1901,6 +1796,49 @@ async function resolveTaifood(ref) {
   return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
 }
 
+async function resolveS4u(ref) {
+  // Click-time: ask sports4u for the event's current streams and
+  // take the best playable one. data.best is the provider's own
+  // top pick; otherwise the groups' streams in order, health
+  // "good" first. The streamUrl is their proxied HLS path — the
+  // absolute URL 302s to their edge, which serves CORS *.
+  const id = String(ref || "").trim();
+  if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(id)) return null;
+  let data = null;
+  try {
+    const r = await fetchGuarded(
+      S4U_API + "/events/" + encodeURIComponent(id) + "/watch",
+      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+      4000,
+      512 * 1024
+    );
+    if (!r.ok) return null;
+    data = JSON.parse(await r.text());
+  } catch (e) {
+    return null;
+  }
+  const d = data && data.data;
+  if (!d || d.ended) return null;
+  const pick = (s) =>
+    s && typeof s.streamUrl === "string" && s.streamUrl.startsWith("/watch/")
+      ? { kind: "hls", url: S4U_ORIGIN + s.streamUrl }
+      : null;
+  const best = pick(d.best);
+  if (best) return best;
+  const all = [];
+  for (const g of d.groups || []) for (const s of g.streams || []) all.push(s);
+  all.sort((a, b) => {
+    const ga = a && a.health && a.health.status === "good" ? 0 : 1;
+    const gb = b && b.health && b.health.status === "good" ? 0 : 1;
+    return ga - gb;
+  });
+  for (const s of all) {
+    const got = pick(s);
+    if (got) return got;
+  }
+  return null;
+}
+
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "cdnlivetv":
@@ -1913,6 +1851,8 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolvePitsport(ref);
     case "bintv":
       return resolveBintv(ref);
+    case "s4u":
+      return resolveS4u(ref);
     case "livetv":
       return resolveLivetv(ref);
     case "taifood":
@@ -2246,48 +2186,16 @@ async function verifyTvapp(home, away, category, tagLeague) {
 
 const LEAGUE_TO_ESPN = [
   [/premier league/i, "soccer/eng.1"],
-  [/championship/i, "soccer/eng.2"],
-  [/laliga|la liga|primera division/i, "soccer/esp.1"],
-  [/segunda|laliga 2/i, "soccer/esp.2"],
-  [/serie b/i, "soccer/ita.2"],
+  [/laliga|la liga/i, "soccer/esp.1"],
   [/serie a/i, "soccer/ita.1"],
-  [/2\.?\s*bundesliga/i, "soccer/ger.2"],
   [/bundesliga/i, "soccer/ger.1"],
-  [/ligue 2/i, "soccer/fra.2"],
   [/ligue 1/i, "soccer/fra.1"],
   [/eredivisie/i, "soccer/ned.1"],
   [/primeira/i, "soccer/por.1"],
   [/champions league/i, "soccer/uefa.champions"],
   [/europa league/i, "soccer/uefa.europa"],
   [/fa cup/i, "soccer/eng.fa"],
-  [/j[- ]?league|japan.*league/i, "soccer/jpn.1"],
-  [/a[- ]?league/i, "soccer/aus.1"],
-  [/k[- ]?league/i, "soccer/kor.1"],
-  [/super lig/i, "soccer/tur.1"],
-  [/scottish|premiership/i, "soccer/sco.1"],
-  [/belgian|jupiler/i, "soccer/bel.1"],
-  [/swiss super/i, "soccer/sui.1"],
-  [/austrian bundesliga/i, "soccer/aut.1"],
-  [/danish|superligaen/i, "soccer/den.1"],
-  [/eliteserien/i, "soccer/nor.1"],
-  [/allsvenskan/i, "soccer/swe.1"],
-  [/ekstraklasa/i, "soccer/pol.1"],
   [/mls/i, "soccer/usa.1"],
-  [/\bnbl\b|basketball national australia/i, "basketball/nbl"],
-  [/\bnba\b/i, "basketball/nba"],
-  [/\bnhl\b/i, "hockey/nhl"],
-  [/\bnfl\b/i, "football/nfl"],
-];
-// Boards tried when the league hint maps to nothing (livetv rows
-// carry no league at all — Gamba Osaka stayed LIVE after FT,
-// 12 Dec 2026, ESPN jpn.1 already said post). Cached 30s per
-// board, fetched in parallel; only a positive post/pre/in state
-// for the exact pair changes anything (fail-open otherwise).
-const ESPN_FALLBACK_BOARDS = [
-  "soccer/jpn.1", "soccer/aus.1", "soccer/eng.2",
-  "soccer/esp.2", "soccer/ger.2", "soccer/ita.2", "soccer/fra.2",
-  "soccer/ned.1", "soccer/por.1", "soccer/sco.1", "soccer/tur.1",
-  "basketball/nbl", "basketball/nba", "hockey/nhl",
 ];
 // Full-time cross-check for a merged LIVE football match in a
 // known league, whatever collector supplied the source. Event
@@ -2296,29 +2204,14 @@ const ESPN_FALLBACK_BOARDS = [
 // the 2.5h cap alone cannot catch a match that ended at ~2h.
 // Fail-open when ESPN is unreachable or cannot find the fixture
 // (name variants); only a positive post/pre state changes it.
-async function verifyMergedLive(home, away, league, sport, startTs) {
+async function verifyMergedLive(home, away, league, sport) {
   const hint = String(league || "") + " " + String(sport || "");
   const hit = LEAGUE_TO_ESPN.find(([re]) => re.test(hint));
-  let ev = null;
-  if (hit) {
-    const boards = await espnBoards(hit[1]);
-    if (!boards.length) return "keep";
-    ev = espnFindEvent(boards, home, away);
-  } else {
-    const all = await Promise.all(
-      ESPN_FALLBACK_BOARDS.map((p) => espnBoards(p).catch(() => [])));
-    for (const boards of all) {
-      ev = espnFindEvent(boards, home, away);
-      if (ev) break;
-    }
-  }
+  if (!hit) return "keep";
+  const boards = await espnBoards(hit[1]);
+  if (!boards.length) return "keep";
+  const ev = espnFindEvent(boards, home, away);
   if (!ev) return "keep";
-  // Same teams, different fixture (cup vs league same week):
-  // only trust the state when ESPN's date is near our start.
-  if (startTs && ev.date) {
-    const evTs = Math.floor(Date.parse(ev.date) / 1000);
-    if (Number.isFinite(evTs) && Math.abs(evTs - startTs) > 6 * 3600) return "keep";
-  }
   const state = ((ev.status || {}).type || {}).state || "";
   if (state === "post") return "finished";
   if (state === "pre") return "upcoming";
@@ -2536,304 +2429,25 @@ async function collectFlyembed() {
   return [];
 }
 
-
-function parseBintvHome(html) {
-  const text = String(html || "");
-  const starts = [];
-  const re = /\{slug:"[^"]+",matchId:"[^"]+",sportId:\d+,sport:"/g;
-  let m;
-  while ((m = re.exec(text)) !== null) starts.push(m.index);
-  const field = (chunk, key) => {
-    const mm = chunk.match(new RegExp(key + ':"((?:[^"\\\\]|\\\\.)*)"'));
-    if (!mm) return "";
-    try { return JSON.parse('"' + mm[1] + '"'); } catch (e) { return mm[1]; }
-  };
-  const cleanTeam = (n) => String(n || "").trim()
-    .replace(/^CLB\s+/i, "")
-    .replace(/^Câu lạc bộ bóng đá\s+/i, "")
-    .trim();
-  const matches = [];
-  for (let i = 0; i < starts.length; i++) {
-    const chunk = text.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : starts[i] + 4000);
-    const home = cleanTeam(field(chunk, "homeTeam"));
-    const away = cleanTeam(field(chunk, "awayTeam"));
-    const kickoff = Number((chunk.match(/kickoff:(\d+)/) || [])[1] || 0);
-    if (!home || !away || !kickoff) continue;
-    const primaries = [...chunk.matchAll(/streamUrl:"(https:[^"]+)"/g)].map((x) => x[1]);
-    const backups = [...chunk.matchAll(/backupUrls:\$R\[\d+\]=\["(https:[^"]+)"/g)].map((x) => x[1]);
-    const urls = [...new Set([...primaries, ...backups])]
-      .filter((u) => /\.(m3u8|mpd)($|\?)/i.test(u));
-    if (!urls.length) continue;
-    matches.push({
-      teamA: { name: home },
-      teamB: { name: away },
-      tournament: { name: field(chunk, "competition") },
-      category: field(chunk, "sport"),
-      status: /isLive:!0/.test(chunk) ? "Live" : field(chunk, "status"),
-      startTime: new Date(kickoff).toISOString(),
-      streams: urls.map((url) => ({ url, name: "" })),
-    });
-  }
-  return matches;
-}
-
-// Last-good BINTV app payload per warm instance. The app API
-// answers in 2.6-4.4s (175KB, measured 12 Dec 2026) against the
-// old 4s leg cap, so the leg flapped 160 -> 8 sources between
-// polls: a timed-out app fetch left only the GitHub feed, and
-// that degraded non-empty result overwrote legMemo's last-good.
-// Now: 9s fetch + 10s leg cap (buildOut), and a failed fetch
-// reuses this payload (<=30 min; statuses recomputed from
-// kickoff/app flag every collect, so nothing finished revives
-// past the 12h bound in finalStatus).
-// Multi-shape extraction (round 24): try every verified data
-// shape on a candidate host, strict-validated, so a shape or
-// host change degrades to the next shape/host instead of an
-// empty leg. Shapes: (1) public API JSON {matches:[{teamA,
-// teamB,streams:[{url}]}]}, (2) homepage serialized match data
-// (parseBintvHome). Garbage never becomes servers: a match
-// needs two real team names, a parseable start (or LIVE flag),
-// and https manifest/embed stream URLs.
-function validBintvMatches(matches) {
-  return (Array.isArray(matches) ? matches : []).filter((m) => {
-    if (!m || !Array.isArray(m.streams) || !m.streams.length) return false;
-    const a = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
-    const b = m.teamB && m.teamB.name ? String(m.teamB.name).trim() : "";
-    const title = String(m.title || "").trim();
-    if (!((a && b && a !== b) || title)) return false;
-    const hasStream = m.streams.some((st) =>
-      /^https:\/\/[^\s]+\.(m3u8|mpd)($|\?)/i.test(String((st && st.url) || "")) ||
-      /\/embed\/[^/]+\/[^/?#]+$/.test(String((st && st.url) || "")) ||
-      /iframe/i.test(String((st && st.type) || "")));
-    return hasStream;
-  });
-}
-function parseBintvApi(text) {
-  try {
-    const j = JSON.parse(text);
-    const matches = Array.isArray(j) ? j : j && j.matches;
-    return validBintvMatches(matches);
-  } catch (e) { return []; }
-}
-// Discovery: bintv* hosts linked from a fetched page join the
-// candidate queue — a move announced by link/redirect heals
-// itself. Bounded, https only, hostname must contain "bintv".
-function discoverBintvHosts(html, into) {
-  const re = /https:\/\/([a-z0-9.-]*bintv[a-z0-9.-]*\.[a-z]{2,})/gi;
-  let m;
-  while ((m = re.exec(String(html || ""))) !== null && into.length < 12) {
-    const host = "https://" + m[1].toLowerCase();
-    if (!into.includes(host)) into.push(host);
-  }
-  return into;
-}
-let bintvWinner = null; // {host, shape} last healthy candidate
-let bintvHealth = { host: null, shape: null, lastOkAt: null, probes: [] };
-async function probeBintvHost(host, ms) {
-  // Both shapes in parallel; first parseable wins.
-  const tries = await Promise.all([
-    fetchText(host + "/api/public/streams", ms, 2 * 1024 * 1024)
-      .then((t) => ({ shape: "api", matches: parseBintvApi(t), html: "" }))
-      .catch(() => ({ shape: "api", matches: [], html: "" })),
-    fetchText(host + "/", ms, 2 * 1024 * 1024)
-      .then((t) => ({ shape: "home", matches: validBintvMatches(parseBintvHome(t)), html: t }))
-      .catch(() => ({ shape: "home", matches: [], html: "" })),
-  ]);
-  const hit = tries.find((t) => t.matches.length);
-  return { host, ok: !!hit, shape: hit ? hit.shape : null,
-    matches: hit ? hit.matches : [],
-    html: (tries.find((t) => t.html) || {}).html || "" };
-}
-async function fetchBintvApp() {
-  const candidates = bintvCandidates();
-  const ordered = bintvWinner && candidates.includes(bintvWinner.host)
-    ? [bintvWinner.host, ...candidates.filter((h) => h !== bintvWinner.host)]
-    : candidates;
-  const probes = [];
-  // Fast path: known winner (or first candidate) alone, as before.
-  const first = await probeBintvHost(ordered[0], 9000);
-  probes.push({ host: first.host, ok: first.ok, shape: first.shape, n: first.matches.length });
-  if (first.ok) {
-    bintvWinner = { host: first.host, shape: first.shape };
-    bintvHealth = { host: first.host, shape: first.shape,
-      lastOkAt: Date.now(), probes };
-    return first.matches;
-  }
-  // Failover: remaining candidates + discovered linked hosts,
-  // probed in parallel with short timeouts.
-  const queue = ordered.slice(1);
-  discoverBintvHosts(first.html, queue);
-  const results = await Promise.all(queue.map((h) => probeBintvHost(h, 6000)));
-  for (const r of results) {
-    probes.push({ host: r.host, ok: r.ok, shape: r.shape, n: r.matches.length });
-    discoverBintvHosts(r.html, queue);
-  }
-  let hit = results.find((r) => r.ok);
-  if (!hit) {
-    const extra = queue.filter((h) => !ordered.includes(h) &&
-      !results.some((r) => r.host === h));
-    if (extra.length) {
-      const r2 = await Promise.all(extra.map((h) => probeBintvHost(h, 6000)));
-      for (const r of r2) probes.push({ host: r.host, ok: r.ok, shape: r.shape, n: r.matches.length });
-      hit = r2.find((r) => r.ok);
-    }
-  }
-  bintvHealth = { host: hit ? hit.host : (bintvWinner && bintvWinner.host) || null,
-    shape: hit ? hit.shape : null,
-    lastOkAt: hit ? Date.now() : bintvHealth.lastOkAt, probes };
-  if (hit) { bintvWinner = { host: hit.host, shape: hit.shape }; return hit.matches; }
-  return [];
-}
-let bintvApiMemo = null; // {ts, matches}
 async function collectBintv() {
-  // Two legs, fetched in parallel, either may fail alone:
-  //  1. App API (primary, 12 Dec 2026): matches with named
-  //     channels already mapped onto each match by the app
-  //     itself — that mapping is the evidence; no channel is
-  //     ever guessed onto a fixture here. Refs are the embed
-  //     slug pair, resolved fresh at click time (resolveBintv),
-  //     so no playback URL is baked into the list. Cap 2 per
-  //     match: the app lists near-duplicate variants (NO DELAY
-  //     1..6) that would flood the server buttons.
-  //  2. GitHub feed (secondary): direct manifest URLs, kept
-  //     only for events the app API does not cover (a few
-  //     cricket fixtures at check), so the same match never
-  //     gets both legs' duplicates. Cap 2 there too.
-  const getJson = async (url, ms, cap) => {
-    try {
-      return JSON.parse(await fetchText(url, ms, cap));
-    } catch (e) {
-      return null;
-    }
-  };
-  const [parsed, feed] = await Promise.all([
-    fetchBintvApp().catch(() => []),
-    getJson(BINTV_FEED, 4000, 2 * 1024 * 1024),
-  ]);
-  const apiFresh = parsed.length ? { matches: parsed } : null;
-  let api = apiFresh;
-  if (api && Array.isArray(api.matches) && api.matches.length) {
-    bintvApiMemo = { ts: Date.now(), matches: api.matches };
-  } else if (bintvApiMemo && Date.now() - bintvApiMemo.ts < 30 * 60000) {
-    api = { matches: bintvApiMemo.matches };
+  // Feed: Sports_data.json (see BINTV_FEED note). Each event carries
+  // direct stream URLs — no embed page to scrape. Up to 4 sources
+  // per event are emitted (feed order = the provider's ranking);
+  // every ref is the stream URL itself, with the source's ClearKey
+  // kid/key and header hints carried in a "#btv=" base64url JSON
+  // fragment (fragments are never sent upstream; resolveBintv
+  // decodes it). Sources with an empty or non-https stream_url
+  // (the app fills those from another API at runtime) are skipped.
+  let data = null;
+  try {
+    const text = await fetchText(BINTV_FEED, 4000, 2 * 1024 * 1024);
+    data = JSON.parse(text);
+  } catch (e) {
+    return [];
   }
   const out = [];
-  const covered = []; // {home, away, startTs} the app leg emitted
-  // Qualifier-stripped duplicate rows (12 Dec 2026): the app
-  // lists "South Africa vs India" (category Others, no
-  // tournament, no startTime, LIVE) beside the real "South
-  // Africa Women vs India Women" Test row — same fixture, and
-  // the qualifier guard rightly refuses to merge men/women, so
-  // it surfaced as a second, wrong live card anchored at now.
-  // A no-start LIVE row with no tournament and no real sport
-  // category whose teams match a started app row once
-  // qualifiers (women/u19/…) are stripped is that fixture's
-  // duplicate, not a separate match: skip it; the started,
-  // qualified card stays. Title-only events (golf) have no
-  // team pair and are untouched.
-  const QUAL_TOKENS = new Set(["women", "woman", "female", "ladies", "ii", "iii",
-    "u15", "u16", "u17", "u18", "u19", "u20", "u21", "u23", "reserve", "reserves",
-    "youth", "academy"]);
-  const coreNoQual = (name) =>
-    coreWords(name).filter((w) => !QUAL_TOKENS.has(w));
-  const corePairMatch = (a1, a2, b1, b2) => {
-    const side = (x, y) => x.length && y.length &&
-      (x.every((w) => y.some((v) => wordMatch(w, v))) ||
-        y.every((w) => x.some((v) => wordMatch(w, v))));
-    return (side(a1, b1) && side(a2, b2)) || (side(a1, b2) && side(a2, b1));
-  };
-  const startedPairs = [];
-  for (const m of (api && api.matches) || []) {
-    if (!m || !Array.isArray(m.streams) || !m.streams.length) continue;
-    if (!Number.isFinite(Date.parse(String(m.startTime || "")))) continue;
-    const a = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
-    const b = m.teamB && m.teamB.name ? String(m.teamB.name).trim() : "";
-    if (a && b) startedPairs.push([coreNoQual(a), coreNoQual(b)]);
-  }
-  for (const m of (api && api.matches) || []) {
-    if (!m || !Array.isArray(m.streams) || !m.streams.length) continue;
-    const tA = m.teamA && m.teamA.name ? String(m.teamA.name).trim() : "";
-    const tB = m.teamB && m.teamB.name ? String(m.teamB.name).trim() : "";
-    const tourney =
-      m.tournament && m.tournament.name ? String(m.tournament.name).trim() : "";
-    let home = tA;
-    let away = tB;
-    if (!home || !away) {
-      // Non-fixture events (golf round, BKFC card): title vs
-      // tournament/category, the motorsport-style identity.
-      home = String(m.title || "").trim();
-      away = tourney || String(m.category || "").trim();
-    }
-    if (!home || !away || home === away) continue;
-    const startMs = Date.parse(String(m.startTime || ""));
-    let startTs = Number.isFinite(startMs) ? Math.floor(startMs / 1000) : null;
-    const appLive = /^live$/i.test(String(m.status || "").trim());
-    if (!startTs && appLive && tA && tB && !tourney &&
-        /^(others|sports)$/i.test(String(m.category || "").trim()) &&
-        startedPairs.some(([a, b]) =>
-          corePairMatch(coreNoQual(tA), coreNoQual(tB), a, b))) {
-      continue; // qualifier-stripped duplicate of a started row
-    }
-    const nowSec = Math.floor(Date.now() / 1000);
-    // App-LIVE with no startTime (South Africa v India, 12 Dec
-    // 2026) was dropped entirely: every BINTV live match must
-    // list, so anchor it at now (soon-gate/clock treat it live).
-    if (!startTs && appLive) startTs = nowSec - 60;
-    if (!startTs) continue;
-    const sport = String(m.category || "");
-    // App LIVE flag is authoritative within bounds (12 Dec
-    // 2026): long cricket outlives statusFor's 3h window, and
-    // the user requirement is every BINTV live match listed.
-    // Bounds: kickoff not >15min ahead (a future start flagged
-    // LIVE is upcoming, soon-gate applies) and <12h old (stale
-    // flag/snapshot cannot resurrect a finished match).
-    // Otherwise statusFor is the window authority.
-    let status = statusFor(startTs, null, sport + " " + tourney);
-    if (appLive && startTs <= nowSec + 900 &&
-        nowSec - startTs < liveCapSec(sport + " " + tourney)) {
-      status = startTs > nowSec ? "upcoming" : "live";
-    }
-    if (!status) continue;
-    let emitted = 0;
-    for (const st of m.streams) {
-      if (emitted >= 2) break;
-      const ref = String((st && st.url) || "").trim();
-      if (!/^https:\/\/[^\s/]+\/embed\/[^/]+\/[^/?#]+$/.test(ref) &&
-          !/^https:\/\/[^\s]+\.(m3u8|mpd)($|\?)/i.test(ref)) {
-        // Rare non-embed stream (Nepal v Jersey Fancode iframe,
-        // 12 Dec 2026): emit as embed server so the live match
-        // still lists; player dead-removal drops it if dead.
-        if (/^https:\/\//i.test(ref) && /iframe/i.test(String((st && st.type) || ""))) {
-          out.push({ home, away, league: tourney || sport, sport, startTs, status,
-            src: { kind: "iframe", ref, quality: "" } });
-          emitted++;
-        }
-        continue;
-      }
-      const nm = String((st && st.name) || "");
-      // AQ DASH samples measured up to 1080p (12 Dec 2026);
-      // "HD" is the conservative label. NO DELAY HLS resolution
-      // is unmeasured, so it carries no quality claim.
-      const quality = /fhd/i.test(nm)
-        ? "FHD"
-        : /\bhd\b|\baq\b/i.test(nm)
-          ? "HD"
-          : "";
-      out.push({
-        home,
-        away,
-        league: tourney || sport,
-        sport,
-        startTs,
-        status,
-        src: { kind: "bintv", ref, quality },
-      });
-      emitted++;
-    }
-    if (emitted) covered.push({ home, away, startTs });
-  }
-  for (const ev of (feed && feed.matches) || []) {
-    if (!ev || !Array.isArray(ev.streams) || !ev.streams.length) continue;
+  for (const ev of (data && data.matches) || []) {
+    if (!ev || !Array.isArray(ev.streams)) continue;
     const info = ev.eventInfo || {};
     let teams = null;
     if (info.teamA && info.teamB) {
@@ -2842,61 +2456,33 @@ async function collectBintv() {
       teams = splitVs(String(ev.event_name));
     }
     if (!teams || !teams.home || !teams.away) continue;
-    // Bangladesh wall-clock (UTC+6). Current format
-    // "2026-12-12 08:20:00 AM"; older "05/12/2026 06:33:00 PM".
-    // The old parser knew only the latter, so every upcoming
-    // event in the current format was silently dropped.
+    // "05/12/2026 06:33:00 PM" Bangladesh wall-clock (UTC+6) -> UTC s.
     let startTs = null;
-    const rawStart = String(info.startTime || "");
-    const iso = rawStart.match(
-      /(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/i
-    );
-    const dm = rawStart.match(
+    const dm = String(info.startTime || "").match(
       /(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/i
     );
-    const toTs = (y, mo, d, h, mi, sec, ap) => {
-      let hh = h % 12;
-      if (/pm/i.test(ap)) hh += 12;
-      return Math.floor(
-        (Date.UTC(y, mo - 1, d, hh, mi, sec) - 6 * 3600 * 1000) / 1000
+    if (dm) {
+      let hh = +dm[4] % 12;
+      if (/pm/i.test(dm[7])) hh += 12;
+      startTs = Math.floor(
+        (Date.UTC(+dm[3], +dm[2] - 1, +dm[1], hh, +dm[5], +(dm[6] || 0)) -
+          6 * 3600 * 1000) / 1000
       );
-    };
-    if (iso) startTs = toTs(+iso[1], +iso[2], +iso[3], +iso[4], +iso[5], +(iso[6] || 0), iso[7]);
-    else if (dm) startTs = toTs(+dm[3], +dm[2], +dm[1], +dm[4], +dm[5], +(dm[6] || 0), dm[7]);
-    if (!startTs) continue;
-    // The feed's eventName is the competition/format identity
-    // ("ACC Women's U19 Asia Cup 2026", "Trans-Tasman Trophy",
-    // "Test International, Women"); Category is just the sport.
-    // Discarding it (league/sport/hint all "Cricket") gave a
-    // women's U19 T20 the 6h one-day cap and a plain
-    // "UAE vs Nepal / Cricket" card that read as a men's senior
-    // fixture still live hours after it finished (12 Dec 2026),
-    // and would have cut a feed-only Test at 6h. Carry
-    // eventName as league (descriptive sentence-length names
-    // stay out of the display league) and in the cap hint, so
-    // statusFor/finalStatus apply the format's real window.
-    // The feed's own LIVE flag is not trusted either way: it
-    // still said LIVE for that finished T20 at its 09:00Z
-    // update, while the next match at the same ground had
-    // already started.
-    const eventName = String(info.eventName || "").trim();
-    const league = eventName && eventName.length <= 60
-      ? eventName
-      : String(ev.Category || "");
-    const status = statusFor(
-      startTs, null, String(ev.Category || "") + " " + eventName);
-    if (!status) continue;
-    // App leg already covers this fixture: skip the duplicate.
-    const dup = covered.some(
-      (c) =>
-        Math.abs(c.startTs - startTs) < 6 * 3600 &&
-        ((namesMatch(c.home, teams.home) && namesMatch(c.away, teams.away)) ||
-          (namesMatch(c.home, teams.away) && namesMatch(c.away, teams.home)))
-    );
-    if (dup) continue;
+    }
+    const st = String(ev.status || "").toLowerCase();
+    let status = null;
+    if (st === "live") {
+      if (startTs && !statusFor(startTs, null, ev.Category)) continue;
+      status = "live";
+    } else if (startTs) {
+      status = statusFor(startTs, null, ev.Category);
+      if (!status) continue;
+    } else {
+      continue;
+    }
     let emitted = 0;
     for (const s of ev.streams) {
-      if (emitted >= 2) break;
+      if (emitted >= 4) break;
       if (!s) continue;
       const url = String(s.stream_url || "").trim();
       if (!/^https:\/\//i.test(url)) continue;
@@ -2914,7 +2500,7 @@ async function collectBintv() {
       out.push({
         home: teams.home,
         away: teams.away,
-        league,
+        league: ev.Category || "",
         sport: ev.Category || "",
         startTs,
         status,
@@ -2922,6 +2508,77 @@ async function collectBintv() {
       });
       emitted++;
     }
+  }
+  return out;
+}
+
+async function collectS4u() {
+  // Join /api/events/watchable (which events have streams) with
+  // /api/events?date=today (names, league, start, status) on id.
+  // One source per event; the streams themselves are fetched at
+  // click time by resolveS4u, so refs never go stale in the list.
+  const getJson = async (url, ms, cap) => {
+    const r = await fetchGuarded(
+      url,
+      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } },
+      ms,
+      cap
+    );
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return JSON.parse(await r.text());
+  };
+  let watchable = null;
+  let events = null;
+  try {
+    [watchable, events] = await Promise.all([
+      getJson(S4U_API + "/events/watchable", 3000, 256 * 1024),
+      getJson(S4U_API + "/events?date=today", 4500, 2 * 1024 * 1024),
+    ]);
+  } catch (e) {
+    return [];
+  }
+  const watchIds = new Set();
+  for (const w of (watchable && watchable.data) || []) {
+    if (w && w.id && w.streams > 0) watchIds.add(String(w.id));
+  }
+  if (!watchIds.size) return [];
+  const out = [];
+  for (const ev of (events && events.data) || []) {
+    if (!ev || !watchIds.has(String(ev.id || ""))) continue;
+    let home = "";
+    let away = "";
+    for (const c of ev.competitors || []) {
+      if (!c || !c.name) continue;
+      if (c.role === "home") home = String(c.name).trim();
+      else if (c.role === "away") away = String(c.name).trim();
+    }
+    if (!home || !away) {
+      const teams = ev.name ? splitVs(String(ev.name)) : null;
+      if (!teams) continue;
+      home = teams.home;
+      away = teams.away;
+    }
+    const startTs = ev.start ? Math.floor(Date.parse(ev.start) / 1000) || null : null;
+    const state = String((ev.status && ev.status.state) || "").toLowerCase();
+    let status = null;
+    if (state === "live") {
+      if (startTs && !statusFor(startTs, null, ev.sport)) continue;
+      status = "live";
+    } else if (startTs) {
+      status = statusFor(startTs, null, ev.sport);
+      if (!status) continue;
+    } else {
+      continue;
+    }
+    out.push({
+      home,
+      away,
+      league: (ev.league && ev.league.name) || "",
+      sport: ev.sport || "",
+      startTs,
+      status,
+      src: { kind: "s4u", ref: String(ev.id), quality: "" },
+    });
   }
   return out;
 }
@@ -2971,7 +2628,7 @@ async function collectDaddy() {
     // event's channels div so ids never bleed from the next event.
     const tail = html.slice(m.index, m.index + 6000);
     const chanDiv = tail.match(/schedule__channels">([\s\S]*?)<\/div>/);
-    const ids = [...new Set([...(chanDiv ? chanDiv[1] : tail).matchAll(/\/watch\.php\?id=(\d+)/g)].map((x) => x[1]))].slice(0, 6);
+    const ids = [...new Set([...(chanDiv ? chanDiv[1] : tail).matchAll(/\/watch\.php\?id=(\d+)/g)].map((x) => x[1]))].filter((id) => +id > 0).slice(0, 6); // id=00 placeholder was attached to 152 matches (18 Dec wrong-match)
     if (!ids.length) continue;
     for (const id of ids) {
       out.push({
@@ -3264,6 +2921,7 @@ const RANK = {
   sf: 1,
   footybite: 2,
   bintv: 3,
+  s4u: 3.5, // native proxied HLS, health-checked by the provider
   livetv: 9, // native but channel-feed: programme can be another match (Erzurumspor played CAI vs YNG beIN2, 6 Dec 2026); below match-specific natives
   taifood: 4.5, // native 1080p via the Uppcoder minter+proxy (PPV/taifood)
   cdnlivetv: 5, // native 720p
@@ -3312,7 +2970,7 @@ function dedupeSources(list) {
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
   tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
-  ppv: true, hls: true, dash: true, bintv: true,
+  ppv: true, hls: true, dash: true,
 };
 
 function isDaddy(src) {
@@ -3342,15 +3000,7 @@ function isDaddy(src) {
 // live count over wrong match.
 function isChannelFeed(src) {
   if (!src || src._keepChannel) return false;
-  if (["livetv", "cdnlivetv", "zico", "fly"].includes(src.kind)) return true;
-  if (src.kind === "bintv") {
-    // Event refs only since 12 Dec 2026: an app embed slug pair
-    // naming this match, or a direct manifest for this event.
-    // Anything else (a bare channel slug) stays a channel feed.
-    const ref = String(src.ref || "");
-    return !(/\/embed\/[^/]+\/[^/?#]+/.test(ref) ||
-      /\.(m3u8|mpd)($|\?|#)/i.test(ref));
-  }
+  if (["livetv", "cdnlivetv", "zico", "bintv", "fly"].includes(src.kind)) return true;
   if (src.kind === "ppv" || src.kind === "taifood") {
     const slug = String(src.ref || "").replace(/^https?:\/\/[^/]+\/embed\//, "");
     // Event slug carries a date (nfl/2026-12-06/det-atl) or a
@@ -3432,36 +3082,8 @@ function dropSameFeedEmbed(sources) {
 const CLUB_TOKENS = new Set([
   "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
   "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
-  "ifk", "bk", "de", "club", "stade", "sport", "clube",
-  // Sport-form tokens (15 Dec 2026 dupes: "Paris Basketball" vs
-  // "Paris", "AEK BC" vs "AEK Athens", "Perugia Volley").
-  "bc", "basketball", "volley", "football",
+  "ifk", "bk", "de", "club", "stade",
 ]);
-// Whole-name aliases (12 Dec 2026 duplicate cards, sources split
-// across them): former names / initialisms / city suffixes no
-// subset rule bridges. Applied to the normalised full name
-// before tokenising; pair matching + start window + qualKey
-// guards still apply, so a wrong merge needs the same opponent
-// at the same time too.
-const PHRASE_ALIASES = [
-  [/\bmelbourne tigers\b/g, "melbourne united"], // NBL former name
-  [/\bpsg\b/g, "paris saint germain"],
-  [/\b(?:real racing(?: club)?|r racing(?: club)?|racing de santander|racing santander)\b/g, "racing santander"],
-  [/\bvitoria (?:guimaraes|sport clube)\b/g, "vitoria"],
-  [/\bbenfica lisboa\b/g, "benfica"],
-  [/\b(?:bordo sportif|bordo bandirma|bandirma bordo(?: spor)?|bordo spor)\b/g, "bordo bandirma"], // Bandirma Bordo Spor variants, split live card 12 Dec
-  // Language variants (15 Dec 2026: Vietnamese "thanh pho
-  // Manchester" = Manchester City, split from the English card).
-  [/\bthanh pho manchester\b/g, "manchester city"],
-  [/\bdelaware state hornets\b/g, "delaware state"],
-  [/\b(?:uconn|connecticut) huskies\b/g, "uconn"],
-  [/\b(?:abu|abo) (?:qir|qair)(?: fertilizers| semads?)?\b/g, "abu qir"],
-];
-function phraseAlias(s) {
-  let out = " " + s + " ";
-  for (const [re, rep] of PHRASE_ALIASES) out = out.replace(re, rep);
-  return out.trim();
-}
 // Name variants upstreams use for the SAME team that no prefix
 // rule bridges (6 Dec 2026 upcoming catalogue): demonym forms
 // ("Stade Rennais" = Rennes, "Stade Brestois" = Brest) and
@@ -3471,12 +3093,7 @@ const CORE_ALIASES = { rennais: "rennes", brestois: "brest", ob: "odense",
   // card: "Al Quadisiya" vs "Al-Qadsiah", same Saudi match,
   // split sources — no prefix rule bridges quadisiya/qadsiah).
   quadisiya: "qadsiah", quadisiyah: "qadsiah", qadisiya: "qadsiah",
-  quadisiyah: "qadsiah", qadsia: "qadsiah", hazem: "hazm", w: "women",
-  // Transliteration/initialism variants (15 Dec 2026 dupes:
-  // El Gouna/Abo Qair Semads vs el gounah/abu qair semad vs
-  // Abu Qir Fertilizers; Olympiakos/Olympiacos; UConn).
-  abo: "abu", qair: "qir", gounah: "gouna", olympiakos: "olympiacos",
-  connecticut: "uconn" };
+  qadisiyah: "qadsiah", qadsia: "qadsiah" };
 // Memoized: merge is O(entries x matches) namesMatch calls and
 // coreWords/norm regex chains dominated build CPU on Vercel
 // (mergeVerify 11.4s of a 17s build, 6 Dec 2026).
@@ -3485,16 +3102,12 @@ function coreWords(name) {
   const key = String(name || "");
   const hit = _coreCache.get(key);
   if (hit) return hit;
-  const words = phraseAlias(decodeEntities(key)
-    .replace(/\([^)]*\)/g, " ") // country/language suffix "(Bra)", "(English)"
-    .replace(/\b(?:u|under)[-\s]?(1[5-9]|2[0-3])\b/gi, "u$1") // U-23 = U23
-    .replace(/^cau lac bo (?:bong da|football)\s+/i, "")
+  const words = decodeEntities(key)
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
     .replace(/ß/g, "ss")
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim())
-    .split(/\s+/)
+    .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
     .filter((w) => w && !CLUB_TOKENS.has(w))
     .map((w) => CORE_ALIASES[w] || w);
   const out = words.length ? words : [];
@@ -3507,15 +3120,8 @@ function qualKey(name) {
   const key = String(name || "");
   let v = _qualCache.get(key);
   if (v === undefined) {
-    const qual = ["women","woman","female","ladies","w","ii","iii","u15","u16","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"]; // "w" bridges men<->women via "South Africa W" cards (12 Dec 2026)
-    // norm() strips spaces, so tokenise here — the old
-    // norm(key).split(" ") never matched and men/women merged.
-    const toks = key.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-      .replace(/\b(?:u|under)[-\s]?(1[5-9]|2[0-3])\b/g, "u$1")
-      .replace(/[^a-z0-9]+/g, " ").trim().split(" ");
-    v = qual.filter((q) => toks.includes(q))
-      .map((q) => (["women", "woman", "female", "ladies", "w"].includes(q) ? "women" : q))
-      .filter((q, i, a) => a.indexOf(q) === i).join(",");
+    const qual = ["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+    v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
     if (_qualCache.size > 5000) _qualCache.clear();
     _qualCache.set(key, v);
   }
@@ -3530,18 +3136,8 @@ function titleRichness(home, away) {
   if (/[A-ZÀ-Þ]/.test(t)) score += 4;
   return score;
 }
-function wordSkeleton(w) {
-  return String(w || "").replace(/qu/g, "q").replace(/ph/g, "f")
-    .replace(/[aeiou]/g, "").replace(/[hy]+$/, "");
-}
 function wordMatch(w, v) {
   if (w === v) return true;
-  // Transliteration variants share a consonant skeleton
-  // (quadisiya~qadsiah class; mirror of site wordMatch).
-  if (w.length >= 5 && v.length >= 5) {
-    const sw = wordSkeleton(w), sv = wordSkeleton(v);
-    if (sw.length >= 3 && sw === sv) return true;
-  }
   // 3-letter catalogue codes are the first 3 letters of the
   // team word ("sal" = Sale Sharks, "exe" = Exeter Chiefs).
   // Pair matching (both sides must match) keeps this safe.
@@ -3763,10 +3359,10 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     // Tottenham) just because the rebuild has not landed yet.
     // Parallel, 1.5s race, fail-open keep on timeout/outage.
     const matches = (await Promise.all(data.matches.map(async (m) => {
-      let status = finalStatus(m.status, m.startTs, m.sources, (m.sport || "") + " " + (m.league || ""));
+      let status = finalStatus(m.status, m.startTs, m.sources, m.sport || m.league);
       if (status === "live" && ageSec >= 5) {
         const v = await Promise.race([
-          verifyMergedLive(m.home, m.away, m.league, m.sport, m.startTs),
+          verifyMergedLive(m.home, m.away, m.league, m.sport),
           new Promise((r) => setTimeout(() => r("keep"), 1000)),
         ]).catch(() => "keep");
         if (v !== "keep") status = v;
@@ -3779,7 +3375,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
     if (status === "live" && ageSec >= 5) {
       const v = await Promise.race([
-        verifyMergedLive(data.home, data.away, data.league, data.sport, data.startTs),
+        verifyMergedLive(data.home, data.away, data.league, data.sport),
         new Promise((r) => setTimeout(() => r("keep"), 1000)),
       ]).catch(() => "keep");
       if (v !== "keep") status = v;
@@ -3789,7 +3385,20 @@ async function revalidateSnapshot(data, listMode, builtAt) {
   return { ...data, ...stamp };
 }
 
+// Pagination (18 Dec freeze fix): ?list=1&limit=&offset= slices the
+// cached snapshot; payload carries total. Sources capped at 6 in
+// list mode (player single-match still gets all).
+function paginate(payload, q) {
+  if (!payload || !Array.isArray(payload.matches)) return payload;
+  const total = payload.matches.length;
+  let matches = payload.matches.map((m) => m.sources && m.sources.length > 6 ? { ...m, sources: m.sources.slice(0, 6) } : m);
+  const limit = Math.min(600, Math.max(0, parseInt(q.limit, 10) || 0));
+  const offset = Math.max(0, parseInt(q.offset, 10) || 0);
+  if (limit) matches = matches.slice(offset, offset + limit);
+  return { ...payload, matches, total, offset, limit: limit || total };
+}
 module.exports = async (req, res) => {
+  const _reqT0 = Date.now();
   if (req.method === "OPTIONS") {
     cors(res);
     res.statusCode = 204;
@@ -3857,21 +3466,6 @@ module.exports = async (req, res) => {
     return;
   }
 
-  // Browser BINTV leg (15 Dec 2026): new host has no CORS-open
-  // API, so the site's merge fetches the trimmed match list from
-  // here (same last-good memo the collector maintains).
-  if (q.bintv === "1" || q.bintv === 1) {
-    if (!bintvApiMemo || Date.now() - bintvApiMemo.ts >= 60000) {
-      await collectBintv().catch(() => []);
-    }
-    json(res, 200, { matches: (bintvApiMemo && bintvApiMemo.matches) || [],
-      health: { host: bintvHealth.host, shape: bintvHealth.shape,
-        lastOkAgeSec: bintvHealth.lastOkAt
-          ? Math.round((Date.now() - bintvHealth.lastOkAt) / 1000) : null,
-        probes: bintvHealth.probes } });
-    return;
-  }
-
   if (!listMode && (!home || !away)) {
     json(res, 400, {
       error: "Pass ?home=<team1>&away=<team2>, or ?list=1 for all matches.",
@@ -3897,7 +3491,7 @@ module.exports = async (req, res) => {
   if (!debug) {
     const entry = cacheEntry(cacheKey);
     if (entry && Date.now() - entry.ts < CACHE_TTL_MS) {
-      json(res, 200, await revalidateSnapshot(entry.data, listMode, entry.ts));
+      const _p = paginate(await revalidateSnapshot(entry.data, listMode, entry.ts), q); res.setHeader("Server-Timing", "total;dur=" + (Date.now() - _reqT0) + ", cache;desc=hit"); console.log(JSON.stringify({ t: "sources", mode: listMode ? "list" : "single", cache: "hit", ms: Date.now() - _reqT0, count: _p.matches ? _p.matches.length : 0, total: _p.total || 0 })); json(res, 200, _p);
       return;
     }
   }
@@ -3907,7 +3501,7 @@ module.exports = async (req, res) => {
       await buildsInFlight.get(cacheKey).catch(() => {});
       const entry2 = cacheEntry(cacheKey);
       if (entry2 && Date.now() - entry2.ts < CACHE_TTL_MS) {
-        json(res, 200, await revalidateSnapshot(entry2.data, listMode, entry2.ts));
+        json(res, 200, paginate(await revalidateSnapshot(entry2.data, listMode, entry2.ts), q));
         return;
       }
     }
@@ -3922,7 +3516,7 @@ module.exports = async (req, res) => {
   } catch (e) {
     const entry3 = !debug && cacheEntry(cacheKey);
     if (entry3 && Date.now() - entry3.ts < SNAPSHOT_MAX_MS) {
-      json(res, 200, await revalidateSnapshot(entry3.data, listMode, entry3.ts));
+      json(res, 200, paginate(await revalidateSnapshot(entry3.data, listMode, entry3.ts), q));
       return;
     }
     json(res, 502, { error: "Aggregator failed." });
@@ -3932,6 +3526,9 @@ module.exports = async (req, res) => {
   const entryNow = cacheEntry(cacheKey);
   let payload = await revalidateSnapshot(built.out, listMode, entryNow ? entryNow.ts : Date.now());
   if (debug) payload = { ...payload, debug: built.dbg };
+  payload = paginate(payload, q);
+  res.setHeader("Server-Timing", "total;dur=" + (Date.now() - _reqT0) + ", build;dur=" + (payload.buildMs || 0));
+  console.log(JSON.stringify({ t: "sources", mode: listMode ? "list" : "single", cache: "miss", ms: Date.now() - _reqT0, buildMs: payload.buildMs || 0, count: payload.matches ? payload.matches.length : 0, total: payload.total || 0 }));
   json(res, 200, payload);
 };
 
@@ -3954,11 +3551,11 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
   const LEG_TIMEOUT_MS = 4000;
-  const add = (tag, fn, capMs) => jobs.push(Promise.race([
+  const add = (tag, fn) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
-      () => r({ ok: false, ms: capMs || LEG_TIMEOUT_MS, error: "leg timeout" }),
-      capMs || LEG_TIMEOUT_MS)),
+      () => r({ ok: false, ms: LEG_TIMEOUT_MS, error: "leg timeout" }),
+      LEG_TIMEOUT_MS)),
   ]).then((r) => ({ tag, ...r })));
   if (listMode) {
     add("tvapp", () => collectTvapp("", "", true));
@@ -3971,7 +3568,8 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   add("ppv", collectPpv);
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
-  add("bintv", collectBintv, 10000); // app API 2.6-4.4s measured; 4s cap flapped the leg 160->8
+  add("bintv", collectBintv);
+  add("s4u", collectS4u);
   add("daddy", collectDaddy);
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
@@ -3994,7 +3592,6 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
   const all = [];
   for (const r of results) {
     dbg[r.tag] = {
-      ...(r.tag === "bintv" ? { health: bintvHealth } : {}),
       ok: r.ok,
       ms: r.ms,
       n: r.ok && Array.isArray(r.v) ? r.v.length : 0,
@@ -4022,7 +3619,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       const eMs = motorsportInfo(e.home, e.away, e.league, e.sport);
       let m = matches.find(
         (mm) =>
-          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) <= 6 * 3600) &&
+          ((!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
             ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
               (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
@@ -4038,7 +3635,6 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
           status: e.status || "live",
           sources: [],
           _rank: [],
-          _starts: [],
           _nh: norm(e.home),
           _na: norm(e.away),
           _ms: eMs,
@@ -4053,27 +3649,9 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
       if (!m.sport && e.sport) m.sport = decodeEntities(e.sport);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
-      if (e.startTs) m._starts.push({ ts: e.startTs, proven: PROVEN_KINDS.has(e.src && e.src.kind) });
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
       m._rank.push(rankKey(e.src));
-    }
-    // Start-time consensus (12 Dec 2026): channel-feed rows carry
-    // wrong kickoffs (Betis variants 14:00/19:25/20:00 UTC for one
-    // 20:00 fixture) and the first-seen start stuck, splitting
-    // merges and mislabelling the card. Prefer the modal start
-    // among proven event sources, else modal overall.
-    for (const m of matches) {
-      const pick = (arr) => {
-        if (!arr.length) return null;
-        const counts = new Map();
-        arr.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
-        return [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
-      };
-      const consensus = pick(m._starts.filter((x) => x.proven).map((x) => x.ts)) ||
-        pick(m._starts.map((x) => x.ts));
-      if (consensus) m.startTs = consensus;
-      delete m._starts;
     }
     const outMatches = (await Promise.all(matches
       .map(async (m) => {
@@ -4099,15 +3677,15 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         m.status = await Promise.race([
           (async () => {
             let st = await gateSfOnlyLive(
-              finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || "")), sources);
+              finalStatus(m.status, m.startTs, sources, m.sport || m.league), sources);
             if (st === "live") {
-              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport, m.startTs);
+              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
               if (v !== "keep") st = v;
             }
             return st;
           })(),
           new Promise((r) => setTimeout(
-            () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
+            () => r(finalStatus(m.status, m.startTs, sources, m.sport || m.league)), 3500)),
         ]);
         delete m._rank;
         delete m._nh;
@@ -4152,17 +3730,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
     const singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
-    // Same start consensus as list mode: modal proven-source
-    // start wins over channel-feed kickoffs (Betis 14:00 vs 20:00).
-    const pickStart = (arr) => {
-      if (!arr.length) return null;
-      const counts = new Map();
-      arr.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1));
-      return [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0][0];
-    };
-    const singleStartTs =
-      pickStart(hits.filter((e) => e.startTs && PROVEN_KINDS.has(e.src && e.src.kind)).map((e) => e.startTs)) ||
-      pickStart(startTsList);
+    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
       away,
@@ -4184,7 +3752,7 @@ async function buildOut(listMode, home, away, debug, cacheKey) {
         if (st === "live") {
           const v = await verifyMergedLive(home, away,
             hits.map((e) => e.league || "").join(" "),
-            hits.map((e) => e.sport || "").join(" "), singleStartTs);
+            hits.map((e) => e.sport || "").join(" "));
           if (v !== "keep") st = v;
         }
         return st;
