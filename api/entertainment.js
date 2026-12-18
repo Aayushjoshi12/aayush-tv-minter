@@ -908,7 +908,7 @@ module.exports = async (req, res) => {
           alt = await withDeadline(resolveFallbacks(epUrl2, part2), 15000);
           RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
-        if (/\.m3u8/.test(alt.video) || alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
+        if (/\.m3u8|megaplays/.test(alt.video) || alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
         const up2 = await fetch(alt.video, { headers: { "User-Agent": UA, Range: upRange2 } });
         if ((!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
