@@ -617,11 +617,12 @@ module.exports = async (req, res) => {
   // Resolve/list/sub calls are one-per-tap: 60/min, burst 30.
   const isVideoProxy = !!(req.query && (req.query.video || req.query.stream));
   const isCheck = !!(req.query && req.query.check);
+  const isPosters = !!(req.query && req.query.posters);
   // Checks: a Latest grid (50) + show page (20+) verify in one burst;
   // the old shared 60/min bucket 429'd them, and the page retried
   // into stuck Checking / wrongly hidden episodes (6 Dec 2026).
-  if (isVideoProxy || isCheck
-    ? rateLimited(req, 600, 120, isVideoProxy ? "video" : "check")
+  if (isVideoProxy || isCheck || isPosters
+    ? rateLimited(req, 600, 120, isVideoProxy ? "video" : isPosters ? "posters" : "check")
     : rateLimited(req, 60, 30)) {
     res.setHeader("Retry-After", "60");
     return json(res, 429, { error: "Too many requests" });
@@ -766,6 +767,69 @@ module.exports = async (req, res) => {
     } catch (e) {
       return json(res, 502, { error: "Video unavailable" });
     }
+  }
+
+  // --- Show posters batch: ?posters=<slug,slug,...> (max 40) ---
+  // All-shows cards only had posters for shows in the latest-50
+  // feed (46/215); the rest waited on per-card Cinemeta lookups
+  // that miss most daily soaps (18 Dec 2026 banner fix). Every
+  // show's own category page carries a poster, so resolve them
+  // here in parallel batches: site ajax API first, category page
+  // fallback, slug aliases included. Long CDN cache — posters
+  // change rarely; a degraded batch never poisons the cache
+  // (only found posters are returned, misses retry next day).
+  if (req.query.posters) {
+    const slugs = String(req.query.posters).split(",")
+      .map((s) => s.trim().replace(/^\/+|\/+$/g, ""))
+      .filter((s) => /^[a-z0-9][a-z0-9\-\/]*[a-z0-9]$/.test(s) && !s.includes(".."))
+      .slice(0, 40);
+    if (!slugs.length) return json(res, 400, { error: "bad posters slugs" });
+    async function posterFor(slug) {
+      const tails = slugVariants(slug.split("/").pop());
+      for (const tail of tails) {
+        try {
+          const api = await fetchJson(
+            "https://www.desitashan.su/ajax_posts.php?category=" +
+              encodeURIComponent(tail) + "&page=1", {}, 3500);
+          if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
+            const eps = parseCategoryPage(api.posts);
+            const hit = eps.find((e) => e.poster);
+            if (hit) return hit.poster;
+          }
+        } catch (_) { /* try category page */ }
+        try {
+          const html = await fetchText(
+            "https://www.desitashan.su/category/" + tail + "/", {}, 4000);
+          const eps = parseCategoryPage(html);
+          const hit = eps.find((e) => e.poster);
+          if (hit) return hit.poster;
+        } catch (_) { /* next variant */ }
+      }
+      // Channel-qualified slug as given (flat tail 404s for some).
+      if (slug.includes("/")) {
+        try {
+          const html = await fetchText(
+            "https://www.desitashan.su/category/" + slug + "/", {}, 4000);
+          const eps = parseCategoryPage(html);
+          const hit = eps.find((e) => e.poster);
+          if (hit) return hit.poster;
+        } catch (_) {}
+      }
+      return "";
+    }
+    const posters = {};
+    let idx = 0;
+    async function worker() {
+      while (idx < slugs.length) {
+        const slug = slugs[idx++];
+        const p = await posterFor(slug).catch(() => "");
+        if (p) posters[slug] = p;
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, slugs.length) }, worker));
+    return json(res, 200, { posters }, {
+      "Cache-Control": "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800",
+    });
   }
 
   // --- Latest episodes: ?latest=1 ---
