@@ -148,10 +148,10 @@ async function fetchUpstreamParallel(url, headers) {
   const deadline = Date.now() + 25000;
   for (let round = 0; round < 8 && Date.now() < deadline; round++) {
     const attempts = [];
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       attempts.push((async () => {
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 5000);
+        const t = setTimeout(() => ctrl.abort(), 4000);
         try {
           const up = await fetch(url, { headers, signal: ctrl.signal });
           if (up.status === 429 || up.status >= 500) {
@@ -192,13 +192,15 @@ async function fetchRelayBuffered(url, headers) {
   }
   return null;
 }
-function hlsPlayerHtml(res, manifestUrl, embeddedManifest) {
+function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
   cors(res);
   res.statusCode = 200;
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   const src = JSON.stringify(manifestUrl);
   const embedded = embeddedManifest ? JSON.stringify(embeddedManifest) : "null";
+  const startAtJson = JSON.stringify(Math.max(0, Number(startAt) || 0));
+  const altJson = JSON.stringify(altUrl || "");
   // Reliability (18 Dec late, Ep73 0:02 -> unavailable): once
   // playback has started the player must NEVER flip to the
   // unavailable slate on a transient relay/upstream failure.
@@ -212,24 +214,29 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest) {
     + "<video id=\"v\" controls autoplay playsinline style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
     + "<div id=\"note\" style=\"display:none;padding:10px;text-align:center;opacity:.8;font-size:14px\">Reconnecting…</div>"
     + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
-    + "<script>(function(){var src=" + src + ",emb=" + embedded + ",v=document.getElementById('v'),note=document.getElementById('note'),tries=0,mediaTries=0,started=false,dead=false;"
+    + "<script>(function(){var src=" + src + ",emb=" + embedded + ",startAt=" + startAtJson + ",altUrl=" + altJson + ",v=document.getElementById('v'),note=document.getElementById('note'),tries=0,mediaTries=0,started=false,dead=false,fragFails={},skips=0;"
     + "if(emb){try{src=URL.createObjectURL(new Blob([emb],{type:'application/vnd.apple.mpegurl'}));}catch(e){}}"
     + "function fail(){if(started||dead)return;dead=true;v.style.display='none';note.style.display='none';document.getElementById('msg').style.display='block';}"
     + "function play(){var p=v.play();if(p&&p.catch)p.catch(function(){});}"
+    + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}});"
+    + "function goAlt(){if(!altUrl||dead)return false;dead=true;location.replace(altUrl+(altUrl.indexOf('?')<0?'?':'&')+'t='+Math.floor(v.currentTime||startAt||0));return true;}"
     + "v.addEventListener('playing',function(){started=true;tries=0;mediaTries=0;note.style.display='none';});"
     + "v.addEventListener('timeupdate',function(){if(v.currentTime>0.5)started=true;});"
     + "if(v.canPlayType('application/vnd.apple.mpegurl')){var nt=0;v.src=src;v.addEventListener('loadedmetadata',play);"
     + "v.addEventListener('error',function(){if(nt>=60){fail();return;}nt++;note.style.display='block';var t=v.currentTime;setTimeout(function(){v.src=src;v.load();v.addEventListener('loadedmetadata',function once(){v.removeEventListener('loadedmetadata',once);try{v.currentTime=t;}catch(e){}play();});},Math.min(5000,500*nt));});}"
-    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:90,maxMaxBufferLength:300,maxBufferSize:120*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:12,levelLoadingMaxRetry:12,fragLoadingMaxRetry:12,fragLoadingRetryDelay:1000,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:90000,levelLoadingTimeOut:90000,fragLoadingTimeOut:90000});h.loadSource(src);h.attachMedia(v);"
+    + "else if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:45,maxMaxBufferLength:120,maxBufferSize:60*1000*1000,startFragPrefetch:true,manifestLoadingMaxRetry:8,levelLoadingMaxRetry:8,fragLoadingMaxRetry:6,fragLoadingRetryDelay:500,levelLoadingRetryDelay:1000,manifestLoadingRetryDelay:1000,fragLoadingMaxRetryTimeout:64000,manifestLoadingTimeOut:90000,levelLoadingTimeOut:90000,fragLoadingTimeOut:90000});h.loadSource(src);h.attachMedia(v);"
     + "h.on(Hls.Events.MANIFEST_PARSED,play);"
     + "h.on(Hls.Events.FRAG_LOADED,function(){tries=0;note.style.display='none';});"
-    + "h.on(Hls.Events.ERROR,function(e,d){if(!d.fatal||dead)return;"
-    + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR){if(tries>=60){fail();return;}tries++;note.style.display='block';setTimeout(function(){try{h.startLoad();}catch(x){}},Math.min(5000,500*tries));}"
+    + "h.on(Hls.Events.ERROR,function(e,d){if(dead)return;"
+    + "if(d.frag&&d.details&&/fragLoad/.test(d.details)){var sn=d.frag.sn;fragFails[sn]=(fragFails[sn]||0)+1;"
+    + "if(fragFails[sn]>=3&&skips<12){skips++;var nt2=(d.frag.start||v.currentTime||0)+(d.frag.duration||10)+0.1;note.textContent='Reconnecting…';note.style.display='block';try{v.currentTime=nt2;}catch(x){}try{h.startLoad(nt2);}catch(x){}return;}}"
+    + "if(!d.fatal)return;"
+    + "if(d.type===Hls.ErrorTypes.NETWORK_ERROR){tries++;note.style.display='block';if(tries===8&&goAlt())return;if(tries>=60){if(goAlt())return;fail();return;}setTimeout(function(){try{h.startLoad();}catch(x){}},Math.min(3000,400*tries));}"
     + "else if(d.type===Hls.ErrorTypes.MEDIA_ERROR){mediaTries++;note.style.display='block';if(mediaTries===2){try{h.swapAudioCodec();}catch(x){}}if(mediaTries>10&&!started){fail();return;}try{h.recoverMediaError();}catch(x){}}"
     + "else if(!started&&tries>=60)fail();});"
     + "var lastT=-1,stalls=0;setInterval(function(){if(dead||v.paused||v.ended)return;"
     + "if(started&&v.readyState<3&&Math.abs(v.currentTime-lastT)<0.1){stalls++;note.style.display='block';if(stalls>=2){try{h.startLoad();}catch(x){}stalls=0;}}"
-    + "else stalls=0;lastT=v.currentTime;},10000);}"
+    + "else stalls=0;lastT=v.currentTime;},5000);}"
     + "else fail();})();</script></body></html>");
 }
 
@@ -665,6 +672,7 @@ async function megaPlaysResolve(slug, part, referer, definitiveNoRt) {
     (a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0)
   );
   const label = labels[0];
+  const altLabel = labels[labels.length - 1];
   const token = q.qualities[label];
   if (!token) throw missError("ApneTV: no quality token from proxy", true);
   const video = MEGAPLAYS_PROXY + "/?t=" + encodeURIComponent(token);
@@ -672,6 +680,8 @@ async function megaPlaysResolve(slug, part, referer, definitiveNoRt) {
     video,
     playUrl: video,
     quality: /^\d+p$/.test(label) ? label : "720p",
+    altVideo: altLabel && altLabel !== label ? MEGAPLAYS_PROXY + "/?t=" + encodeURIComponent(q.qualities[altLabel]) : "",
+    altQuality: altLabel || "",
   };
 }
 async function resolveViaApneTV(epUrl, part) {
@@ -902,6 +912,7 @@ function withDeadline(promise, ms) {
   ]);
 }
 async function resolveFallbacksRace(epUrl, part) {
+  const regional = /-(tamil|telugu|malayalam|kannada|bangla|marathi|bengali)-/.test(epUrl);
   // Staggered race: 720p sources first, 360p Vkspeed joins after
   // 1.5s if neither has answered. First success wins; if all fail,
   // rethrow YoDesi's parts error when it carried one.
@@ -911,25 +922,39 @@ async function resolveFallbacksRace(epUrl, part) {
     // ApneTV-network (another Desi-Tashan-like catalogue, no gate)
     // joins at 400ms: redundancy for just-aired episodes the 720p
     // sources lag on; quality varies 360-720p by show.
-    new Promise((res) => setTimeout(res, 400)).then(() =>
+    new Promise((res) => setTimeout(res, 250)).then(() =>
       resolveViaApneTV(epUrl, part)
     ),
-    new Promise((res) => setTimeout(res, 1600)).then(() =>
+    new Promise((res) => setTimeout(res, 1400)).then(() =>
       resolveViaVkspeed(epUrl, part)
     ),
     // Official-channel YouTube full episode joins last (18 Dec
     // 2026): rescues older episodes every desi backup dropped.
-    new Promise((res) => setTimeout(res, 2500)).then(() =>
+    new Promise((res) => setTimeout(res, 2200)).then(() =>
       resolveViaYouTube(epUrl, part)
     ),
     // ZDK regional catalogue joins last (18 Dec 2026): only source
     // covering regional Bigg Boss; embed player.
-    new Promise((res) => setTimeout(res, 2800)).then(() =>
+    new Promise((res) => setTimeout(res, regional ? 300 : 1600)).then(() =>
       resolveViaZdk(epUrl, part)
     ),
   ];
   try {
-    return await Promise.any(attempts);
+    const winner = await Promise.any(attempts);
+    const qn = parseInt(winner.quality, 10) || (winner.embed ? 720 : 0);
+    if (qn && qn <= 360) {
+      // Quality grace: a fast 360p must not beat a 720p arriving
+      // moments later. Wait briefly for a better pending source.
+      const better = await Promise.race([
+        Promise.any(attempts.map((a) => a.then((r) => {
+          const q2 = parseInt(r.quality, 10) || (r.embed ? 720 : 0);
+          if (q2 > qn) return r; throw new Error("not better");
+        }))).catch(() => null),
+        new Promise((res) => setTimeout(() => res(null), 900)),
+      ]);
+      if (better) return better;
+    }
+    return winner;
   } catch (agg) {
     const errs = (agg && agg.errors) || [];
     const withParts = errs.find((e) => e && e.parts);
@@ -968,7 +993,7 @@ async function checkPlayable(epUrl) {
   if (CHECK_INFLIGHT.has(cacheKey)) return CHECK_INFLIGHT.get(cacheKey);
   const p = (async () => {
     try {
-      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 15000);
+      const alt = await withDeadline(resolveFallbacks(epUrl, 1), 12000);
       CHECK_CACHE.set(cacheKey, { at: Date.now(), src: alt.source });
       RESOLVE_CACHE.set(cacheKey + "|1", { at: Date.now(), alt });
       return alt.source;
@@ -989,7 +1014,8 @@ async function checkPlayable(epUrl) {
 // episode list twice: 10 featured "spotlight-item" cards (latest 10)
 // and the paginated "card has-date" list (20 per page). We parse both,
 // dedupe by guid, and keep page order (newest first).
-function parseCategoryPage(html) {
+function parseCategoryPage(html, host) {
+  host = host || "https://www.desitashan.su";
   const eps = [];
   const seen = new Set();
   const blocks = html.match(/<article class="(?:spotlight-item|card has-date)"[^>]*>[\s\S]*?<\/article>/g) || [];
@@ -1013,7 +1039,7 @@ function parseCategoryPage(html) {
       poster: img
         ? img[1].startsWith("http")
           ? img[1]
-          : "https://www.desitashan.su" + img[1]
+           : host + img[1]
         : "",
       date: date ? date[1].trim() : "",
       title: title[1].trim(),
@@ -1022,6 +1048,43 @@ function parseCategoryPage(html) {
   return eps;
 }
 
+// Self-healing list resolver (18 Dec 2026 better round): the
+// serial list had ONE upstream (desitashan.su feed/category).
+// Same-platform skins carry identical feed/category shapes, so
+// latest/show/posters fail over across hosts and keep last-good.
+const LIST_HOSTS = [
+  "https://www.desitashan.su",
+  "https://apnetv.com.in",
+  "https://desitv.com.in",
+  "https://gogoserial.org.in",
+  "https://desitashan.com.in",
+];
+let LAST_LATEST = null; // { at, payload } degraded never overwrites
+function parseLatestFeed(feedXml, numbers) {
+  const items = [...feedXml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => m[1]);
+  const episodes = [];
+  for (const it of items) {
+    const title = (it.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/) || [])[1] || "";
+    const link = (it.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || "";
+    const pub = (it.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || "";
+    const thumb = (it.match(/<media:thumbnail[^>]*url="([^"]+)"/) || [])[1] || "";
+    const tm = title.match(/^(.*?) (\d{1,2})(?:st|nd|rd|th) (\w+) (\d{4}) Full Episode \| (.+)$/);
+    const gm = link.match(/\/([a-f0-9]{16})\/?$/);
+    if (!tm || !gm) continue;
+    const path = link.trim().replace(/^https?:\/\/[^/]+/i, "");
+    episodes.push({
+      channel: tm[5].trim(),
+      date: tm[2] + " " + tm[3] + " " + tm[4],
+      episode: numbers[gm[1]] != null ? numbers[gm[1]] : null,
+      guid: gm[1],
+      link: "https://www.desitashan.su" + path,
+      poster: thumb,
+      pubDate: pub.trim(),
+      show: tm[1].trim(),
+    });
+  }
+  return episodes;
+}
 module.exports = async (req, res) => {
   if (req.method === "OPTIONS") {
     cors(res);
@@ -1131,8 +1194,12 @@ module.exports = async (req, res) => {
           RESOLVE_CACHE.set(ck2, { at: Date.now(), alt });
         }
         if (alt.embed) { cors(res); res.statusCode = 302; res.setHeader("Location", alt.video); return res.end(); }
-        if (/\.m3u8/.test(alt.video)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video)); }
-        let up2 = await fetchUpstreamParallel(alt.video, { "User-Agent": UA, Range: upRange2 });
+        const useAlt = req.query.alt && alt.altVideo;
+        const videoUrl2 = useAlt ? alt.altVideo : alt.video;
+        const altStreamUrl = alt.altVideo && !useAlt
+          ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
+        if (/\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
+        let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
         if (!up2 || (!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
         const first = await reader.read();
@@ -1150,8 +1217,8 @@ module.exports = async (req, res) => {
           for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) mtext += Buffer.from(value).toString("utf8"); }
           const host = String(req.headers["x-forwarded-host"] || req.headers.host || "");
           const prefix = /^[a-z0-9.-]+$/i.test(host) ? "https://" + host + "/api/entertainment" : "";
-          return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(alt.video),
-            prefix ? rewriteManifest(mtext, alt.video, prefix) : null);
+          return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2),
+            prefix ? rewriteManifest(mtext, videoUrl2, prefix) : null, req.query.t, altStreamUrl);
         }
         const isVideo = head.length >= 8 && (start2 !== 0 || head.slice(4,8).toString() === "ftyp");
         if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { RESOLVE_CACHE.delete(ck2); continue; } return streamErrorHtml(res); }
@@ -1252,22 +1319,23 @@ module.exports = async (req, res) => {
       .slice(0, 40);
     if (!slugs.length) return json(res, 400, { error: "bad posters slugs" });
     async function posterFor(slug) {
+     for (const host of LIST_HOSTS.slice(0, 3)) {
       const tails = slugVariants(slug.split("/").pop());
       for (const tail of tails) {
         try {
           const api = await fetchJson(
-            "https://www.desitashan.su/ajax_posts.php?category=" +
+            host + "/ajax_posts.php?category=" +
               encodeURIComponent(tail) + "&page=1", {}, 3500);
           if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
-            const eps = parseCategoryPage(api.posts);
+            const eps = parseCategoryPage(api.posts, host);
             const hit = eps.find((e) => e.poster);
             if (hit) return hit.poster;
           }
         } catch (_) { /* try category page */ }
         try {
           const html = await fetchText(
-            "https://www.desitashan.su/category/" + tail + "/", {}, 4000);
-          const eps = parseCategoryPage(html);
+            host + "/category/" + tail + "/", {}, 4000);
+          const eps = parseCategoryPage(html, host);
           const hit = eps.find((e) => e.poster);
           if (hit) return hit.poster;
         } catch (_) { /* next variant */ }
@@ -1276,12 +1344,13 @@ module.exports = async (req, res) => {
       if (slug.includes("/")) {
         try {
           const html = await fetchText(
-            "https://www.desitashan.su/category/" + slug + "/", {}, 4000);
-          const eps = parseCategoryPage(html);
+            host + "/category/" + slug + "/", {}, 4000);
+          const eps = parseCategoryPage(html, host);
           const hit = eps.find((e) => e.poster);
           if (hit) return hit.poster;
         } catch (_) {}
       }
+     }
       return "";
     }
     const posters = {};
@@ -1309,50 +1378,40 @@ module.exports = async (req, res) => {
   // inherit the newest show's number). If a number cannot be found
   // it stays null (the page handles null).
   if (req.query.latest) {
-    try {
-      const feedXml = await fetchText("https://www.desitashan.su/feed.xml", {});
-      const items = [...feedXml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => m[1]);
-      if (!items.length) return json(res, 502, { error: "feed empty" });
-      // Homepage guid -> episode number map (cards only).
-      let numbers = {};
+    // Self-healing: feed+homepage in parallel per host, failover
+    // across same-platform skins, CDN cache 2m, last-good fallback.
+    for (const host of LIST_HOSTS) {
       try {
-        const home = await fetchText("https://www.desitashan.su/", {});
+        const [feedXml, home] = await Promise.all([
+          fetchText(host + "/feed.xml", {}, 4500),
+          fetchText(host + "/", {}, 4500).catch(() => ""),
+        ]);
+        const numbers = {};
         const blocks = home.match(/<article class="(?:spotlight-item|card has-date)"[^>]*>[\s\S]*?<\/article>/g) || [];
         for (const b of blocks) {
-          const href = b.match(/<a href="\/[^"]+\/([a-f0-9]{16})\/"/);
+          const href = b.match(/<a href="\/[^"]+\/([a-f0-9]{16})\//);
           const num = b.match(/episode-number-card"[^>]*>Episode (\d+)</);
           if (href && num) numbers[href[1]] = Number(num[1]);
         }
-      } catch (_) { /* numbers stay empty; episodes get null */ }
-      const episodes = [];
-      for (const it of items) {
-        const title = (it.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/) || [])[1] || "";
-        const link = (it.match(/<link>([\s\S]*?)<\/link>/) || [])[1] || "";
-        const pub = (it.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1] || "";
-        const thumb = (it.match(/<media:thumbnail[^>]*url="([^"]+)"/) || [])[1] || "";
-        const tm = title.match(/^(.*?) (\d{1,2})(?:st|nd|rd|th) (\w+) (\d{4}) Full Episode \| (.+)$/);
-        const gm = link.match(/\/([a-f0-9]{16})\/?$/);
-        if (!tm || !gm) continue;
-        episodes.push({
-          channel: tm[5].trim(),
-          date: tm[2] + " " + tm[3] + " " + tm[4],
-          episode: numbers[gm[1]] != null ? numbers[gm[1]] : null,
-          guid: gm[1],
-          link: link.trim(),
-          poster: thumb,
-          pubDate: pub.trim(),
-          show: tm[1].trim(),
+        const episodes = parseLatestFeed(feedXml, numbers);
+        if (episodes.length < 20) continue; // degraded/gated: next host
+        const payload = {
+          episodes: episodes.slice(0, 50),
+          generated_at: new Date().toISOString(),
+          source: host + "/feed.xml",
+        };
+        LAST_LATEST = { at: Date.now(), payload };
+        return json(res, 200, payload, {
+          "Cache-Control": "public, max-age=0, s-maxage=120, stale-while-revalidate=600",
         });
-      }
-      if (!episodes.length) return json(res, 502, { error: "feed parsed to zero episodes" });
-      return json(res, 200, {
-        episodes: episodes.slice(0, 50),
-        generated_at: new Date().toISOString(),
-        source: "https://www.desitashan.su/feed.xml",
-      });
-    } catch (e) {
-      return json(res, 502, { error: "Could not load latest episodes" });
+      } catch (_) { /* next host */ }
     }
+    if (LAST_LATEST && Date.now() - LAST_LATEST.at < 6 * 3600 * 1000) {
+      return json(res, 200, { ...LAST_LATEST.payload, stale: true }, {
+        "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=600",
+      });
+    }
+    return json(res, 502, { error: "Could not load latest episodes" });
   }
 
   // --- Show episodes: ?show=<category slug>&page=<n> ---
@@ -1370,10 +1429,8 @@ module.exports = async (req, res) => {
       return json(res, 400, { error: "bad show slug" });
     }
     const pageNum = Math.max(1, Number(req.query.page) || 1);
-    const catUrl =
-      "https://www.desitashan.su/category/" +
-      slug +
-      (pageNum > 1 ? "/page/" + pageNum + "/" : "/");
+    const catPath =
+      "/category/" + slug + (pageNum > 1 ? "/page/" + pageNum + "/" : "/");
     try {
       let episodes = [];
       let hasMore = false;
@@ -1381,28 +1438,28 @@ module.exports = async (req, res) => {
       //    flat: "star-plus", "dil-ki-bewafaiyaan", not "star-plus/anupama").
       //    Short timeout so a slow API still leaves room for the fallback
       //    inside Vercel Hobby's 10s limit.
-      try {
-        const apiSlug = slug.split("/").pop();
-        const api = await fetchJson(
-          "https://www.desitashan.su/ajax_posts.php?category=" +
-            encodeURIComponent(apiSlug) +
-            "&page=" +
-            pageNum,
-          {},
-          4000
-        );
-        if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
-          episodes = parseCategoryPage(api.posts);
-          const pag = typeof api.pagination === "string" ? api.pagination : "";
-          hasMore = /\/page\/\d+\//.test(pag) && /rel="next"|>Next</.test(pag);
+      const apiSlug = slug.split("/").pop();
+      for (const host of LIST_HOSTS) {
+        if (episodes.length) break;
+        try {
+          const api = await fetchJson(
+            host + "/ajax_posts.php?category=" +
+              encodeURIComponent(apiSlug) + "&page=" + pageNum, {}, 3500);
+          if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
+            episodes = parseCategoryPage(api.posts, host);
+            const pag = typeof api.pagination === "string" ? api.pagination : "";
+            hasMore = /\/page\/\d+\//.test(pag) && /rel="next"|>Next</.test(pag);
+          }
+        } catch (_) {}
+        if (!episodes.length) {
+          try {
+            const html = await fetchText(host + catPath, {}, 4500);
+            episodes = parseCategoryPage(html, host);
+            hasMore = /\/page\/\d+\//.test(html) && /rel="next"|>Next</.test(html);
+          } catch (_) { /* next host */ }
         }
-      } catch (_) { /* API missed — fall through to the page scrape */ }
-      // 2) Fallback: scrape the category page (works for every show).
-      if (!episodes.length) {
-        const html = await fetchText(catUrl, {});
-        episodes = parseCategoryPage(html);
-        hasMore = /\/page\/\d+\//.test(html) && /rel="next"|>Next</.test(html);
       }
+      if (!episodes.length) throw new Error("no episodes on any list host");
       // Newest first, whichever path supplied the episodes: the API
       // returns its cards oldest-first (Dil Ki showed 24/25/26 Nov),
       // while the category page is newest-first — the show page
