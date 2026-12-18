@@ -2079,17 +2079,22 @@ async function hubDirect(filePage) {
       const text = m[2].replace(/<[^>]+>/g, " ");
       if (!/download/i.test(text) || /telegram/i.test(text)) continue;
       const cand = directCandidate(m[1].replace(/&amp;/g, "&"));
-      if (cand && await probeDirect(cand)) return cand;
+      if (cand) return (await probeDirect(cand)) ? cand : { unprobed: cand };
     }
     return null;
   };
-  for (let round = 0; round < 10; round++) {
+  let fallback = null;
+  for (let round = 0; round < 6; round++) {
     const got = await Promise.all(
       Array.from({ length: 8 }, () => attempt().catch(() => null)));
-    const hit = got.find(Boolean);
+    const hit = got.find((x) => typeof x === "string");
     if (hit) return hit;
+    // Probe can fail from datacenter egress while the user's
+    // browser succeeds — keep a candidate to redirect to anyway.
+    const un = got.find((x) => x && x.unprobed);
+    if (un) fallback = un.unprobed;
   }
-  return null;
+  return fallback;
 }
 // Parse a 4KHDHub title page into download blocks: file-title,
 // quality, size, season/episode from the filename, green links
