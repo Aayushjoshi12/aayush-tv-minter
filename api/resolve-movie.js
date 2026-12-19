@@ -2245,8 +2245,7 @@ async function hubCandidates(filePages, want, deadline) {
   // candidates were 0/3 live while another block's were
   // 3/3. Diversity across files beats re-minting the same
   // quota-dead primary.
-  const jobs = pages.flatMap((_, page) =>
-    Array.from({ length: 2 }, () => ({ page })));
+  const jobs = pages.map((_, page) => ({ page }));
   const byPage = pages.map(() => []);
   await Promise.race([
     Promise.all(jobs.map(async ({ page }) => {
@@ -2282,7 +2281,12 @@ async function directDownload(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
   const probedDead = new Set();
-  while (Date.now() < deadline) {
+  // Cap batches: generation is fast (~0.5s) and hammering
+  // the generate endpoints for the full deadline gets
+  // rate-limited, leaving the fresh fallback empty
+  // (measured 19 Dec: 12s of batches -> 502, while a
+  // single batch generates fine).
+  for (let batch = 0; batch < 3 && Date.now() < deadline; batch++) {
     const batchUntil = Math.min(deadline, Date.now() + 6000);
     const cands = (await hubCandidates(pages, 16, batchUntil)
       .catch(() => [])).filter((c) => !probedDead.has(c));
@@ -2326,7 +2330,7 @@ async function directDownload(filePages, deadline) {
       }
     }
     if (Date.now() < deadline)
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 1200));
   }
   // Every probed candidate was quota-dead from Vercel's
   // egress. Quota windows differ per IP/file, so mint one
