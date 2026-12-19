@@ -4241,6 +4241,31 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, source: "moviesmod", ...file });
     }
 
+    if (q.debugarch) {
+      const mod = parseModParam(q.debugarch);
+      const index = await loadArchiveIndex().catch(() => ({}));
+      const keys = mod ? archiveKeys(mod.slug, String(q.qual || ""), parseInt(q.sn,10)||0, parseInt(q.ep,10)||0) : [];
+      const archiveId = keys.map(k=>index[k]).find(Boolean) || 0;
+      let stage = "no-archive";
+      let sids = 0;
+      if (archiveId) {
+        try {
+          const r = await fetchWithTimeout(`${MODPRO_BASE}/archives/${archiveId}`, {"User-Agent": UA}, 12000);
+          stage = "archive-http-" + r.status;
+          if (r.ok) {
+            const html = await r.text();
+            const list = [...new Set([...html.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)].map(m=>m[1]))];
+            sids = list.length;
+            stage = "sids-" + sids;
+            if (list.length) {
+              const final = await followNaukriSid(list[0]).catch(()=>null);
+              stage = final ? "final-" + (()=>{try{return new URL(final).hostname}catch{return "?"}})() : "sid-chain-failed";
+            }
+          }
+        } catch (e) { stage = "archive-error"; }
+      }
+      return res.status(200).json({ keys, archiveId, stage, sids, indexKeys: Object.keys(index).length });
+    }
     // --- Debug: candidate hosts + probe status only ---
     if (q.debugdl) {
       const greens = String(q.debugdl).split("|").slice(0, 8)
