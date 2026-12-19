@@ -2217,7 +2217,7 @@ async function hubCandidate(filePage) {
     const gen = await hubGenLink(u.href);
     if (!gen) return [];
     const gr = await fetchWithTimeout(gen,
-      { "User-Agent": UA, Referer: u.href }, 9000);
+      { "User-Agent": UA, Referer: u.href }, 4500);
     if (!gr.ok) return [];
     return directCandidates(await gr.text());
   } catch { return []; }
@@ -2232,8 +2232,8 @@ async function hubCandidates(filePages, want, deadline) {
   // and filled the batch from whichever page answered first.
   // Extra attempts on the primary page mint fresh workers.
   const jobs = [
-    ...Array.from({ length: 8 }, () => ({ page: 0 })),
-    ...pages.slice(1).flatMap((_, i) => [{ page: i + 1 }, { page: i + 1 }]),
+    ...Array.from({ length: 6 }, () => ({ page: 0 })),
+    ...pages.slice(1).map((_, i) => ({ page: i + 1 })),
   ];
   const byPage = pages.map(() => []);
   await Promise.race([
@@ -2261,7 +2261,7 @@ async function directDownload(filePages, deadline) {
   if (!pages.length) return null;
   let lastCandidate = null;
   while (Date.now() < deadline) {
-    const batchUntil = Math.min(deadline, Date.now() + 10000);
+    const batchUntil = Math.min(deadline, Date.now() + 6000);
     const cands = await hubCandidates(pages, 16, batchUntil)
       .catch(() => []);
     if (cands.length) {
@@ -2285,7 +2285,7 @@ async function directDownload(filePages, deadline) {
   // candidate that has never been probed — the user's own
   // download navigation is its first hit. A retry tap
   // re-rolls if that server is at its limit.
-  const fresh = await hubCandidates(pages, 16, Date.now() + 8000)
+  const fresh = await hubCandidates(pages, 16, Date.now() + 6000)
     .catch(() => []);
   return fresh[0] || lastCandidate;
 }
@@ -4058,7 +4058,7 @@ export default async function handler(req, res) {
     // file page, generates + probes a live direct link, 302s to
     // it. ?file=<hubcloud/hubdrive file page> same from the page.
     if (q.green || q.file) {
-      const deadline = Date.now() + 18000;
+      const deadline = Date.now() + 12000;
       let filePages = [];
       let greenList = [];
       if (q.green) {
