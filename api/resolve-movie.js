@@ -2177,13 +2177,27 @@ async function hubDirect(filePage, deadline, need) {
   return null;
 }
 
-// Collect generated direct candidates WITHOUT probing them here:
-// Drive-quota 403s are per-egress-IP, so a candidate dead from
-// Vercel is often live from the user's own connection (measured
-// 19 Dec: sandbox 1/4 live, Vercel race 52s -> 502, user blank
-// tab). The preparing page probes each candidate from the
-// browser (workers send CORS * + attachment disposition) and
-// starts the first live one.
+// Collect generated direct candidates. Selection is done
+// server-side in directDownload() below and the browser is
+// 302-redirected straight to the file — no intermediate
+// "preparing" page (added 19 Dec, removed at user's request:
+// weeks-ago flow was quality tap -> file starts directly, and
+// browser-side probing proved unreliable in real Chrome).
+// The generate link for a file page is cached briefly so a
+// batch of parallel generates does not refetch the file page
+// (and get rate-limited) once per attempt.
+const genLinkCache = new Map();
+async function hubGenLink(filePage) {
+  const hit = genLinkCache.get(filePage);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.gen;
+  const pr = await fetchWithTimeout(filePage, { "User-Agent": UA }, 7000);
+  if (!pr.ok) return null;
+  const gen = ((await pr.text()).match(
+    /href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
+  const clean = gen ? gen.replace(/&amp;/g, "&") : null;
+  if (clean) genLinkCache.set(filePage, { gen: clean, at: Date.now() });
+  return clean;
+}
 async function hubCandidate(filePage) {
   const u = parsePublicUrl(filePage, true);
   if (!u) return [];
@@ -2200,12 +2214,9 @@ async function hubCandidate(filePage) {
         ? [directCandidate(j.file)].filter(Boolean) : [];
     }
     if (!/^hubcloud\./i.test(u.hostname)) return [];
-    const pr = await fetchWithTimeout(u.href, { "User-Agent": UA }, 7000);
-    if (!pr.ok) return [];
-    const gen = ((await pr.text()).match(
-      /href="(https:\/\/gamerxyt\.[a-z]+\/hubcloud\.php[^"]+)"/i) || [])[1];
+    const gen = await hubGenLink(u.href);
     if (!gen) return [];
-    const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
+    const gr = await fetchWithTimeout(gen,
       { "User-Agent": UA, Referer: u.href }, 9000);
     if (!gr.ok) return [];
     return directCandidates(await gr.text());
@@ -2237,6 +2248,34 @@ async function hubCandidates(filePages, want, deadline) {
   for (const list of byPage)
     for (const c of list) if (!out.includes(c)) out.push(c);
   return out.slice(0, want);
+}
+// Server-side selection for a quality tap: generate a fresh
+// candidate batch, Range-probe all candidates in parallel,
+// confirm a live one with a second hit (quota flips per
+// request, so one 206 is not proof and the redirect itself
+// is another hit), then return it for a direct 302. Fresh
+// batches re-mint workers until the deadline. Nothing here
+// depends on browser fetch/CORS behaviour.
+async function directDownload(filePages, deadline) {
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
+  if (!pages.length) return null;
+  while (Date.now() < deadline) {
+    const batchUntil = Math.min(deadline, Date.now() + 10000);
+    const cands = await hubCandidates(pages, 16, batchUntil)
+      .catch(() => []);
+    if (cands.length) {
+      const liveFlags = await Promise.all(
+        cands.map((c) => probeDirect(c, 1).catch(() => false)));
+      const live = cands.filter((_, i) => liveFlags[i]);
+      for (const cand of live) {
+        if (Date.now() >= deadline) break;
+        if (await probeDirect(cand, 1).catch(() => false)) return cand;
+      }
+    }
+    if (Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 400));
+  }
+  return null;
 }
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
@@ -4007,7 +4046,7 @@ export default async function handler(req, res) {
     // file page, generates + probes a live direct link, 302s to
     // it. ?file=<hubcloud/hubdrive file page> same from the page.
     if (q.green || q.file) {
-      const deadline = Date.now() + 52000;
+      const deadline = Date.now() + 35000;
       let filePages = [];
       let greenList = [];
       if (q.green) {
@@ -4027,132 +4066,17 @@ export default async function handler(req, res) {
         }
         filePages = [f.href];
       }
-      // Browser navigation: answer at once with a preparing page
-      // (no more blank tab for ~52s ending in 502). Its script
-      // pulls candidate batches (?json=1) and Range-probes them
-      // from the user's own connection, then starts the first
-      // live file. Non-browser callers keep the probed 302 race.
-      if (q.json) {
-        const cands = filePages.length
-          ? await hubCandidates(filePages, 16, Date.now() + 15000)
-              .catch(() => []) : [];
-        return res.status(200).json({ ok: !!cands.length, candidates: cands });
-      }
-      if (/text\/html/i.test(String((req.headers || {}).accept || ""))) {
-        res.setHeader("Content-Type", "text/html; charset=utf-8");
-        res.setHeader("Cache-Control", "no-store");
-        // Why not a hidden frame (tried 19 Dec, failed in
-        // real Chrome): candidates serve attachment +
-        // video/x-matroska and probe 206 by headers, but
-        // Chrome does not start downloads initiated by a
-        // cross-origin iframe without user activation, and
-        // the frame load event fires for the error document
-        // / blocked navigation, so every attempt was
-        // misclassified dead and batches exhausted with no
-        // download. What works in a real browser: probe
-        // from the page itself (live files send CORS *;
-        // quota 403s send no CORS header, so the probe
-        // fetch throws = dead), require a second confirming
-        // Range probe (quota flips per hit), then navigate
-        // THIS tab to the file — top-level navigation to an
-        // attachment starts the download and keeps this
-        // page. Fresh candidate batches are re-fetched
-        // (each generate mints new workers); bounded rounds.
-        return res.status(200).send(
-          "<!doctype html><title>Preparing download</title>" +
-          "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
-          "display:grid;place-items:center;height:100vh;margin:0;text-align:center'>" +
-          "<div><h2>Preparing your download…</h2>" +
-          "<p id='st'>Finding a live file server. Keep this tab open.</p>" +
-          "<p id='dl' style='display:none'><a id='dla' href='#' " +
-          "style='color:#8ab4ff'>Try direct download</a></p>" +
-          "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
-          `<script>
-(async () => {
-  const st = document.getElementById('st');
-  const dl = document.getElementById('dl');
-  const dla = document.getElementById('dla');
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  let tries = 0;
-  let lastCandidate = null;
-  async function tfetch(u, opts, ms) {
-    const c = new AbortController();
-    const t = setTimeout(() => c.abort(), ms);
-    try { return await fetch(u, { ...opts, signal: c.signal, cache: 'no-store' }); }
-    finally { clearTimeout(t); }
-  }
-  async function probe(url, range) {
-    try {
-      const r = await tfetch(url, { headers: { Range: range } }, 8000);
-      const ct = r.headers.get('content-type') || '';
-      const cl = parseInt(r.headers.get('content-length') || '0', 10);
-      const tot = parseInt(((r.headers.get('content-range') || '')
-        .match(/\/(\d+)\s*$/) || [])[1] || '0', 10);
-      let head = '';
-      try {
-        const rd = r.body.getReader();
-        const c = await rd.read();
-        if (c.value) head = new TextDecoder().decode(c.value.slice(0, 512));
-        try { await rd.cancel(); } catch (e) {}
-      } catch (e) {}
-      const t = head.replace(/^[\s\ufeff]+/, '');
-      const err = !t || t[0] === '{' || t[0] === '[' || t[0] === '<' ||
-        /download quota|quota.*exceeded|forbidden|"error"\s*:/i.test(head);
-      const binary = !/^(text\/|application\/(json|xml|xhtml))/i.test(ct);
-      const sized = r.status === 206 ? (!tot || tot > 10485760)
-        : (r.status === 200 && cl > 10485760);
-      return binary && sized && !err;
-    } catch (e) { return false; }
-  }
-  async function firstLive(cands) {
-    return new Promise((resolve) => {
-      let left = cands.length;
-      if (!left) return resolve(null);
-      let won = false;
-      for (const url of cands) {
-        tries++;
-        st.textContent = 'Checking file servers… (' + tries + ' checks)';
-        probe(url, 'bytes=0-1023').then(async (ok) => {
-          if (won) return;
-          // Confirm with a second hit before navigating:
-          // quota flips per request, one 206 is not proof.
-          if (ok && await probe(url, 'bytes=1048576-1049599')) {
-            if (!won) { won = true; resolve(url); }
-            return;
-          }
-          if (--left === 0 && !won) resolve(null);
-        });
-      }
-    });
-  }
-  for (let batch = 0; batch < 6; batch++) {
-    let cands = [];
-    try {
-      const j = await (await tfetch(
-        location.href + (location.search ? '&' : '?') + 'json=1', {}, 25000)).json();
-      cands = [...new Set(j.candidates || [])];
-    } catch (e) { cands = []; }
-    if (cands.length) lastCandidate = cands[0];
-    const live = cands.length ? await firstLive(cands) : null;
-    if (live) {
-      st.textContent = 'Download starting — check your downloads.';
-      location.replace(live);
-      return;
-    }
-    if (batch < 5) {
-      st.textContent = 'Servers busy, trying again… (' + tries + ' checks)';
-      await sleep(2000 * (batch + 1));
-    }
-  }
-  st.textContent = 'Every file server is at its limit right now. Tap Retry, Try direct download, or pick another quality.';
-  if (lastCandidate) { dla.href = lastCandidate; dl.style.display = 'block'; }
-})();
-</script>`);
-      }
+      // Quality tap -> direct 302 to the file, like the
+      // weeks-ago flow. No intermediate page: selection
+      // happens here, server-side, and the browser tab the
+      // quality anchor opened starts the download as soon
+      // as the redirect lands. Only if every candidate in
+      // every batch is quota-dead does the user see the
+      // honest error page below.
       // Only a Range-probe-verified live file is redirected to;
       // quota-dead candidates are never handed to the browser.
       const direct = filePages.length
-        ? await hubDirectRace(filePages, deadline, greenList).catch(() => null) : null;
+        ? await directDownload(filePages, deadline).catch(() => null) : null;
       if (!direct) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(502).send(
