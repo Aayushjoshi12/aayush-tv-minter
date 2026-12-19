@@ -4258,8 +4258,22 @@ export default async function handler(req, res) {
             sids = list.length;
             stage = "sids-" + sids;
             if (list.length) {
-              const final = await followNaukriSid(list[0]).catch(()=>null);
-              stage = final ? "final-" + (()=>{try{return new URL(final).hostname}catch{return "?"}})() : "sid-chain-failed";
+              const sid = list[0];
+              const b = await fetchWithTimeout(`${NAUKRI_BASE}/?sid=${encodeURIComponent(sid)}`, {"User-Agent": UA}, 12000).catch(()=>null);
+              stage = "sid-http-" + (b ? b.status : "err");
+              if (b && b.ok) {
+                const bHtml = await b.text();
+                const lpHttp = (bHtml.match(/name="_lp_http" value="([^"]+)"/) || [])[1];
+                stage = lpHttp ? "lp-http-ok" : "no-lp-http len-" + bHtml.length + " title-" + ((bHtml.match(/<title>([^<]*)<\/title>/)||[])[1]||"").slice(0,60);
+                if (lpHttp) {
+                  const c = await postForm(NAUKRI_BASE + "/", {_lp_http: lpHttp}).catch(()=>null);
+                  stage = "post-http-" + (c ? c.status : "err");
+                  if (c && c.ok) {
+                    const cHtml = await c.text();
+                    stage = /lp-s1-form/.test(cHtml) ? "s1-form-ok" : "no-s1 len-" + cHtml.length + " title-" + ((cHtml.match(/<title>([^<]*)<\/title>/)||[])[1]||"").slice(0,60);
+                  }
+                }
+              }
             }
           }
         } catch (e) { stage = "archive-error"; }
