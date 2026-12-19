@@ -2597,7 +2597,7 @@ const greenDlUrl = (greens, mod, extra) =>
     ? "&mod=" + encodeURIComponent(mod.site + "|" + mod.slug)
     : "") +
   (extra && /^(480p|720p|1080p|2160p)$/.test(extra.q || "")
-    ? "&q=" + extra.q : "") +
+    ? "&qual=" + extra.q : "") +
   (extra && Number.isInteger(extra.sn) && extra.sn > 0
     ? "&sn=" + extra.sn : "") +
   (extra && Number.isInteger(extra.ep) && extra.ep > 0
@@ -4286,7 +4286,7 @@ export default async function handler(req, res) {
         // file page, like weeks ago); modlist page is fallback.
         const directPage = await archiveDirectFilePage(
           mod,
-          String(q.q || "").trim(),
+          String(q.qual || "").trim(),
           parseInt(q.sn, 10) || 0,
           parseInt(q.ep, 10) || 0
         ).catch(() => "");
