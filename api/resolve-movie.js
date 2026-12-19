@@ -1324,6 +1324,15 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
         sid, { quality: quality || "" }, "").catch(() => null);
       if (file && file.downloadUrl) return file.downloadUrl;
     }
+    // thenaukriadda now 403s datacenter IPs (Vercel + VM,
+    // verified 19 Dec 2026), so the server-side chain cannot
+    // finish. Hand the first sid to the user's browser
+    // instead: residential IP passes, and the sid page's own
+    // auto-form/timer chain ends at the DriveSeed file page,
+    // exactly the destination weeks ago.
+    if (sids.length) {
+      return `${NAUKRI_BASE}/?sid=${encodeURIComponent(sids[0])}`;
+    }
     return "";
   } catch {
     return "";
@@ -4241,45 +4250,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, source: "moviesmod", ...file });
     }
 
-    if (q.debugarch) {
-      const mod = parseModParam(q.debugarch);
-      const index = await loadArchiveIndex().catch(() => ({}));
-      const keys = mod ? archiveKeys(mod.slug, String(q.qual || ""), parseInt(q.sn,10)||0, parseInt(q.ep,10)||0) : [];
-      const archiveId = keys.map(k=>index[k]).find(Boolean) || 0;
-      let stage = "no-archive";
-      let sids = 0;
-      if (archiveId) {
-        try {
-          const r = await fetchWithTimeout(`${MODPRO_BASE}/archives/${archiveId}`, {"User-Agent": UA}, 12000);
-          stage = "archive-http-" + r.status;
-          if (r.ok) {
-            const html = await r.text();
-            const list = [...new Set([...html.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)].map(m=>m[1]))];
-            sids = list.length;
-            stage = "sids-" + sids;
-            if (list.length) {
-              const sid = list[0];
-              const b = await fetchWithTimeout(`${NAUKRI_BASE}/?sid=${encodeURIComponent(sid)}`, {"User-Agent": UA}, 12000).catch(()=>null);
-              stage = "sid-http-" + (b ? b.status : "err");
-              if (b && b.ok) {
-                const bHtml = await b.text();
-                const lpHttp = (bHtml.match(/name="_lp_http" value="([^"]+)"/) || [])[1];
-                stage = lpHttp ? "lp-http-ok" : "no-lp-http len-" + bHtml.length + " title-" + ((bHtml.match(/<title>([^<]*)<\/title>/)||[])[1]||"").slice(0,60);
-                if (lpHttp) {
-                  const c = await postForm(NAUKRI_BASE + "/", {_lp_http: lpHttp}).catch(()=>null);
-                  stage = "post-http-" + (c ? c.status : "err");
-                  if (c && c.ok) {
-                    const cHtml = await c.text();
-                    stage = /lp-s1-form/.test(cHtml) ? "s1-form-ok" : "no-s1 len-" + cHtml.length + " title-" + ((cHtml.match(/<title>([^<]*)<\/title>/)||[])[1]||"").slice(0,60);
-                  }
-                }
-              }
-            }
-          }
-        } catch (e) { stage = "archive-error"; }
-      }
-      return res.status(200).json({ keys, archiveId, stage, sids, indexKeys: Object.keys(index).length });
-    }
     // --- Debug: candidate hosts + probe status only ---
     if (q.debugdl) {
       const greens = String(q.debugdl).split("|").slice(0, 8)
