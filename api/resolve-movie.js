@@ -4122,9 +4122,14 @@ export default async function handler(req, res) {
         host: (() => { try { return new URL(c).hostname; } catch { return "?"; } })(),
         live: await probeDirect(c, 1).catch(() => false),
       })));
+      const t1 = Date.now();
+      const direct = await directDownload(filePages, Date.now() + 12000)
+        .catch(() => null);
       return res.status(200).json({
         filePageHosts: filePages.map((p) => new URL(p).hostname),
         genMs, candidates: probes,
+        directHost: direct ? new URL(direct).hostname : null,
+        directMs: Date.now() - t1,
       });
     }
 
