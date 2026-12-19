@@ -2259,11 +2259,13 @@ async function hubCandidates(filePages, want, deadline) {
 async function directDownload(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
+  let lastCandidate = null;
   while (Date.now() < deadline) {
     const batchUntil = Math.min(deadline, Date.now() + 10000);
     const cands = await hubCandidates(pages, 16, batchUntil)
       .catch(() => []);
     if (cands.length) {
+      lastCandidate = cands[0];
       const liveFlags = await Promise.all(
         cands.map((c) => probeDirect(c, 1).catch(() => false)));
       const live = cands.filter((_, i) => liveFlags[i]);
@@ -2275,7 +2277,17 @@ async function directDownload(filePages, deadline) {
     if (Date.now() < deadline)
       await new Promise((r) => setTimeout(r, 400));
   }
-  return null;
+  // Quota is per-egress-IP and Vercel's pool is often all
+  // quota-dead while the same candidates serve fine from a
+  // residential connection (measured 19 Dec: server probes
+  // 0 live, other IPs ~1 in 3 live). Rather than an error
+  // page, mint one FRESH candidate batch and redirect to a
+  // candidate that has never been probed — the user's own
+  // download navigation is its first hit. A retry tap
+  // re-rolls if that server is at its limit.
+  const fresh = await hubCandidates(pages, 16, Date.now() + 8000)
+    .catch(() => []);
+  return fresh[0] || lastCandidate;
 }
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
@@ -4046,7 +4058,7 @@ export default async function handler(req, res) {
     // file page, generates + probes a live direct link, 302s to
     // it. ?file=<hubcloud/hubdrive file page> same from the page.
     if (q.green || q.file) {
-      const deadline = Date.now() + 35000;
+      const deadline = Date.now() + 18000;
       let filePages = [];
       let greenList = [];
       if (q.green) {
