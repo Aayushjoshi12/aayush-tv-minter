@@ -1302,9 +1302,46 @@ function archiveKeys(slug, quality, season, ep) {
   }
   return keys;
 }
+// DriveSeed id cache (19 Dec 2026): thenaukriadda's Cloudflare
+// challenge blocks every datacenter egress we have (Vercel, VM,
+// Azure), and the sid itself is encrypted, so the final
+// driveseed.org/file/<id> cannot be derived server-side. IDs
+// verified once through a real browser are cached in
+// public/driveseed-index.json (same keys as the archive index);
+// a hit lands directly on the file page with no mediator ads,
+// a miss falls through to the browser sid chain below.
+let DRIVESEED_INDEX_CACHE = null;
+let DRIVESEED_INDEX_PROMISE = null;
+const DRIVESEED_INDEX_URL =
+  "https://aayush-tv-minter.vercel.app/driveseed-index.json";
+async function loadDriveseedIndex() {
+  if (DRIVESEED_INDEX_CACHE) return DRIVESEED_INDEX_CACHE;
+  if (!DRIVESEED_INDEX_PROMISE) {
+    DRIVESEED_INDEX_PROMISE = (async () => {
+      const r = await fetchWithTimeout(
+        DRIVESEED_INDEX_URL, { "User-Agent": UA }, 15000);
+      if (!r.ok) throw new Error("driveseed index HTTP " + r.status);
+      const data = await r.json();
+      DRIVESEED_INDEX_CACHE =
+        data && typeof data === "object" && !Array.isArray(data) ? data : {};
+      return DRIVESEED_INDEX_CACHE;
+    })().catch((e) => {
+      DRIVESEED_INDEX_PROMISE = null;
+      throw e;
+    });
+  }
+  return DRIVESEED_INDEX_PROMISE;
+}
 async function archiveDirectFilePage(mod, quality, season, ep) {
   // Returns the DriveSeed file page URL, or "" on any miss.
   try {
+    const dsIndex = await loadDriveseedIndex().catch(() => ({}));
+    for (const key of archiveKeys(mod.slug, quality, season, ep)) {
+      const dsId = dsIndex[key];
+      if (dsId && /^[A-Za-z0-9]+$/.test(dsId)) {
+        return `https://driveseed.org/file/${dsId}`;
+      }
+    }
     const index = await loadArchiveIndex();
     let archiveId = 0;
     for (const key of archiveKeys(mod.slug, quality, season, ep)) {
