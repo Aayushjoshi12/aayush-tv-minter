@@ -2221,8 +2221,8 @@ async function hubCandidates(filePages, want, deadline) {
   // and filled the batch from whichever page answered first.
   // Extra attempts on the primary page mint fresh workers.
   const jobs = [
-    ...Array.from({ length: 4 }, () => ({ page: 0 })),
-    ...pages.slice(1).map((_, i) => ({ page: i + 1 })),
+    ...Array.from({ length: 8 }, () => ({ page: 0 })),
+    ...pages.slice(1).flatMap((_, i) => [{ page: i + 1 }, { page: i + 1 }]),
   ];
   const byPage = pages.map(() => []);
   await Promise.race([
@@ -4034,26 +4034,30 @@ export default async function handler(req, res) {
       // live file. Non-browser callers keep the probed 302 race.
       if (q.json) {
         const cands = filePages.length
-          ? await hubCandidates(filePages, 8, Date.now() + 12000)
+          ? await hubCandidates(filePages, 16, Date.now() + 15000)
               .catch(() => []) : [];
         return res.status(200).json({ ok: !!cands.length, candidates: cands });
       }
       if (/text\/html/i.test(String((req.headers || {}).accept || ""))) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.setHeader("Cache-Control", "no-store");
-        // Root cause of the 19 Dec breakage (measured live):
-        // a file server's FIRST hit usually serves the file,
-        // the next hits flip to a 403 quota JSON. The old
-        // preparing page Range-probed candidates (burning the
-        // good hit), then navigated — another hit, often the
-        // 403 — and re-probed the same candidates 100+ times.
-        // Fix: never probe. Attempt the real download in a
-        // hidden frame (first hit = the download itself). A
-        // quota error renders as a page in the frame (load
-        // event + cross-origin location), a real file starts
-        // downloading and the frame stays blank — so a dead
-        // server is detected and the next candidate is tried
-        // automatically, bounded to a few batches.
+        // Why not a hidden frame (tried 19 Dec, failed in
+        // real Chrome): candidates serve attachment +
+        // video/x-matroska and probe 206 by headers, but
+        // Chrome does not start downloads initiated by a
+        // cross-origin iframe without user activation, and
+        // the frame load event fires for the error document
+        // / blocked navigation, so every attempt was
+        // misclassified dead and batches exhausted with no
+        // download. What works in a real browser: probe
+        // from the page itself (live files send CORS *;
+        // quota 403s send no CORS header, so the probe
+        // fetch throws = dead), require a second confirming
+        // Range probe (quota flips per hit), then navigate
+        // THIS tab to the file — top-level navigation to an
+        // attachment starts the download and keeps this
+        // page. Fresh candidate batches are re-fetched
+        // (each generate mints new workers); bounded rounds.
         return res.status(200).send(
           "<!doctype html><title>Preparing download</title>" +
           "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
@@ -4063,73 +4067,85 @@ export default async function handler(req, res) {
           "<p id='dl' style='display:none'><a id='dla' href='#' " +
           "style='color:#8ab4ff'>Try direct download</a></p>" +
           "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
-          "<iframe id='fr' style='display:none'></iframe>" +
           `<script>
 (async () => {
   const st = document.getElementById('st');
   const dl = document.getElementById('dl');
   const dla = document.getElementById('dla');
-  const fr = document.getElementById('fr');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let tries = 0;
-  async function tfetch(u, ms) {
+  let lastCandidate = null;
+  async function tfetch(u, opts, ms) {
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), ms);
-    try { return await fetch(u, { signal: c.signal, cache: 'no-store' }); }
+    try { return await fetch(u, { ...opts, signal: c.signal, cache: 'no-store' }); }
     finally { clearTimeout(t); }
   }
-  function attempt(url) {
+  async function probe(url, range) {
+    try {
+      const r = await tfetch(url, { headers: { Range: range } }, 8000);
+      const ct = r.headers.get('content-type') || '';
+      const cl = parseInt(r.headers.get('content-length') || '0', 10);
+      const tot = parseInt(((r.headers.get('content-range') || '')
+        .match(/\/(\d+)\s*$/) || [])[1] || '0', 10);
+      let head = '';
+      try {
+        const rd = r.body.getReader();
+        const c = await rd.read();
+        if (c.value) head = new TextDecoder().decode(c.value.slice(0, 512));
+        try { await rd.cancel(); } catch (e) {}
+      } catch (e) {}
+      const t = head.replace(/^[\s\ufeff]+/, '');
+      const err = !t || t[0] === '{' || t[0] === '[' || t[0] === '<' ||
+        /download quota|quota.*exceeded|forbidden|"error"\s*:/i.test(head);
+      const binary = !/^(text\/|application\/(json|xml|xhtml))/i.test(ct);
+      const sized = r.status === 206 ? (!tot || tot > 10485760)
+        : (r.status === 200 && cl > 10485760);
+      return binary && sized && !err;
+    } catch (e) { return false; }
+  }
+  async function firstLive(cands) {
     return new Promise((resolve) => {
-      let done = false;
-      const finish = (v) => { if (!done) { done = true; fr.onload = null; resolve(v); } };
-      fr.onload = () => {
-        try {
-          const href = fr.contentWindow.location.href;
-          if (href && href !== 'about:blank') finish(false);
-        } catch (e) { finish(false); }
-      };
-      fr.src = url;
-      setTimeout(() => finish(true), 6000);
+      let left = cands.length;
+      if (!left) return resolve(null);
+      let won = false;
+      for (const url of cands) {
+        tries++;
+        st.textContent = 'Checking file servers… (' + tries + ' checks)';
+        probe(url, 'bytes=0-1023').then(async (ok) => {
+          if (won) return;
+          // Confirm with a second hit before navigating:
+          // quota flips per request, one 206 is not proof.
+          if (ok && await probe(url, 'bytes=1048576-1049599')) {
+            if (!won) { won = true; resolve(url); }
+            return;
+          }
+          if (--left === 0 && !won) resolve(null);
+        });
+      }
     });
   }
-  let queue = [];
-  let started = false;
-  let manualNext = null;
-  dla.onclick = (e) => { e.preventDefault(); if (manualNext) manualNext(); };
-  async function tryQueue() {
-    while (queue.length) {
-      const url = queue.shift();
-      tries++;
-      st.textContent = 'Checking file servers… (' + tries + ' checks)';
-      dl.style.display = 'none';
-      const ok = await attempt(url);
-      if (ok) {
-        started = true;
-        st.textContent = 'Download starting — check your downloads.';
-        if (queue.length) dl.style.display = 'block';
-        await new Promise((r) => { manualNext = r; });
-        manualNext = null;
-        started = false;
-        continue;
-      }
-    }
-  }
-  for (let batch = 0; batch < 3 && !started; batch++) {
+  for (let batch = 0; batch < 6; batch++) {
+    let cands = [];
     try {
       const j = await (await tfetch(
-        location.href + (location.search ? '&' : '?') + 'json=1', 20000)).json();
-      queue = [...new Set(j.candidates || [])];
-    } catch (e) { queue = []; }
-    if (queue.length) await tryQueue();
-    if (!started && batch < 2) {
+        location.href + (location.search ? '&' : '?') + 'json=1', {}, 25000)).json();
+      cands = [...new Set(j.candidates || [])];
+    } catch (e) { cands = []; }
+    if (cands.length) lastCandidate = cands[0];
+    const live = cands.length ? await firstLive(cands) : null;
+    if (live) {
+      st.textContent = 'Download starting — check your downloads.';
+      location.replace(live);
+      return;
+    }
+    if (batch < 5) {
       st.textContent = 'Servers busy, trying again… (' + tries + ' checks)';
-      await sleep(2500 * (batch + 1));
+      await sleep(2000 * (batch + 1));
     }
   }
-  if (!started) {
-    dl.style.display = 'none';
-    st.textContent = 'Every file server is at its limit right now. Tap Retry, Try direct download, or pick another quality.';
-  }
+  st.textContent = 'Every file server is at its limit right now. Tap Retry, Try direct download, or pick another quality.';
+  if (lastCandidate) { dla.href = lastCandidate; dl.style.display = 'block'; }
 })();
 </script>`);
       }
