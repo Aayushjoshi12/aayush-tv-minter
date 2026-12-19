@@ -2231,7 +2231,7 @@ async function hubCandidate(filePage) {
   } catch { return []; }
 }
 async function hubCandidates(filePages, want, deadline) {
-  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
   if (!pages.length) return [];
   // Priority matters: filePages[0] is the quality the user
   // tapped; later pages are alternate sources/qualities.
@@ -2278,7 +2278,7 @@ async function hubCandidates(filePages, want, deadline) {
 // batches re-mint workers until the deadline. Nothing here
 // depends on browser fetch/CORS behaviour.
 async function directDownload(filePages, deadline) {
-  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
   if (!pages.length) return null;
   const probedDead = new Set();
   // Cap batches: generation is fast (~0.5s) and hammering
@@ -2473,7 +2473,7 @@ async function hubBlocks(title, year) {
 const greenDlUrl = (greens) =>
   selfUrl() + "?green=" + encodeURIComponent(
     (Array.isArray(greens) ? greens : [greens]).filter(Boolean)
-      .slice(0, 6).join("|"));
+      .slice(0, 8).join("|"));
 async function hubDownload(title, year) {
   const got = await hubBlocks(title, year);
   if (!got) return [];
@@ -4113,7 +4113,7 @@ export default async function handler(req, res) {
 
     // --- Debug: candidate hosts + probe status only ---
     if (q.debugdl) {
-      const greens = String(q.debugdl).split("|").slice(0, 6)
+      const greens = String(q.debugdl).split("|").slice(0, 8)
         .map((g) => parsePublicUrl(g.trim(), true))
         .filter((g) => g && /^greenmotors\./i.test(g.hostname));
       const filePages = (await Promise.all(greens.map((g) =>
@@ -4146,7 +4146,7 @@ export default async function handler(req, res) {
       let filePages = [];
       let greenList = [];
       if (q.green) {
-        const greens = String(q.green).split("|").slice(0, 6)
+        const greens = String(q.green).split("|").slice(0, 8)
           .map((g) => parsePublicUrl(g.trim(), true))
           .filter((g) => g && /^greenmotors\./i.test(g.hostname));
         if (!greens.length) {
