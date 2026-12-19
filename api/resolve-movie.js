@@ -2129,18 +2129,10 @@ async function hubDirect(filePage, deadline, need) {
   if (!u) return null;
   const until = deadline || Date.now() + 45000;
   if (/^hubdrive\./i.test(u.hostname)) {
-    const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
-    if (!id) return null;
     while (Date.now() < until) {
       const hit0 = await firstHit(Array.from({ length: 8 }, async () => {
         try {
-          const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
-            { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
-              "Content-Type": "application/x-www-form-urlencoded" },
-              body: "id=" + encodeURIComponent(id) }, 15000, 65536);
-          const j = await r.json().catch(() => null);
-          const cands = j && String(j.code) === "200" && j.file
-            ? [directCandidate(j.file)].filter(Boolean) : [];
+          const cands = await hubCandidate(u.href).catch(() => []);
           for (const cand of cands)
             if (await probeDirect(cand, need)) return cand;
         } catch {}
@@ -2205,13 +2197,29 @@ async function hubCandidate(filePage) {
     if (/^hubdrive\./i.test(u.hostname)) {
       const id = (u.pathname.match(/\/file\/(\d+)/) || [])[1];
       if (!id) return [];
-      const r = await fetchGuarded(`${u.origin}/ajax.php?ajax=download`,
+      // ajax=download returns an empty body; the page's own
+      // "Direct/Instant Download" button uses
+      // ajax=direct-download and REQUIRES the X-Tz header its
+      // JS sends (without it: empty response, measured
+      // 19 Dec). Code 200 -> /dl/ page whose "Download Here"
+      // anchor is a fresh workers.dev candidate each time
+      // (5/5 Range-206 for Inception vs ~50% for HubCloud
+      // generates). Code 408 = direct unavailable for that
+      // file; other file pages/qualities may still answer.
+      const r = await fetchGuarded(
+        `${u.origin}/ajax.php?ajax=direct-download`,
         { method: "POST", headers: { "User-Agent": UA, Referer: u.href,
-          "Content-Type": "application/x-www-form-urlencoded" },
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Requested-With": "XMLHttpRequest", "X-Tz": "+5.45" },
           body: "id=" + encodeURIComponent(id) }, 6000, 65536);
       const j = await r.json().catch(() => null);
-      return j && String(j.code) === "200" && j.file
-        ? [directCandidate(j.file)].filter(Boolean) : [];
+      if (!j || String(j.code) !== "200" || !j.file) return [];
+      const dl = new URL(j.file, u.origin);
+      if (dl.hostname !== u.hostname) return [];
+      const pr = await fetchWithTimeout(dl.href,
+        { "User-Agent": UA, Referer: u.href }, 6000);
+      if (!pr.ok) return [];
+      return directCandidates(await pr.text());
     }
     if (!/^hubcloud\./i.test(u.hostname)) return [];
     const gen = await hubGenLink(u.href);
@@ -2231,10 +2239,14 @@ async function hubCandidates(filePages, want, deadline) {
   // early-return race mixed 2160p alternates into a 1080p tap
   // and filled the batch from whichever page answered first.
   // Extra attempts on the primary page mint fresh workers.
-  const jobs = [
-    ...Array.from({ length: 6 }, () => ({ page: 0 })),
-    ...pages.slice(1).map((_, i) => ({ page: i + 1 })),
-  ];
+  // Generate evenly across ALL file pages, not 6x primary:
+  // each page is a different Drive file, and quota is
+  // per-file/per-account — measured 19 Dec, one block's
+  // candidates were 0/3 live while another block's were
+  // 3/3. Diversity across files beats re-minting the same
+  // quota-dead primary.
+  const jobs = pages.flatMap((_, page) =>
+    Array.from({ length: 2 }, () => ({ page })));
   const byPage = pages.map(() => []);
   await Promise.race([
     Promise.all(jobs.map(async ({ page }) => {
@@ -2244,9 +2256,19 @@ async function hubCandidates(filePages, want, deadline) {
     })),
     new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now()))),
   ]);
+  // Interleave round-robin by page (primary first each
+  // round) so probing/selection sees every file early
+  // instead of a batch filled from one quota-dead file.
   const out = [];
-  for (const list of byPage)
-    for (const c of list) if (!out.includes(c)) out.push(c);
+  for (let round = 0; out.length < want; round++) {
+    let added = false;
+    for (const list of byPage) {
+      const c = list[round];
+      if (c && !out.includes(c)) { out.push(c); added = true; }
+      if (out.length >= want) break;
+    }
+    if (!added) break;
+  }
   return out.slice(0, want);
 }
 // Server-side selection for a quality tap: generate a fresh
@@ -2259,35 +2281,67 @@ async function hubCandidates(filePages, want, deadline) {
 async function directDownload(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
-  let lastCandidate = null;
+  const probedDead = new Set();
   while (Date.now() < deadline) {
     const batchUntil = Math.min(deadline, Date.now() + 6000);
-    const cands = await hubCandidates(pages, 16, batchUntil)
-      .catch(() => []);
+    const cands = (await hubCandidates(pages, 16, batchUntil)
+      .catch(() => [])).filter((c) => !probedDead.has(c));
     if (cands.length) {
-      lastCandidate = cands[0];
-      const liveFlags = await Promise.all(
-        cands.map((c) => probeDirect(c, 1).catch(() => false)));
-      const live = cands.filter((_, i) => liveFlags[i]);
-      for (const cand of live) {
-        if (Date.now() >= deadline) break;
-        if (await probeDirect(cand, 1).catch(() => false)) return cand;
+      // Score every candidate: two parallel Range probes.
+      // Quota flips per hit (~50% live measured), so a
+      // 2/2 candidate is likelier to serve the user's
+      // navigation than a 1/2 one; 0/2 is known-dead and
+      // is NEVER redirected to. Tie-break by candidate
+      // order (tapped quality / page diversity first,
+      // non-worker hosts already ranked ahead in
+      // directCandidates).
+      const scores = await Promise.all(cands.map(async (c) => {
+        const hits = await Promise.all([
+          probeDirect(c, 1).catch(() => false),
+          probeDirect(c, 1).catch(() => false),
+        ]);
+        return hits.filter(Boolean).length;
+      }));
+      let best = null, bestScore = 0;
+      cands.forEach((c, i) => {
+        if (scores[i] === 0) probedDead.add(c);
+        if (scores[i] > bestScore) { best = c; bestScore = scores[i]; }
+      });
+      if (best && bestScore === 2) return best;
+      if (best && Date.now() + 2500 >= deadline) return best;
+      // Only flaky 1/2 candidates: one more fresh batch
+      // may mint a stable one; keep the best as fallback
+      // for this round only if time runs out.
+      if (best) {
+        const retryUntil = Math.min(deadline, Date.now() + 4000);
+        const more = (await hubCandidates(pages, 16, retryUntil)
+          .catch(() => [])).filter((c) => !probedDead.has(c) && c !== best);
+        for (const c of more) {
+          if (Date.now() >= deadline) break;
+          if (await probeDirect(c, 1).catch(() => false) &&
+              await probeDirect(c, 1).catch(() => false)) return c;
+          probedDead.add(c);
+        }
+        return best;
       }
     }
     if (Date.now() < deadline)
       await new Promise((r) => setTimeout(r, 400));
   }
-  // Quota is per-egress-IP and Vercel's pool is often all
-  // quota-dead while the same candidates serve fine from a
-  // residential connection (measured 19 Dec: server probes
-  // 0 live, other IPs ~1 in 3 live). Rather than an error
-  // page, mint one FRESH candidate batch and redirect to a
-  // candidate that has never been probed — the user's own
-  // download navigation is its first hit. A retry tap
-  // re-rolls if that server is at its limit.
-  const fresh = await hubCandidates(pages, 16, Date.now() + 6000)
-    .catch(() => []);
-  return fresh[0] || lastCandidate;
+  // Every probed candidate was quota-dead from Vercel's
+  // egress. Quota windows differ per IP/file, so mint one
+  // FRESH diverse batch and redirect to a candidate that
+  // has never been probed (random pick, so a retry tap
+  // re-rolls across files instead of landing on the same
+  // dead primary). Never return a probed-403 candidate;
+  // if nothing fresh can be minted, the honest error
+  // page is better than a known-dead redirect.
+  const fresh = (await hubCandidates(pages, 16, Date.now() + 4000)
+    .catch(() => [])).filter((c) => !probedDead.has(c));
+  if (!fresh.length) return null;
+  const nonWorker = fresh.filter((c) => !/workers\.dev/i.test(c));
+  const pool = nonWorker.length ? nonWorker : fresh;
+  return pool[Math.floor(Math.random() * pool.length)];
 }
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
