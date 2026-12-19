@@ -1244,6 +1244,92 @@ function parseModParam(v) {
 const MODPRO_BASE = "https://links.modpro.blog";
 const NAUKRI_BASE = "https://en.thenaukriadda.in";
 
+// ModPro archive index (19 Dec 2026): moviesmod pages are
+// Cloudflare-challenged for datacenter IPs, so the resolver can
+// no longer read the per-quality links.modpro.blog/archives/<id>
+// buttons off the movie page. Instead a pre-built index maps
+// "title year quality" (and series season/episode variants) to
+// the archive id, crawled throttled from the modpro sitemap +
+// archive page titles (tools/build-modpro-archive-index.py).
+// Hosted like the modlist index: static file, fetched once,
+// cached in memory. Quality tap -> archive lookup -> existing
+// thenaukriadda chain -> DriveSeed file page, like weeks ago;
+// any miss/failure falls back to the modlist download page.
+let ARCHIVE_INDEX_CACHE = null;
+let ARCHIVE_INDEX_PROMISE = null;
+const ARCHIVE_INDEX_URL =
+  "https://aayush-tv-minter.vercel.app/modpro-archive-index.json";
+async function loadArchiveIndex() {
+  if (ARCHIVE_INDEX_CACHE) return ARCHIVE_INDEX_CACHE;
+  if (!ARCHIVE_INDEX_PROMISE) {
+    ARCHIVE_INDEX_PROMISE = (async () => {
+      const r = await fetchWithTimeout(
+        ARCHIVE_INDEX_URL, { "User-Agent": UA }, 30000);
+      if (!r.ok) throw new Error("archive index HTTP " + r.status);
+      const data = await r.json();
+      ARCHIVE_INDEX_CACHE =
+        data && typeof data === "object" && !Array.isArray(data) ? data : {};
+      return ARCHIVE_INDEX_CACHE;
+    })().catch((e) => {
+      ARCHIVE_INDEX_PROMISE = null;
+      throw e;
+    });
+  }
+  return ARCHIVE_INDEX_PROMISE;
+}
+function archiveKeys(slug, quality, season, ep) {
+  const parsed = slugToMovie(slug);
+  const title = normWords(String(parsed.title || "").split("—")[0]).join(" ");
+  if (!title) return [];
+  const year = parsed.year || "";
+  const qualities = /^(480p|720p|1080p|2160p)$/.test(quality || "")
+    ? [quality]
+    : ["1080p", "720p", "2160p", "480p"].filter((q) =>
+        slug.split("-").includes(q));
+  const keys = [];
+  for (const q of qualities.length ? qualities : ["1080p"]) {
+    if (season > 0 && ep > 0) {
+      if (year) keys.push(`${title} ${year} s${season}e${ep} ${q}`);
+      keys.push(`${title} s${season}e${ep} ${q}`);
+    } else if (season > 0) {
+      keys.push(`${title} s${season} ${q} pack`);
+      if (year) keys.push(`${title} ${year} s${season} ${q} pack`);
+      keys.push(`${title} s${season} ${q}`);
+    } else {
+      if (year) keys.push(`${title} ${year} ${q}`);
+      keys.push(`${title} ${q}`);
+    }
+  }
+  return keys;
+}
+async function archiveDirectFilePage(mod, quality, season, ep) {
+  // Returns the DriveSeed file page URL, or "" on any miss.
+  try {
+    const index = await loadArchiveIndex();
+    let archiveId = 0;
+    for (const key of archiveKeys(mod.slug, quality, season, ep)) {
+      if (index[key]) { archiveId = index[key]; break; }
+    }
+    if (!archiveId) return "";
+    const r = await fetchWithTimeout(
+      `${MODPRO_BASE}/archives/${archiveId}`,
+      { "User-Agent": UA }, 12000);
+    if (!r.ok) return "";
+    const html = await r.text();
+    const sids = [...new Set(
+      [...html.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)]
+        .map((m) => m[1]))];
+    for (const sid of sids.slice(0, 4)) {
+      const file = await resolveOneSid(
+        sid, { quality: quality || "" }, "").catch(() => null);
+      if (file && file.downloadUrl) return file.downloadUrl;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 const normWords = (s) =>
   String(s || "")
     .toLowerCase()
@@ -2503,13 +2589,19 @@ async function hubBlocks(title, year) {
 // mirrors of the same file, same-quality other files, then
 // other qualities) so the tap handler can fall through when
 // every worker for the primary is Drive-quota-dead.
-const greenDlUrl = (greens, mod) =>
+const greenDlUrl = (greens, mod, extra) =>
   selfUrl() + "?green=" + encodeURIComponent(
     (Array.isArray(greens) ? greens : [greens]).filter(Boolean)
       .slice(0, 8).join("|")) +
   (mod && mod.site && mod.slug
     ? "&mod=" + encodeURIComponent(mod.site + "|" + mod.slug)
-    : "");
+    : "") +
+  (extra && /^(480p|720p|1080p|2160p)$/.test(extra.q || "")
+    ? "&q=" + extra.q : "") +
+  (extra && Number.isInteger(extra.sn) && extra.sn > 0
+    ? "&sn=" + extra.sn : "") +
+  (extra && Number.isInteger(extra.ep) && extra.ep > 0
+    ? "&ep=" + extra.ep : "");
 async function hubDownload(title, year, mod) {
   const got = await hubBlocks(title, year);
   if (!got) return [];
@@ -2528,7 +2620,7 @@ async function hubDownload(title, year, mod) {
         ...sameQ.flatMap((x) => x.greens || [x.green]),
         ...otherQ.flatMap((x) => x.greens || [x.green])];
       return { quality: b.quality, size: b.size, filename: b.filename || title,
-        downloadUrl: greenDlUrl(greens, mod), pageUrl: got.pageUrl };
+        downloadUrl: greenDlUrl(greens, mod, { q: b.quality }), pageUrl: got.pageUrl };
     });
 }
 // Series: seasons with packs + single episodes (episode files
@@ -2566,7 +2658,8 @@ async function hubSeries(title, year, mod) {
           ...rest,
           downloadUrl: greenDlUrl([...greens,
             ...[...s.packsByQ.values()].filter((x) => x.quality !== rest.quality)
-              .flatMap((x) => x.greens)], mod),
+              .flatMap((x) => x.greens)], mod,
+            { q: rest.quality, sn: s.season }),
         })),
       episodes: [...s.eps.values()].sort((a, b) => a.ep - b.ep).map((e) => ({
         ep: e.ep, label: e.label,
@@ -2575,7 +2668,8 @@ async function hubSeries(title, year, mod) {
             ...rest,
             downloadUrl: greenDlUrl([...greens,
               ...[...e.byQ.values()].filter((x) => x.quality !== rest.quality)
-                .flatMap((x) => x.greens)], mod),
+                .flatMap((x) => x.greens)], mod,
+              { q: rest.quality, sn: s.season, ep: e.ep }),
           })),
       })),
     }));
@@ -4188,7 +4282,15 @@ export default async function handler(req, res) {
       const mod = parseModParam(q.mod);
       const modPage = mod ? modlistPageUrl(mod.site, mod.slug) : "";
       if (modPage) {
-        res.setHeader("Location", modPage);
+        // Direct download page first (archive index -> DriveSeed
+        // file page, like weeks ago); modlist page is fallback.
+        const directPage = await archiveDirectFilePage(
+          mod,
+          String(q.q || "").trim(),
+          parseInt(q.sn, 10) || 0,
+          parseInt(q.ep, 10) || 0
+        ).catch(() => "");
+        res.setHeader("Location", directPage || modPage);
         return res.status(302).end();
       }
       const deadline = Date.now() + 12000;
