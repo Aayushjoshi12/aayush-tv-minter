@@ -2333,18 +2333,27 @@ async function directDownload(filePages, deadline) {
       await new Promise((r) => setTimeout(r, 1200));
   }
   // Every probed candidate was quota-dead from Vercel's
-  // egress. Quota windows differ per IP/file, so mint one
-  // FRESH diverse batch and redirect to a candidate that
-  // has never been probed (random pick, so a retry tap
-  // re-rolls across files instead of landing on the same
-  // dead primary). Never return a probed-403 candidate;
-  // if nothing fresh can be minted, the honest error
-  // page is better than a known-dead redirect.
-  const fresh = (await hubCandidates(pages, 16, Date.now() + 4000)
-    .catch(() => [])).filter((c) => !probedDead.has(c));
-  if (!fresh.length) return null;
-  const nonWorker = fresh.filter((c) => !/workers\.dev/i.test(c));
-  const pool = nonWorker.length ? nonWorker : fresh;
+  // egress. Mint one fresh diverse batch; prefer a
+  // candidate never probed, else see below.
+  const fresh = await hubCandidates(pages, 16, Date.now() + 4000)
+    .catch(() => []);
+  const unprobed = fresh.filter((c) => !probedDead.has(c));
+  // Candidates are deterministic per file page, so a
+  // "fresh" batch often returns the exact URLs just
+  // probed dead FROM VERCEL'S EGRESS. Quota is
+  // IP-dependent (measured 19 Dec: same candidate 0/3
+  // from Vercel, ~50% live from another IP), so a
+  // probed-dead-from-here candidate is not known-dead
+  // for the user's residential connection. Returning
+  // null guarantees the error page; a random diverse
+  // candidate gives the user's own hit a fresh roll,
+  // and a retry tap re-rolls across files. Verified-live
+  // candidates above are always preferred — this is
+  // strictly the last resort.
+  const pool0 = unprobed.length ? unprobed : fresh;
+  if (!pool0.length) return null;
+  const nonWorker = pool0.filter((c) => !/workers\.dev/i.test(c));
+  const pool = nonWorker.length ? nonWorker : pool0;
   return pool[Math.floor(Math.random() * pool.length)];
 }
 // Race several file pages (primary + alternate source/quality)
