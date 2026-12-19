@@ -1217,6 +1217,30 @@ const MODLIST_SITES = {
   af: { base: "https://animeflix.my", name: "AnimeFlix" },
 };
 const MOVIESMOD_BASE = "https://moviesmod.fi";
+// Browser-facing modlist page for a title. moviesmod.fi now
+// 302s to moviesmod.free, whose Cloudflare challenge clears in
+// a real browser (verified in the user's Chrome 19 Dec 2026);
+// moviesmod.deal is only a landing page linking back to .free
+// (slug URLs 404 there), so .free is the destination. The
+// other network sites keep their own bases.
+const MODLIST_PAGE_BASES = {
+  mm: "https://moviesmod.free",
+  ml: "https://moviesleech.help",
+  uhd: "https://uhdmovies.ceo",
+  af: "https://animeflix.my",
+};
+function modlistPageUrl(site, slug) {
+  const base = MODLIST_PAGE_BASES[String(site || "").trim()];
+  const sl = String(slug || "").trim().toLowerCase();
+  if (!base || !/^[a-z0-9][a-z0-9-]*$/.test(sl)) return "";
+  return `${base}/download-${sl}/`;
+}
+// "site|slug" carried on quality-tap URLs (&mod=) so the tap
+// can open the title's modlist download page like weeks ago.
+function parseModParam(v) {
+  const m = /^(mm|ml|uhd|af)\|([a-z0-9][a-z0-9-]*)$/i.exec(String(v || "").trim());
+  return m ? { site: m[1].toLowerCase(), slug: m[2].toLowerCase() } : null;
+}
 const MODPRO_BASE = "https://links.modpro.blog";
 const NAUKRI_BASE = "https://en.thenaukriadda.in";
 
@@ -2479,11 +2503,14 @@ async function hubBlocks(title, year) {
 // mirrors of the same file, same-quality other files, then
 // other qualities) so the tap handler can fall through when
 // every worker for the primary is Drive-quota-dead.
-const greenDlUrl = (greens) =>
+const greenDlUrl = (greens, mod) =>
   selfUrl() + "?green=" + encodeURIComponent(
     (Array.isArray(greens) ? greens : [greens]).filter(Boolean)
-      .slice(0, 8).join("|"));
-async function hubDownload(title, year) {
+      .slice(0, 8).join("|")) +
+  (mod && mod.site && mod.slug
+    ? "&mod=" + encodeURIComponent(mod.site + "|" + mod.slug)
+    : "");
+async function hubDownload(title, year, mod) {
   const got = await hubBlocks(title, year);
   if (!got) return [];
   const movieBlocks = got.blocks.filter((x) => x.ep === null);
@@ -2501,13 +2528,13 @@ async function hubDownload(title, year) {
         ...sameQ.flatMap((x) => x.greens || [x.green]),
         ...otherQ.flatMap((x) => x.greens || [x.green])];
       return { quality: b.quality, size: b.size, filename: b.filename || title,
-        downloadUrl: greenDlUrl(greens), pageUrl: got.pageUrl };
+        downloadUrl: greenDlUrl(greens, mod), pageUrl: got.pageUrl };
     });
 }
 // Series: seasons with packs + single episodes (episode files
 // exist on the page; the old fallback collapsed them into one
 // season-0 pack list, so "Show single episodes" was empty).
-async function hubSeries(title, year) {
+async function hubSeries(title, year, mod) {
   const got = await hubBlocks(title, year);
   if (!got) return null;
   const seasons = new Map();
@@ -2539,7 +2566,7 @@ async function hubSeries(title, year) {
           ...rest,
           downloadUrl: greenDlUrl([...greens,
             ...[...s.packsByQ.values()].filter((x) => x.quality !== rest.quality)
-              .flatMap((x) => x.greens)]),
+              .flatMap((x) => x.greens)], mod),
         })),
       episodes: [...s.eps.values()].sort((a, b) => a.ep - b.ep).map((e) => ({
         ep: e.ep, label: e.label,
@@ -2548,7 +2575,7 @@ async function hubSeries(title, year) {
             ...rest,
             downloadUrl: greenDlUrl([...greens,
               ...[...e.byQ.values()].filter((x) => x.quality !== rest.quality)
-                .flatMap((x) => x.greens)]),
+                .flatMap((x) => x.greens)], mod),
           })),
       })),
     }));
@@ -4015,7 +4042,7 @@ export default async function handler(req, res) {
         info = null;
       }
       if (!info || !info.seasons.length) {
-        const hub = await hubSeries(title, year).catch(() => null);
+        const hub = await hubSeries(title, year, candidates[0]).catch(() => null);
         if (hub) {
           return res.status(200).json({
             ok: true, source: "moviesmod", pageUrl: hub.pageUrl,
@@ -4151,6 +4178,19 @@ export default async function handler(req, res) {
     // file page, generates + probes a live direct link, 302s to
     // it. ?file=<hubcloud/hubdrive file page> same from the page.
     if (q.green || q.file) {
+      // Weeks-ago flow restored (19 Dec 2026): quality tap
+      // opens the title's modlist download page in the new
+      // tab, where the user picks quality/server there. The
+      // hub direct-file candidates are Drive-quota-dead even
+      // from the user's own connection, while the modlist
+      // page loads fine in a real browser. No slug carried
+      // (old cached links / unknown title) -> direct logic.
+      const mod = parseModParam(q.mod);
+      const modPage = mod ? modlistPageUrl(mod.site, mod.slug) : "";
+      if (modPage) {
+        res.setHeader("Location", modPage);
+        return res.status(302).end();
+      }
       const deadline = Date.now() + 12000;
       let filePages = [];
       let greenList = [];
@@ -4227,7 +4267,7 @@ export default async function handler(req, res) {
         );
         if (qualities.length) break;
       }
-      if (!qualities.length) qualities = await hubDownload(title, year).catch(() => []);
+      if (!qualities.length) qualities = await hubDownload(title, year, candidates[0]).catch(() => []);
       if (!qualities.length) {
         return res.status(200).json({
           ok: true,
@@ -4263,7 +4303,7 @@ export default async function handler(req, res) {
         if (dl) break;
       }
       if (!dl) {
-        const hub = await hubDownload(title, year).catch(() => []);
+        const hub = await hubDownload(title, year, candidates[0]).catch(() => []);
         if (hub.length) dl = hub[0];
       }
       if (dl) {
