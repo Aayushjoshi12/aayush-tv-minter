@@ -4054,69 +4054,64 @@ export default async function handler(req, res) {
         // downloading and the frame stays blank — so a dead
         // server is detected and the next candidate is tried
         // automatically, bounded to a few batches.
-        return res.status(200).send(`<!doctype html>
-<title>Preparing download</title>
-<body style="font-family:sans-serif;background:#0b0b12;color:#eee;display:grid;place-items:center;height:100vh;margin:0;text-align:center">
-<div><h2>Preparing your download…</h2>
-<p id="st">Finding a live file server. Keep this tab open.</p>
-<p><button id="next" style="display:none;background:#1c1c28;color:#8ab4ff;border:1px solid #333;border-radius:8px;padding:10px 18px;font-size:16px;cursor:pointer">Nothing started? Try next server</button></p>
-<p><a href="" style="color:#8ab4ff">Retry</a></p></div>
-<iframe id="fr" style="display:none"></iframe>
-<script>
+        return res.status(200).send(
+          "<!doctype html><title>Preparing download</title>" +
+          "<body style='font-family:sans-serif;background:#0b0b12;color:#eee;" +
+          "display:grid;place-items:center;height:100vh;margin:0;text-align:center'>" +
+          "<div><h2>Preparing your download…</h2>" +
+          "<p id='st'>Finding a live file server. Keep this tab open.</p>" +
+          "<p id='dl' style='display:none'><a id='dla' href='#' " +
+          "style='color:#8ab4ff'>Try direct download</a></p>" +
+          "<p><a href='' style='color:#8ab4ff'>Retry</a></p></div>" +
+          "<iframe id='fr' style='display:none'></iframe>" +
+          `<script>
 (async () => {
   const st = document.getElementById('st');
-  const btn = document.getElementById('next');
+  const dl = document.getElementById('dl');
+  const dla = document.getElementById('dla');
   const fr = document.getElementById('fr');
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let tries = 0;
   async function tfetch(u, ms) {
     const c = new AbortController();
     const t = setTimeout(() => c.abort(), ms);
     try { return await fetch(u, { signal: c.signal, cache: 'no-store' }); }
     finally { clearTimeout(t); }
   }
-  // One real download attempt. Resolves true if the file
-  // download appears to have started, false if the server
-  // answered with an error page instead.
   function attempt(url) {
     return new Promise((resolve) => {
       let done = false;
       const finish = (v) => { if (!done) { done = true; fr.onload = null; resolve(v); } };
       fr.onload = () => {
-        // Error page loaded cross-origin => location access
-        // throws. A started download leaves the frame on
-        // about:blank (same-origin, readable).
         try {
           const href = fr.contentWindow.location.href;
           if (href && href !== 'about:blank') finish(false);
         } catch (e) { finish(false); }
       };
       fr.src = url;
-      // No error page within 6s => download is starting
-      // (or the server is very slow; the button covers that).
       setTimeout(() => finish(true), 6000);
     });
   }
   let queue = [];
   let started = false;
   let manualNext = null;
-  btn.onclick = () => { if (manualNext) manualNext(); };
+  dla.onclick = (e) => { e.preventDefault(); if (manualNext) manualNext(); };
   async function tryQueue() {
     while (queue.length) {
       const url = queue.shift();
-      st.textContent = 'Starting download from a file server…';
-      btn.style.display = 'none';
+      tries++;
+      st.textContent = 'Checking file servers… (' + tries + ' checks)';
+      dl.style.display = 'none';
       const ok = await attempt(url);
       if (ok) {
         started = true;
-        st.textContent = 'Download starting — check your downloads. If nothing appears in a few seconds, tap below.';
-        btn.style.display = 'inline-block';
+        st.textContent = 'Download starting — check your downloads.';
+        if (queue.length) dl.style.display = 'block';
         await new Promise((r) => { manualNext = r; });
         manualNext = null;
         started = false;
         continue;
       }
-      st.textContent = 'That server is at its limit — trying the next one…';
-      await sleep(600);
     }
   }
   for (let batch = 0; batch < 3 && !started; batch++) {
@@ -4127,13 +4122,13 @@ export default async function handler(req, res) {
     } catch (e) { queue = []; }
     if (queue.length) await tryQueue();
     if (!started && batch < 2) {
-      st.textContent = 'Servers busy — waiting a moment, then trying fresh servers…';
+      st.textContent = 'Servers busy, trying again… (' + tries + ' checks)';
       await sleep(2500 * (batch + 1));
     }
   }
   if (!started) {
-    btn.style.display = 'none';
-    st.textContent = 'Every file server is at its limit right now. Tap Retry in a minute, or go back and pick another quality.';
+    dl.style.display = 'none';
+    st.textContent = 'Every file server is at its limit right now. Tap Retry, Try direct download, or pick another quality.';
   }
 })();
 </script>`);
