@@ -4107,6 +4107,27 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, source: "moviesmod", ...file });
     }
 
+    // --- Debug: candidate hosts + probe status only ---
+    if (q.debugdl) {
+      const greens = String(q.debugdl).split("|").slice(0, 6)
+        .map((g) => parsePublicUrl(g.trim(), true))
+        .filter((g) => g && /^greenmotors\./i.test(g.hostname));
+      const filePages = (await Promise.all(greens.map((g) =>
+        hubFilePage(g.href).catch(() => null)))).filter(Boolean);
+      const t0 = Date.now();
+      const cands = await hubCandidates(filePages, 16, Date.now() + 8000)
+        .catch(() => []);
+      const genMs = Date.now() - t0;
+      const probes = await Promise.all(cands.map(async (c) => ({
+        host: (() => { try { return new URL(c).hostname; } catch { return "?"; } })(),
+        live: await probeDirect(c, 1).catch(() => false),
+      })));
+      return res.status(200).json({
+        filePageHosts: filePages.map((p) => new URL(p).hostname),
+        genMs, candidates: probes,
+      });
+    }
+
     // --- Direct file: quality tap -> file download starts ---
     // ?green=<greenmotors url> decodes to the HubCloud/HubDrive
     // file page, generates + probes a live direct link, 302s to
