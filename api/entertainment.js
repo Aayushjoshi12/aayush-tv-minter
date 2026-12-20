@@ -1374,7 +1374,12 @@ module.exports = async (req, res) => {
         res.setHeader("Accept-Ranges", "bytes");
         if (len2) res.setHeader("Content-Length", String(len2));
         if (total2) res.setHeader("Content-Range", "bytes " + start2 + "-" + (len2 ? start2+len2-1 : capped2) + "/" + total2);
-        res.setHeader("Cache-Control", "no-store");
+        // CDN-cache range chunks (20 Dec 2026 transfer trim):
+        // episode bytes are identical for every viewer, so repeat
+        // views/seeks skip origin transfer. Vary: Range keys each
+        // chunk separately.
+        res.setHeader("Cache-Control", "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800");
+        res.setHeader("Vary", "Range");
         res.write(head);
         for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) res.write(Buffer.from(value)); }
         return res.end();
@@ -1440,7 +1445,8 @@ module.exports = async (req, res) => {
       if (total !== null) {
         res.setHeader("Content-Range", "bytes " + start + "-" + realEnd + "/" + total);
       }
-      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Cache-Control", "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800");
+      res.setHeader("Vary", "Range");
       return res.end(buf);
     } catch (e) {
       return json(res, 502, { error: "Video unavailable" });

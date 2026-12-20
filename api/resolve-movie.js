@@ -4288,7 +4288,7 @@ export default async function handler(req, res) {
     }
 
     // --- Debug: candidate hosts + probe status only ---
-    if (q.debugdl) {
+    if (q.debugdl && debugAllowed(req)) {
       const greens = String(q.debugdl).split("|").slice(0, 8)
         .map((g) => parsePublicUrl(g.trim(), true))
         .filter((g) => g && /^greenmotors\./i.test(g.hostname));
@@ -4424,6 +4424,9 @@ export default async function handler(req, res) {
           error: "No download found for this title.",
         });
       }
+      // Qualities for a title are stable; CDN-cache 1h so repeat
+      // title opens skip origin (20 Dec 2026 transfer trim).
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
       return res.status(200).json({
         ok: true,
         source: "moviesmod",
