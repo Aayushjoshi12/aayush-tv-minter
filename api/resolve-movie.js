@@ -1361,14 +1361,12 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
         sid, { quality: quality || "" }, "").catch(() => null);
       if (file && file.downloadUrl) return file.downloadUrl;
     }
-    // thenaukriadda now 403s datacenter IPs (Vercel + VM,
-    // verified 19 Dec 2026), so the server-side chain cannot
-    // finish. Hand the first sid to the user's browser
-    // instead: residential IP passes, and the sid page's own
-    // auto-form/timer chain ends at the DriveSeed file page,
-    // exactly the destination weeks ago.
+    // Server-side chain above normally finishes direct to
+    // DriveSeed (generate_time fix, 20 Dec 2026). Only if it
+    // fails hand the sid to the user's browser as fallback:
+    // its auto-form/timer chain ends at the same file page.
     if (sids.length) {
-      return `${NAUKRI_BASE}/?sid=${encodeURIComponent(sids[0])}`;
+      return `${NAUKRI_BASE}/?sid=${encodeURIComponent(sids[0])}&generate_time=6000`;
     }
     return "";
   } catch {
@@ -1768,9 +1766,15 @@ async function followNaukriSid(sid) {
   // Returns the final URL string, or null when the chain breaks
   // or the file is dead (report-broken-links).
   try {
-    // B: GET the sid page -> lp-land form (_lp_http).
+    // B: GET the sid page -> lp-land form (_lp_http). The
+    // &generate_time=6000 param the archive links carry is
+    // REQUIRED: without it Cloudflare 403s the request
+    // (verified 20 Dec 2026 — the mediator never hard-
+    // blocked datacenter IPs; stripping this param was
+    // the whole break). Same for google_ads_rewards on
+    // the Go link in step E.
     const b = await fetchWithTimeout(
-      `${NAUKRI_BASE}/?sid=${encodeURIComponent(sid)}`,
+      `${NAUKRI_BASE}/?sid=${encodeURIComponent(sid)}&generate_time=6000`,
       { "User-Agent": UA },
       12000
     );
@@ -1797,12 +1801,12 @@ async function followNaukriSid(sid) {
     const d = await postForm(s1[1], fields);
     if (!d.ok) return null;
     const dHtml = await d.text();
-    const go = dHtml.match(/lp_go=(lp-[a-z0-9]+)/);
-    const ck = dHtml.match(/sc\("(lp-[a-z0-9]+)","([^"]+)"/);
+    const go = dHtml.match(/lp_go=(lp-[a-z0-9]+(?:&(?:amp;)?google_ads_rewards=\d+)?)/);
+    const ck = dHtml.match(/sc\("(lp-[a-z0-9]+)",(?:encodeURIComponent\()?"([^"]+)"/);
     if (!go || !ck) return null;
     // E: GET the Go link with the cookie -> window.location.replace().
     const e = await fetchWithTimeout(
-      `${NAUKRI_BASE}/?lp_go=${go[1]}`,
+      `${NAUKRI_BASE}/?lp_go=${go[1].replace(/&amp;/g, "&")}`,
       {
         "User-Agent": UA,
         Cookie: `${ck[1]}=${encodeURIComponent(ck[2])}`,
@@ -1812,7 +1816,7 @@ async function followNaukriSid(sid) {
     if (!e.ok) return null;
     const eHtml = await e.text();
     const redir = eHtml.match(
-      /window\.location\.replace\("([^"]+)"\)/
+      /(?:window\.)?location\.replace\("([^"]+)"\)/
     );
     if (!redir) return null;
     const final = redir[1].replace(/\\\//g, "/");
@@ -1975,7 +1979,7 @@ async function resolveOneSid(sid, arch, pageUrl) {
       if (!fr.ok) break;
       const fHtml = await fr.text();
       const redir = fHtml.match(
-        /window\.location\.replace\("([^"]+)"\)/
+        /(?:window\.)?location\.replace\("([^"]+)"\)/
       );
       if (redir) {
         const next = redir[1].replace(/\\\//g, "/");
