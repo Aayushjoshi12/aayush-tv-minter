@@ -923,6 +923,94 @@ async function upboltDirect(embedUrl, referer) {
   return upboltParse(r.text);
 }
 
+
+// --- DesiTVBox-network fallback (21 Dec 2026, user: find a source
+// like Desi Tashan and wire it) ---
+// desitvbox.blog / desiruleztv.net / apnetv.pw: one WordPress
+// catalogue syndicated to 3 domains, same-evening episodes (21 Dec
+// line-up verified), slug /<show>-<ordinal-date>-video-episode-
+// update-online/, WP REST search public. Episode pages embed
+// UpBolt (upbolt.to/emb-<id>) + Vkspeed players — an UpBolt copy
+// for Hindi shows (ZDK only covers regional), independent of the
+// MegaPlays/Bunny hosts. UpBolt direct MP4 via upboltDirect();
+// Embed only as last resort (no Vkspeed leg: vkcdn is IP-bound
+// and would proxy video bytes through Vercel). Video bytes go
+// source->browser, never through Vercel.
+const DTB_HOSTS = [
+  "https://desitvbox.blog",
+  "https://desiruleztv.net",
+  "https://apnetv.pw",
+];
+async function resolveViaDesiTVBox(epUrl, part) {
+  const m = epUrl.match(
+    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i
+  );
+  if (!m) throw new Error("DesiTVBox: cannot parse show/date from episode URL");
+  const showSlug = m[1].replace(/-season-\d+$/, "");
+  const dateSlug = m[2].toLowerCase();
+  let inconclusive = false;
+  let page = null, pageUrl = null;
+  // 1) Predictable slug on each mirror host.
+  for (const host of DTB_HOSTS) {
+    for (const variant of slugVariants(showSlug)) {
+      const u = host + "/" + variant + "-" + dateSlug +
+        "-video-episode-update-online/";
+      try {
+        const html = await fetchText(u, {}, 5000);
+        if (/upbolt\.to\/emb-|vkspeed\.com\/embed-/i.test(html)) {
+          page = html; pageUrl = u; break;
+        }
+        inconclusive = true;
+      } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
+    }
+    if (page) break;
+    if (!inconclusive) break; // clean absence on mirror 1 = absent
+  }
+  // 2) WP REST search fallback (strict show+date in slug).
+  if (!page) {
+    const q = encodeURIComponent(showSlug.replace(/-/g, " "));
+    for (const host of DTB_HOSTS) {
+      try {
+        const posts = await fetchJson(
+          host + "/wp-json/wp/v2/posts?search=" + q +
+            "&per_page=10&_fields=slug,link,title", {}, 5000);
+        const hit = Array.isArray(posts) && posts.find((x) =>
+          x && x.slug && x.slug.includes(dateSlug) &&
+          slugVariants(showSlug).some((v) => x.slug.startsWith(v + "-")));
+        if (hit && hit.link) {
+          page = await fetchText(hit.link, {}, 5000);
+          pageUrl = hit.link;
+          break;
+        }
+      } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
+      if (!inconclusive) break;
+    }
+  }
+  if (!page) throw missError("DesiTVBox: episode not found", inconclusive);
+  const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
+  // UpBolt first: direct MP4, single full episode.
+  const ub = page.match(/upbolt\.to\/emb-([a-z0-9]+)/i) ||
+             page.match(/upbolt\.to\/e\/([a-z0-9]+)/i);
+  if (ub) {
+    const embedUrl = "https://upbolt.to/e/" + ub[1];
+    try {
+      const direct = await withDeadline(upboltDirect(embedUrl, pageUrl), 6000);
+      if (direct && direct.video) {
+        return { title, video: direct.video, playUrl: direct.video,
+          subtitles: [], parts: [1], part: 1, source: "desitvbox",
+          quality: direct.quality || "HD", embed: false };
+      }
+    } catch (_) { /* vkspeed/embed below */ }
+    // Keep embed as last resort, but try Vkspeed direct first.
+    var ubEmbed = embedUrl;
+  }
+  if (typeof ubEmbed !== "undefined" && ubEmbed) {
+    return { title, video: ubEmbed, playUrl: ubEmbed, subtitles: [],
+      parts: [1], part: 1, source: "desitvbox", quality: "HD", embed: true };
+  }
+  throw missError("DesiTVBox: no player on episode page", true);
+}
+
 // --- Playability check (30 Nov 2026) ---
 // "If a serial can't play, it should not be there" (user, 30 Nov).
 // Same link-finding as the resolvers, but stops at "the episode link
@@ -987,6 +1075,10 @@ async function resolveFallbacksRace(epUrl, part) {
     new Promise((res) => setTimeout(res, regional ? 300 : 1600)).then(() =>
       resolveViaZdk(epUrl, part)
     ),
+    // DesiTVBox-network (21 Dec 2026): independent UpBolt copy.
+    new Promise((res) => setTimeout(res, 1800)).then(() =>
+      resolveViaDesiTVBox(epUrl, part)
+    ),
   ];
   try {
     const winner = await Promise.any(attempts);
@@ -1036,6 +1128,7 @@ const SOURCE_DEFS = [
   { code: "b", name: "yodesi", fn: resolveViaYoDesi, delay: 0 },
   { code: "c", name: "apnetv", fn: resolveViaApneTV, delay: 0 },
   { code: "d", name: "vkspeed", fn: resolveViaVkspeed, delay: 600 },
+  { code: "e", name: "desitvbox", fn: resolveViaDesiTVBox, delay: 800 },
   { code: "f", name: "zdk", fn: resolveViaZdk, delay: 1000 },
 ];
 function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
@@ -1308,7 +1401,7 @@ module.exports = async (req, res) => {
         }
       }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
-      const serverCode = /^[a-df]$/.test(req.query.server || "") ? req.query.server : null;
+      const serverCode = /^[a-f]$/.test(req.query.server || "") ? req.query.server : null;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
       if (serverCode) {
