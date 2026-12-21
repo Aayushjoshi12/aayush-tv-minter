@@ -6,7 +6,7 @@
 // any other Origin/Referer — verified 20 Nov 2026), and the signed
 // links it returns expire in ~5 days, so they cannot be pasted into a
 // page. This endpoint mints fresh links server-side on every play, the
-// same pattern as api/kick.js: the site's player gets a fresh signed
+// server-side minting pattern: the site's player gets a fresh signed
 // URL and plays it natively in a <video> tag.
 //
 // The worker URL has rotated before (moivies -> uppcldirect, per the

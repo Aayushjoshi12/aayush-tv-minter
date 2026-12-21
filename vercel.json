@@ -12,9 +12,6 @@
     "api/sources.js": {
       "maxDuration": 30
     },
-    "api/kick.js": {
-      "maxDuration": 30
-    },
     "api/entertainment.js": {
       "maxDuration": 60,
       "regions": [

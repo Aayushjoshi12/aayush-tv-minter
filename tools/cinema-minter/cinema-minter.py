@@ -96,7 +96,7 @@ app = FastAPI(title="cinema-minter")
 # stream.html on aayushlife.live calls this from the browser — without
 # CORS headers the browser blocks the response ("Failed to fetch") and
 # the page hangs on "Getting the stream link…". Allow any origin,
-# same as the other public resolvers (onexbet proxy, Bigg Boss proxy).
+# same as the other public resolvers (e.g. the onexbet proxy).
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
