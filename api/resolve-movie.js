@@ -3940,7 +3940,11 @@ export default async function handler(req, res) {
   try {
     // --- net52 (primary) catalogue ---
     if (q.home) {
-      return res.status(200).json(await net52Home(q.home));
+      const body = await net52Home(q.home);
+      // Transfer trim 21 Dec: home payload ~38KB was no-store on
+      // every Movies load. CDN-cache success only, 1h + SWR.
+      if (body && body.ok) res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
+      return res.status(200).json(body);
     }
     if (q.q) {
       const query = String(q.q).trim();
@@ -4044,12 +4048,16 @@ export default async function handler(req, res) {
     // --- Astro (backup) catalogue ---
     if (q.hero) {
       const { data } = await astroFetch("/api/catalog/hero");
-      return res.status(200).json({ ok: true, source: "netmirror", items: cleanItems(data) });
+      const items = cleanItems(data);
+      if (items.length) res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
+      return res.status(200).json({ ok: true, source: "netmirror", items });
     }
     if (q.trending) {
       const window = q.trending === "week" ? "week" : "day";
       const { data } = await astroFetch(`/api/catalog/trending?window=${window}`);
-      return res.status(200).json({ ok: true, source: "netmirror", items: cleanItems(data) });
+      const items = cleanItems(data);
+      if (items.length) res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
+      return res.status(200).json({ ok: true, source: "netmirror", items });
     }
     if (q.aq) {
       const query = String(q.aq).trim();
