@@ -214,24 +214,25 @@ const AUTOPLAY_JS = "var snd=document.getElementById('snd');"
   + "if(snd)snd.addEventListener('click',function(){v.muted=false;hideSnd();var p=v.play();if(p&&p.catch)p.catch(function(){});});"
   + "document.addEventListener('pointerdown',function(){if(v.muted&&!v.paused){v.muted=false;hideSnd();}},{once:true});";
 const SOUND_BTN = "<button id=\"snd\" style=\"display:none;position:fixed;right:12px;bottom:52px;z-index:5;background:rgba(0,0,0,.75);color:#fff;border:1px solid rgba(255,255,255,.4);border-radius:99px;padding:8px 14px;font:600 14px system-ui;cursor:pointer\">🔊 Tap for sound</button>";
-function nativePlayerHtml(res, rawUrl, startAt) {
+function nativePlayerHtml(res, rawUrl, startAt, fallbackUrl) {
   cors(res); res.statusCode = 200;
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Cache-Control", "no-store");
   const src = JSON.stringify(rawUrl);
+  const fallbackJson = JSON.stringify(fallbackUrl || "");
   const startAtJson = JSON.stringify(Math.max(0, Number(startAt) || 0));
   res.end("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Episode player</title></head>"
     + "<body style=\"margin:0;background:#000;color:#fff;font-family:system-ui,sans-serif\">"
-    + "<video id=\"v\" controls autoplay muted playsinline preload=\"auto\" style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
+    + "<video id=\"v\" controls autoplay muted playsinline preload=\"auto\" referrerpolicy=\"no-referrer\" style=\"width:100%;aspect-ratio:16/9;max-height:100vh;background:#000\"></video>"
     + SOUND_BTN
     + "<div id=\"msg\" style=\"display:none;padding:24px;text-align:center\"><div style=\"font-size:20px;font-weight:700;margin-bottom:8px\">Video unavailable</div><div style=\"opacity:.75\">This episode is not available on any source right now.<br>Try another episode.</div></div>"
-    + "<script>(function(){var v=document.getElementById('v'),startAt=" + startAtJson + ",started=false,retried=false;"
+    + "<script>(function(){var v=document.getElementById('v'),startAt=" + startAtJson + ",fallback=" + fallbackJson + ",started=false,retried=false;"
     + AUTOPLAY_JS
     + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
     + "v.addEventListener('playing',function(){started=true;try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
     + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}play();});"
     + "v.addEventListener('canplay',function(){if(v.paused)play();});"
-    + "v.addEventListener('error',function(){if(started)return;if(!retried){retried=true;setTimeout(function(){v.load();play();},800);return;}"
+    + "v.addEventListener('error',function(){if(started)return;if(fallback){var f=fallback;fallback='';v.src=f;v.load();play();return;}if(!retried){retried=true;setTimeout(function(){v.load();play();},800);return;}"
     + "v.style.display='none';hideSnd();document.getElementById('msg').style.display='block';try{parent.postMessage({type:'serials:unavailable'},'*');}catch(e){}});"
     + "v.src=" + src + ";v.load();play();})();</script></body></html>");
 }
@@ -1258,7 +1259,7 @@ module.exports = async (req, res) => {
       const cr = up.headers.get("content-range");
       if (cr) res.setHeader("Content-Range", cr);
       res.setHeader("Accept-Ranges", "bytes");
-      res.setHeader("Cache-Control", "public, s-maxage=1800, stale-while-revalidate=600");
+      res.setHeader("Cache-Control", "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800");
       return res.end(buf);
     } catch (e) {
       return json(res, 502, { error: "Video unavailable" });
@@ -1341,6 +1342,35 @@ module.exports = async (req, res) => {
         if (!req.query.raw && !req.headers.range) {
           const rawUrl = "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2
             + (serverCode ? "&server=" + serverCode : "") + (req.query.alt ? "&alt=1" : "") + "&raw=1";
+          // Transfer trim (21 Dec 2026, Vercel 90%): do NOT pipe
+          // episode bytes through Vercel when the browser can play
+          // the source directly. MegaPlays MP4 serves 206 + CORS *
+          // with Origin/Referer present (verified live, 162MB ep);
+          // only its HLS variant 403s on Origin and needs the relay.
+          // Probe 1KB server-side to classify MP4 vs HLS manifest,
+          // hand MP4 to the player as direct src (bytes flow
+          // source->browser, zero Vercel transfer), keep the raw
+          // proxy as automatic fallback if direct playback errors.
+          // vkcdn5 is IP-bound to the resolving invocation: proxy.
+          let directHost = "";
+          try { directHost = new URL(videoUrl2).hostname; } catch (_) {}
+          if (!/\.vkcdn5\.com$/.test(directHost) && directHost !== "mds.storage.yandex.net") {
+            try {
+              const probe = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: "bytes=0-1023" });
+              if (probe && (probe.ok || probe.status === 206) && probe.body) {
+                const pr = probe.body.getReader();
+                const pf = await pr.read();
+                const phead = pf.value ? Buffer.from(pf.value) : Buffer.alloc(0);
+                try { await pr.cancel(); } catch (_) {}
+                if (phead.slice(0, 7).toString() === "#EXTM3U" || /mpegurl/i.test(probe.headers.get("content-type") || "")) {
+                  return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl);
+                }
+                if (phead.length >= 8 && phead.slice(4, 8).toString() === "ftyp") {
+                  return nativePlayerHtml(res, videoUrl2, req.query.t, rawUrl);
+                }
+              }
+            } catch (_) { /* probe failed: fall through to proxy player */ }
+          }
           return nativePlayerHtml(res, rawUrl, req.query.t);
         }
         let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
