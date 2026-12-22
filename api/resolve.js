@@ -1701,6 +1701,7 @@ export default async function handler(req, res) {
     const ok = Boolean(disc) && disc.count > 50 && breaker.state !== "open";
     res.setHeader("Cache-Control", "public, s-maxage=300, max-age=0");
     return res.status(200).json({
+      build: "2026-12-23-segment-probe+archive-fallback",
       ok,
       host: disc ? disc.host : null,
       channelCount: disc ? disc.count : 0,
