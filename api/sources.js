@@ -77,6 +77,14 @@
 //             (taifood-blog.asia, dlhd.pk / thedaddy.li) and
 //             placeholder hosts (google.com) are filtered out
 //             in the collector.
+//   huri      ref = event embed URL from the Huribatas live feed
+//             (AES-GCM .bin decrypted server-side; links only
+//             appear live / <=60 min before kickoff, and carry
+//             DRM keys in the query — never logged, never probed)
+//   dami      ref = event embed URL from the DAMITV public API
+//             (channel-mapped embeds, playback unverified
+//             server-side — the embed fetch 403s direct, so no
+//             probe; ranks below every native kind)
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
@@ -201,6 +209,19 @@ const CDNLIVE_EVENTS =
 const CDNLIVE_PLAYER =
   "https://cdnlivetv.tv/api/v1/channels/player/?name=";
 const ZICO_API = "https://bp.zicotv.cc/api/v1/events";
+// Huribatas (22 Dec 2026): homepage GameGrid bundle imports a
+// data.<hash>.js chunk carrying the encrypted feed path
+// (/live/*.bin) and its AES-256-GCM key as adjacent constants.
+// Both are discovered at runtime (never hardcoded) and cached
+// in memory; a decrypt failure re-discovers once (rotation).
+const HURI_ORIGIN = "https://huribatas.com";
+// DAMITV (22 Dec 2026): free public API, no key. Mirrors serve
+// the same /papi path; primary first, mirrors only on failure.
+const DAMI_APIS = [
+  "https://ondemand.st/papi/api/streams",
+  "https://damitv.st/papi/api/streams",
+  "https://90minutes.pro/papi/api/streams",
+];
 // Memoized widget HTML: the widget lists the whole day's
 // schedule, so one fetch serves every request for a few minutes
 // (parsed fresh each time — startTs/status are recomputed from
@@ -971,6 +992,11 @@ function statusFor(startTs, endsAt, sportHint) {
 // channel-only past kickoff is finished, not "upcoming".
 const PROVEN_KINDS = new Set([
   "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
+  // huri links are published only live / <=60 min before kickoff
+  // for that exact fixture, so their presence proves the event.
+  // dami is NOT proven: its embeds are channel-mapped in advance
+  // and playback is unverified server-side.
+  "huri",
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -1194,6 +1220,8 @@ function validateResolveInput(kind, ref, iframeUrl) {
       return u && hostIs(u, "flyembed.sbs") ? { ref, iframeUrl: "" } : null;
     }
     case "ppv":
+    case "huri":
+    case "dami":
     case "iframe": {
       const u = parsePublicUrl(ref, true);
       return u ? { ref, iframeUrl: "" } : null;
@@ -1963,6 +1991,14 @@ async function resolveSource(kind, ref, iframeUrl) {
         ? { kind: "iframe", url: String(ref) }
         : null;
     }
+    case "huri":
+    case "dami":
+      // Embed-only, deliberately unprobed: huri URLs carry DRM
+      // keys in the query (never fetched/logged server-side) and
+      // dami embeds 403 direct fetches while still framing.
+      return ref && String(ref).startsWith("http")
+        ? { kind: "iframe", url: String(ref) }
+        : null;
     case "fly":
     case "iframe":
       if (ref && String(ref).startsWith("http") && (await probeEmbedUrl(String(ref)))) return null;
@@ -3023,6 +3059,273 @@ async function collectZicotv() {
   return out;
 }
 
+// --- Huribatas + DAMITV collectors (22 Dec 2026) -----------------
+// Both are embed-only event sources: kind huri/dami, ref = the
+// embed URL, resolved at click time to {kind:"iframe"} with no
+// server-side probe and no Vercel video proxying. The site labels
+// them Server N like every other source; no provider name ships
+// in the UI. Short in-memory memos (~45s, inside the snapshot's
+// 60s TTL) keep single+list builds from refetching either feed;
+// nothing is persisted and link URLs are never logged.
+
+let huriDiscovery = null; // {path, key:Buffer, at}
+let huriMemo = { ts: 0, out: null };
+let damiMemo = { ts: 0, out: null };
+const EMBED_LEG_MEMO_MS = 45000;
+
+function cloneEntries(list) {
+  return list.map((e) => ({ ...e, src: { ...e.src } }));
+}
+
+// Discover feed path + key from the site's own bundles:
+// homepage -> GameGrid script -> its data.<hash>.js import ->
+// adjacent `/live/*.bin` path and 44-char base64 key constants.
+async function discoverHuribatas() {
+  const home = await fetchText(HURI_ORIGIN + "/", 2500, 512 * 1024);
+  const gg = home.match(/src="(\/_astro\/GameGrid[^"]+\.js)"/);
+  if (!gg) throw new Error("huri grid script not found");
+  const grid = await fetchText(HURI_ORIGIN + gg[1], 2500, 256 * 1024);
+  const dm = grid.match(/from"\.\/(data\.[^"]+\.js)"/);
+  if (!dm) throw new Error("huri data chunk not found");
+  const bundle = await fetchText(
+    HURI_ORIGIN + "/_astro/" + dm[1], 2500, 512 * 1024);
+  let m = bundle.match(
+    /`(\/live\/[^`]*\.bin)`\s*,\s*[A-Za-z_$][\w$]*\s*=\s*`([A-Za-z0-9+/]{43}=)`/);
+  if (!m) {
+    const p = bundle.match(/`(\/live\/[^`]*\.bin)`/);
+    const k = bundle.match(/`([A-Za-z0-9+/]{43}=)`/);
+    if (p && k) m = [null, p[1], k[1]];
+  }
+  if (!m) throw new Error("huri feed constants not found");
+  const key = Buffer.from(m[2], "base64");
+  if (key.length !== 32) throw new Error("huri key length");
+  huriDiscovery = { path: m[1], key, at: Date.now() };
+  return huriDiscovery;
+}
+
+async function fetchHuribatasGames() {
+  // Cold start: fetch the feed at its current path in parallel
+  // with bundle discovery (3 sequential RTTs + feed would risk
+  // the 4s leg cap); if discovery finds a different path, the
+  // prefetched blob is discarded and the real path fetched.
+  let prefetched = null;
+  if (!huriDiscovery) {
+    prefetched = fetchWithTimeout(
+      HURI_ORIGIN + "/live/data.bin", 3000, { maxBytes: 512 * 1024 })
+      .then(async (r) => (r.ok ? Buffer.from(await r.arrayBuffer()) : null))
+      .catch(() => null);
+    await discoverHuribatas();
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      let blob = null;
+      if (prefetched && huriDiscovery.path === "/live/data.bin") {
+        blob = await prefetched;
+        prefetched = null;
+      }
+      if (!blob) {
+        const r = await fetchWithTimeout(
+          HURI_ORIGIN + huriDiscovery.path, 3000, { maxBytes: 512 * 1024 });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        blob = Buffer.from(await r.arrayBuffer());
+      }
+      if (blob.length < 29) throw new Error("huri blob short");
+      // AES-256-GCM: IV = first 12 bytes, tag = last 16, the
+      // plaintext is gzip JSON {updated, games:[...]}.
+      const crypto = require("crypto");
+      const zlib = require("zlib");
+      const decipher = crypto.createDecipheriv(
+        "aes-256-gcm", huriDiscovery.key, blob.subarray(0, 12));
+      decipher.setAuthTag(blob.subarray(blob.length - 16));
+      const plain = Buffer.concat([
+        decipher.update(blob.subarray(12, blob.length - 16)),
+        decipher.final(),
+      ]);
+      const data = JSON.parse(zlib.gunzipSync(plain).toString("utf8"));
+      return Array.isArray(data && data.games) ? data.games : [];
+    } catch (e) {
+      if (attempt === 1) throw e;
+      // Key/path may have rotated with a new bundle: re-discover
+      // once and retry. Error text never carries a link URL.
+      huriDiscovery = null;
+      await discoverHuribatas();
+    }
+  }
+  return [];
+}
+
+function huriLinks(game) {
+  const seen = new Set();
+  const links = [];
+  for (const zone of Array.isArray(game.zones) ? game.zones : []) {
+    for (const link of (zone && Array.isArray(zone.links)) ? zone.links : []) {
+      const url = String((link && link.url) || "").trim();
+      if (!url || seen.has(url) || !parsePublicUrl(url, true)) continue;
+      seen.add(url);
+      links.push({
+        url,
+        quality: /\bhd\b/i.test(String((link && link.label) || "")) ? "HD" : "",
+      });
+    }
+  }
+  // HD-labelled first (stable), capped like the other embed legs.
+  return links
+    .map((l, i) => ({ l, i }))
+    .sort((a, b) => (b.l.quality ? 1 : 0) - (a.l.quality ? 1 : 0) || a.i - b.i)
+    .map((x) => x.l)
+    .slice(0, 4);
+}
+
+async function collectHuribatas() {
+  if (huriMemo.out && Date.now() - huriMemo.ts < EMBED_LEG_MEMO_MS) {
+    return cloneEntries(huriMemo.out);
+  }
+  const games = await fetchHuribatasGames();
+  const parsed = [];
+  for (const g of games) {
+    if (!g || typeof g !== "object") continue;
+    const home = String((g.t1 && g.t1.name) || "").trim();
+    const away = String((g.t2 && g.t2.name) || "").trim();
+    const startTs = Math.floor(Date.parse(g.time || g.from || "") / 1000);
+    if (!home || !away || !startTs) continue;
+    const endTs = Math.floor(Date.parse(g.end || "") / 1000) || null;
+    parsed.push({
+      home, away, startTs, endTs,
+      league: String(g.league || "").trim(),
+      sport: String(g.sport || "").trim(),
+      format: String(g.format || "").trim(),
+      links: huriLinks(g),
+    });
+  }
+  const leagueWords = (text) => new Set(
+    String(text || "").toLowerCase().replace(/[^a-z ]+/g, " ")
+      .split(/\s+/).filter((w) => w.length > 2));
+  const out = [];
+  const seenEntry = new Set();
+  for (const g of parsed) {
+    // Links are null until live / <=60 min before kickoff. A
+    // fixture without links emits nothing: the aggregator has no
+    // source-less row, and a promised-but-dead server is worse
+    // than listing the match only once its links exist (other
+    // legs may still list it meanwhile).
+    if (!g.links.length) continue;
+    let { home, away, league, startTs, endTs } = g;
+    if (norm(home) === norm(away)) {
+      // Generic placeholder row ("BBL 2026 vs BBL 2026") carrying
+      // the real fixture's links while the named row's are still
+      // null (22 Dec 2026 BBL). Attach to the single same-sport
+      // sibling at the same start with a shared league word;
+      // ambiguous generics are dropped rather than guessed onto
+      // the wrong match. No sibling: keep the placeholder row —
+      // single-match league+start proof can still use it.
+      const gw = leagueWords(g.league);
+      const siblings = parsed.filter((x) =>
+        x !== g && norm(x.home) !== norm(x.away) &&
+        x.sport === g.sport &&
+        Math.abs(x.startTs - g.startTs) <= 45 * 60 &&
+        (!gw.size || [...leagueWords(x.league)].some((w) => gw.has(w))));
+      if (siblings.length > 1) continue;
+      if (siblings.length === 1) {
+        ({ home, away, league, startTs, endTs } = siblings[0]);
+      }
+    }
+    const status = statusFor(
+      startTs, endTs, g.sport + " " + league + " " + g.format);
+    if (!status) continue;
+    for (const link of g.links) {
+      const key = norm(home) + "|" + norm(away) + "|" + startTs + "|" + link.url;
+      if (seenEntry.has(key)) continue;
+      seenEntry.add(key);
+      out.push({
+        home, away, league, sport: g.sport, startTs, status,
+        src: { kind: "huri", ref: link.url, quality: link.quality, iframe: link.url },
+      });
+    }
+  }
+  huriMemo = { ts: Date.now(), out };
+  return cloneEntries(out);
+}
+
+async function collectDamitv() {
+  if (damiMemo.out && Date.now() - damiMemo.ts < EMBED_LEG_MEMO_MS) {
+    return cloneEntries(damiMemo.out);
+  }
+  let data = null;
+  let lastErr = null;
+  const damiT0 = Date.now();
+  for (const api of DAMI_APIS) {
+    // Primary gets most of the 4s leg budget; a mirror is only
+    // worth trying after a fast failure (HTTP/DNS), never after
+    // a slow timeout that already ate the budget.
+    if (data || (lastErr && Date.now() - damiT0 > 1500)) break;
+    try {
+      data = await fetchJson(api, lastErr ? 2000 : 3500);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!data) throw lastErr || new Error("dami api unreachable");
+  const categories = Array.isArray(data.streams) ? data.streams : [];
+  const out = [];
+  for (const cat of categories) {
+    for (const s of (cat && Array.isArray(cat.streams)) ? cat.streams : []) {
+      if (!s || s.always_live) continue;
+      const category = String(s.category_name || (cat && cat.category) || "").trim();
+      if (/24\/7/.test(category)) continue;
+      const st = String(s.status || "").toLowerCase();
+      if (["finished", "cancelled", "canceled", "postponed"].includes(st)) continue;
+      let home = String((s.teams && s.teams.home && s.teams.home.name) || "").trim();
+      let away = String((s.teams && s.teams.away && s.teams.away.name) || "").trim();
+      if (!home || !away) {
+        const teams = splitVs(String(s.name || ""));
+        if (!teams) continue; // session titles (darts day, F1) are not matches
+        home = teams.home;
+        away = teams.away;
+      }
+      if (norm(home) === norm(away)) continue;
+      const startTs = typeof s.starts_at === "number" && s.starts_at > 0
+        ? s.starts_at : null;
+      const endsAt = typeof s.ends_at === "number" && s.ends_at > 0
+        ? s.ends_at : null;
+      const league = String(s.league || "").trim();
+      const status = startTs
+        ? statusFor(startTs, endsAt, category + " " + league)
+        : st === "live" ? "live" : null;
+      if (!status) continue; // past the live window or >24h out
+      const rawSources = (Array.isArray(s.sources) ? s.sources : [])
+        .filter((x) => x && parsePublicUrl(String(x.embed || "").trim(), true))
+        .map((x, i) => ({
+          url: String(x.embed).trim(),
+          // Channel names in the feed are never surfaced; only
+          // the HD/SD flag becomes the Server quality label.
+          quality: x.hd ? "HD" : x.sd ? "SD" : "",
+          rank: x.hd ? 0 : x.sd ? 2 : 1,
+          i,
+        }))
+        .sort((a, b) => a.rank - b.rank || a.i - b.i);
+      const seen = new Set();
+      const sources = [];
+      for (const src of rawSources) {
+        if (seen.has(src.url)) continue;
+        seen.add(src.url);
+        sources.push(src);
+        if (sources.length >= 4) break;
+      }
+      if (!sources.length && parsePublicUrl(String(s.embed || "").trim(), true)) {
+        sources.push({ url: String(s.embed).trim(), quality: "" });
+      }
+      for (const src of sources) {
+        out.push({
+          home, away, league, sport: category, startTs, status,
+          src: { kind: "dami", ref: src.url, quality: src.quality, iframe: src.url },
+        });
+      }
+    }
+  }
+  damiMemo = { ts: Date.now(), out };
+  return cloneEntries(out);
+}
+
 // Rank order (best first): native 1080p, direct 1080p, native
 // 720p, direct DASH, direct HLS, direct HD/UHD, HD iframe,
 // unknown iframe, gated last-resort iframe. Direct native
@@ -3040,7 +3343,9 @@ const RANK = {
   cdnlivetv: 5, // native 720p
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
   ppv: 8,
+  huri: 8.2, // event embed, framing allowed, links live-only
   fly: 9,
+  dami: 9.5, // channel-mapped embed, playback unverified — below natives
   zico: 10, // browser-minted native, embed fallback — same slot as iframe so Server numbering is unchanged
   iframe: 10,
 };
@@ -3715,6 +4020,8 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
+  add("huribatas", collectHuribatas);
+  add("damitv", collectDamitv);
 
   const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
   // Public payload carries leg timings WITHOUT leg names
