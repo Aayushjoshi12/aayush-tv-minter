@@ -1369,15 +1369,26 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
     for (const key of archiveKeys(mod.slug, quality, season, ep)) {
       if (index[key]) { archiveId = index[key]; break; }
     }
-    if (!archiveId) return "";
+    if (!archiveId) {
+      console.warn("[archiveDirect] no archive id for", mod.slug, quality || "");
+      return "";
+    }
     const r = await fetchWithTimeout(
       `${MODPRO_BASE}/archives/${archiveId}`,
       { "User-Agent": UA }, 12000);
-    if (!r.ok) return "";
+    if (!r.ok) {
+      console.warn("[archiveDirect] modpro HTTP", r.status, "archive", archiveId);
+      return "";
+    }
     const html = await r.text();
     const sids = [...new Set(
       [...html.matchAll(/en\.thenaukriadda\.in\/\?sid=([A-Za-z0-9+/=]+)/g)]
         .map((m) => m[1]))];
+    if (!sids.length) {
+      console.warn("[archiveDirect] no sids archive", archiveId,
+        "html", html.length,
+        "challenge", /just a moment|attention required|cloudflare/i.test(html));
+    }
     for (const sid of sids.slice(0, 4)) {
       const file = await resolveOneSid(
         sid, { quality: quality || "" }, "").catch(() => null);
@@ -1391,7 +1402,55 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
       return `${NAUKRI_BASE}/?sid=${encodeURIComponent(sids[0])}&generate_time=6000`;
     }
     return "";
-  } catch {
+  } catch (e) {
+    console.warn("[archiveDirect] failed", String((e && e.message) || e).slice(0, 200));
+    return "";
+  }
+}
+// Cross-egress fallback (22 Dec 2026): the Azure VM host
+// (minter.balenshah.tech) cannot complete the archive chain
+// above -- every uncached quality tap fell back to the
+// modlist page, which now serves the MoviesMod homepage --
+// while the same tap on the Cloudflare Worker host resolves
+// direct to the DriveSeed file page (verified live 22 Dec:
+// Dark Knight 1080p + Inception 1080p fail on VM; Dark
+// Knight 1080p resolves on Worker and Vercel). So when this host's archive resolve comes
+// back empty (or only a browser sid), ask the Worker host
+// for the same tap and take its DriveSeed redirect. The
+// via= marker stops the Worker from falling back to itself;
+// ARCHIVE_FALLBACK_BASE="" disables, or points elsewhere.
+async function archiveDirectViaFallback(mod, quality, season, ep) {
+  try {
+    const envBase = process.env.ARCHIVE_FALLBACK_BASE;
+    if (envBase === "") return "";
+    const base = (envBase ||
+      "https://aayush-tv-minter.aayushjoshi592.workers.dev").replace(/\/$/, "");
+    const self = String(process.env.SELF_BASE || "").replace(/\/$/, "");
+    if (self && base === self) return "";
+    let url = base + "/api/resolve-movie?green=x&via=archive-fallback&mod=" +
+      encodeURIComponent(mod.site + "|" + mod.slug);
+    if (/^(480p|720p|1080p|2160p)$/.test(quality || "")) url += "&qual=" + quality;
+    if (Number.isInteger(season) && season > 0) url += "&sn=" + season;
+    if (Number.isInteger(ep) && ep > 0) url += "&ep=" + ep;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 40000);
+    if (timer.unref) timer.unref();
+    let loc = "";
+    try {
+      const r = await fetch(url, {
+        headers: { "User-Agent": UA },
+        redirect: "manual",
+        signal: ctrl.signal,
+      });
+      loc = r.headers.get("location") || "";
+      try { if (r.body) await r.body.cancel(); } catch {}
+    } finally {
+      clearTimeout(timer);
+    }
+    return /^https:\/\/driveseed\.org\/file\/[A-Za-z0-9]+/.test(loc) ? loc : "";
+  } catch (e) {
+    console.warn("[archiveDirect] fallback failed",
+      String((e && e.message) || e).slice(0, 200));
     return "";
   }
 }
@@ -4364,12 +4423,22 @@ export default async function handler(req, res) {
       if (modPage) {
         // Direct download page first (archive index -> DriveSeed
         // file page, like weeks ago); modlist page is fallback.
-        const directPage = await archiveDirectFilePage(
+        let directPage = await archiveDirectFilePage(
           mod,
           String(q.qual || "").trim(),
           parseInt(q.sn, 10) || 0,
           parseInt(q.ep, 10) || 0
         ).catch(() => "");
+        if ((!directPage || directPage.startsWith(NAUKRI_BASE)) &&
+            String(q.via || "") !== "archive-fallback") {
+          const viaFallback = await archiveDirectViaFallback(
+            mod,
+            String(q.qual || "").trim(),
+            parseInt(q.sn, 10) || 0,
+            parseInt(q.ep, 10) || 0
+          ).catch(() => "");
+          if (viaFallback) directPage = viaFallback;
+        }
         res.setHeader("Location", directPage || modPage);
         return res.status(302).end();
       }
