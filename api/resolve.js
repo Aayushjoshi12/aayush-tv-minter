@@ -1318,13 +1318,27 @@ async function mintPlayer(playerUrl, budgetMs) {
     if (Date.now() >= deadline) break;
     try {
       const page = await fetchWithTimeout(playerUrl, { "User-Agent": UA, Referer: referer }, left(2200));
-      if (!page.ok) { lastErr = new Error("Player page " + page.status); continue; }
+      if (!page.ok) {
+        lastErr = new Error("Player page " + page.status);
+        // Only referer-gate statuses justify trying the next
+        // referer; other failures would just burn the budget.
+        if (![401, 403, 451, 502, 503].includes(page.status)) break;
+        continue;
+      }
       html = await page.text();
       pageUrl = page.url || playerUrl;
       break;
-    } catch (e) { lastErr = e; }
+    } catch (e) { lastErr = e; break; } // timeout/network: no referer will fix it
   }
-  if (!html) throw lastErr || new Error("Player page failed");
+  if (!html) {
+    // Host-level failure (page unreachable/5xx for every referer):
+    // this is what the circuit breaker counts. Ticket/manifest
+    // failures below are per-channel and must not open it — a few
+    // dead channels would otherwise block healthy ones.
+    const e = lastErr || new Error("Player page failed");
+    e.hostLevel = true;
+    throw e;
+  }
   let ticket = null;
   const metaTk = html.match(/<meta name="tk" content="([0-9a-fA-F]+)"/);
   if (metaTk) {
@@ -1425,6 +1439,8 @@ const DIRECT_RULES = {
   "espn-3": [/^espn ?3( hd)?$/],
   "espn2": [/^espn ?2( hd)?$/],
   "dazn-combat": [/^dazn combat$/],
+  "cbs-sports-hq": [/^cbs sports hq$/],
+  "nbc-sports-now": [/^nbc sports now$/],
 };
 let directListCache = null; // {map: key->[url], at}
 let directListInflight = null;
@@ -1506,7 +1522,7 @@ async function daddyEmbed(key) {
   if (!titles) return null;
   const now = Date.now();
   const fresh = daddyCache && now - daddyCache.at < 6 * 3600 * 1000;
-  if (!fresh && !(daddyFailAt && now - daddyFailAt < 5 * 60 * 1000)) {
+  if (!fresh && !(daddyFailAt && now - daddyFailAt < 60 * 1000)) {
     if (!daddyInflight) {
       daddyInflight = (async () => {
         try {
@@ -1572,7 +1588,7 @@ async function nativeLeg(key, budgetMs, hostForRelay) {
     try {
       const { url, expires } = await mintPlayer(cand, Math.max(800, left() - 1200));
       const ok = await manifestLoads(url, { referer: TIM_REFERER, needCors: false, timeoutMs: Math.max(600, Math.min(2000, left())) });
-      breakerRecord(host, ok);
+      if (ok) breakerRecord(host, true);
       if (!playerEmbed && cand === playerUrl) playerEmbed = cand;
       if (ok) {
         const relay = `https://${hostForRelay}/api/resolve?pl=1&u=` +
@@ -1582,8 +1598,8 @@ async function nativeLeg(key, budgetMs, hostForRelay) {
           playerEmbed,
         };
       }
-    } catch {
-      breakerRecord(host, false);
+    } catch (e) {
+      if (e && e.hostLevel) breakerRecord(host, false);
       if (!playerEmbed && cand === playerUrl) playerEmbed = cand;
     }
   }
