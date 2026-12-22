@@ -339,6 +339,36 @@ export default async function handler(req, res) {
       return res.status(200).send(html);
     } catch { return res.status(502).json({ error: "ddwrap failed" }); }
   }
+  // Channel redirect resolver (22 Dec 2026): some FAST channel
+  // links are redirector URLs whose 302 has no CORS header, so
+  // hls.js cannot follow them in Chrome even though the final CDN
+  // manifest is CORS-open. Return the final URL as JSON only —
+  // video still plays direct from the CDN, nothing is proxied.
+  // Allowlist: jmp2.uk/stvp-<id> only, final must be https .m3u8.
+  if (req.query.chresolve) {
+    let target = "";
+    try {
+      const t = new URL(String(req.query.chresolve));
+      if (t.protocol === "https:" && !t.username && !t.password && !t.port &&
+          t.hostname === "jmp2.uk" && /^\/stvp-[A-Za-z0-9]+$/.test(t.pathname)) target = t.href;
+    } catch { /* bad url below */ }
+    if (!target) return res.status(400).json({ error: "bad chresolve param" });
+    try {
+      let url = target;
+      for (let hop = 0; hop < 4; hop++) {
+        const r = await fetch(url, { redirect: "manual", headers: { "User-Agent": "Mozilla/5.0" } });
+        const loc = r.headers.get("location");
+        try { if (r.body) await r.body.cancel(); } catch { /* ignore */ }
+        if (r.status >= 300 && r.status < 400 && loc) { url = new URL(loc, url).href; continue; }
+        break;
+      }
+      if (!url.startsWith("https://") || !/\.m3u8(\?|$)/i.test(url)) {
+        return res.status(502).json({ error: "no manifest" });
+      }
+      res.setHeader("Cache-Control", "public, s-maxage=600, stale-while-revalidate=3600");
+      return res.status(200).json({ url });
+    } catch { return res.status(502).json({ error: "resolve failed" }); }
+  }
   const id = req.query.id;
   if (!id || !/^\d+$/.test(id)) {
     return res.status(400).json({ error: "Invalid id" });
