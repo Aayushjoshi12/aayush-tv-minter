@@ -1333,13 +1333,34 @@ async function loadDriveseedIndex() {
   }
   return DRIVESEED_INDEX_PROMISE;
 }
+// Cached DriveSeed IDs rot: 23 of 24 harvested IDs were dead
+// (404/deleted) by 22 Dec 2026, yet were returned unverified, so
+// e.g. Dark Knight 1080p landed on a dead file page. Validate a
+// cached ID before serving it; dead/inconclusive falls through
+// to the live mediator resolve below for a fresh link.
+const DRIVESEED_ALIVE_CACHE = new Map(); // id -> {ok, at}
+async function driveseedAlive(dsId) {
+  const hit = DRIVESEED_ALIVE_CACHE.get(dsId);
+  if (hit && Date.now() - hit.at < (hit.ok ? 6 : 1) * 3600 * 1000) return hit.ok;
+  let ok = false;
+  try {
+    const r = await fetchWithTimeout(
+      `https://driveseed.org/file/${dsId}`, { "User-Agent": UA }, 6000);
+    if (r.ok) {
+      const html = await r.text();
+      ok = !/404! Page Not Found|deleted by the user/i.test(html);
+    }
+  } catch { ok = false; }
+  DRIVESEED_ALIVE_CACHE.set(dsId, { ok, at: Date.now() });
+  return ok;
+}
 async function archiveDirectFilePage(mod, quality, season, ep) {
   // Returns the DriveSeed file page URL, or "" on any miss.
   try {
     const dsIndex = await loadDriveseedIndex().catch(() => ({}));
     for (const key of archiveKeys(mod.slug, quality, season, ep)) {
       const dsId = dsIndex[key];
-      if (dsId && /^[A-Za-z0-9]+$/.test(dsId)) {
+      if (dsId && /^[A-Za-z0-9]+$/.test(dsId) && await driveseedAlive(dsId)) {
         return `https://driveseed.org/file/${dsId}`;
       }
     }

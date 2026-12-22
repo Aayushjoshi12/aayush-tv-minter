@@ -1382,7 +1382,28 @@ async function manifestLoads(url, opts) {
       if (cors !== "*" && cors !== "https://aayushlife.live" && cors !== "https://balenshah.tech") return false;
     }
     const text = await res.text();
-    return text.trimStart().startsWith("#EXTM3U");
+    if (!text.trimStart().startsWith("#EXTM3U")) return false;
+    // Playlist text alone is not proof: beIN native (22 Dec 2026)
+    // served a frozen playlist whose segments all 404, so the
+    // browser failed over to an ad-overlay embed. Probe the last
+    // segment/variant; only a live segment counts as native.
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+    if (!lines.length) return false;
+    const segHeaders = { "User-Agent": UA, Origin: "https://aayushlife.live", Range: "bytes=0-1023" };
+    if (o.referer) segHeaders.Referer = o.referer;
+    // Last segment first; if it fails, the previous one too (the
+    // newest segment can lag on some CDNs). Frozen playlists fail
+    // both. Variant playlists (.m3u8 lines) count as live here;
+    // the browser walks them and HLS failover covers the rest.
+    for (const line of [lines[lines.length - 1], lines[lines.length - 2]].filter(Boolean)) {
+      try {
+        const seg = await fetchWithTimeout(new URL(line, url).href, segHeaders,
+          Math.max(o.timeoutMs || 3500, 2500), 64 * 1024);
+        try { await seg.cancel(); } catch {}
+        if (seg.ok || seg.status === 206) return true;
+      } catch { /* try previous segment */ }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1573,6 +1594,19 @@ async function nativeLeg(key, budgetMs, hostForRelay) {
   if (!playerUrl && left() > 1500) playerUrl = await watchPlayerUrl(key);
   const candidates = [];
   if (playerUrl) candidates.push(playerUrl);
+  // Same-brand native fallback when the primary feed is frozen/
+  // dead-segment (beIN Sports USA playlist segments 404 on
+  // 22 Dec 2026 while beIN MENA 1 segments were live): try the
+  // fallback channel's player next, still native-clean, before
+  // any ad-overlay embed.
+  const NATIVE_FALLBACK_KEYS = { "bein-sports": ["bein-mena-1"] };
+  if (disc) {
+    for (const fk of NATIVE_FALLBACK_KEYS[key] || []) {
+      const fu = disc.bySlug.get(TIM_ALIASES[fk] || fk) || disc.bySlug.get(fk) ||
+        (CHANNELS[fk] ? disc.byPath.get(CHANNELS[fk]) : null);
+      if (fu && !candidates.includes(fu)) candidates.push(fu);
+    }
+  }
   // Legacy host last, only when discovery itself failed (dead at
   // check time; if discovery works and the channel is absent, the
   // legacy host will not have it either — do not burn the budget).
@@ -1690,7 +1724,7 @@ export default async function handler(req, res) {
   // answer always lands well inside the site's 12s timeout.
   const handlerStart = Date.now();
   const hostForRelay = String((req.headers && req.headers.host) || "aayush-tv-minter.vercel.app");
-  const nativeP = nativeLeg(key, 6500, hostForRelay).catch(() => ({ native: null, playerEmbed: null }));
+  const nativeP = nativeLeg(key, 8000, hostForRelay).catch(() => ({ native: null, playerEmbed: null }));
   const directP = (async () => {
     const listed = await directListUrls(key).catch(() => []);
     const seen = new Set();
