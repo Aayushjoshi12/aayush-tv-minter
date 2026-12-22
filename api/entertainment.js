@@ -229,7 +229,7 @@ function nativePlayerHtml(res, rawUrl, startAt, fallbackUrl) {
     + "<script>(function(){var v=document.getElementById('v'),startAt=" + startAtJson + ",fallback=" + fallbackJson + ",started=false,retried=false;"
     + AUTOPLAY_JS
     + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
-    + "v.addEventListener('playing',function(){started=true;try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
+    + "v.addEventListener('playing',function(){started=true;try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});v.addEventListener('ended',function(){try{parent.postMessage({type:'serials:ended'},'*');}catch(e){}});"
     + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}play();});"
     + "v.addEventListener('canplay',function(){if(v.paused)play();});"
     + "v.addEventListener('error',function(){if(started)return;if(fallback){var f=fallback;fallback='';v.src=f;v.load();play();return;}if(!retried){retried=true;setTimeout(function(){v.load();play();},800);return;}"
@@ -274,7 +274,7 @@ function hlsPlayerHtml(res, manifestUrl, embeddedManifest, startAt, altUrl) {
     + "if(emb){try{src=URL.createObjectURL(new Blob([emb],{type:'application/vnd.apple.mpegurl'}));}catch(e){}}"
     + "function fail(){if(started||dead)return;dead=true;v.style.display='none';note.style.display='none';document.getElementById('msg').style.display='block';try{parent.postMessage({type:'serials:unavailable'},'*');}catch(e){}}"
     + "var lastPost=0;v.addEventListener('timeupdate',function(){var now=Date.now();if(now-lastPost>2000){lastPost=now;try{parent.postMessage({type:'serials:time',t:v.currentTime},'*');}catch(e){}}});"
-    + "v.addEventListener('playing',function(){try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});"
+    + "v.addEventListener('playing',function(){try{parent.postMessage({type:'serials:playing',t:v.currentTime},'*');}catch(e){}});v.addEventListener('ended',function(){try{parent.postMessage({type:'serials:ended'},'*');}catch(e){}});"
     + AUTOPLAY_JS
     + "v.addEventListener('loadedmetadata',function(){if(startAt>1){try{v.currentTime=startAt;}catch(e){}}});"
     + "function goAlt(){if(!altUrl||dead)return false;dead=true;location.replace(altUrl+(altUrl.indexOf('?')<0?'?':'&')+'t='+Math.floor(v.currentTime||startAt||0));return true;}"
@@ -471,7 +471,7 @@ async function resolveViaYoDesi(epUrl, part) {
     .replace(/\s*\|\s*Yo Desi\s*$/i, "").trim();
   const embeds = {};
   for (const em of page.matchAll(
-    /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)&amp;part=(\d+)&amp;ap=1/g
+    /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)(?:&amp;|&)part=(\d+)(?:&amp;|&)ap=1/g
   )) {
     embeds[Number(em[2])] =
       "https://hindi.megaplays.se/embed.php?slug=" + em[1] +
@@ -533,6 +533,7 @@ async function resolveViaYoDesi(epUrl, part) {
 const SERIALHUB = "https://serialhub.live";
 
 async function resolveViaSerialHub(epUrl, part) {
+  if (part > 1) { const e = missError("SerialHub: single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const m = epUrl.match(
     /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
   );
@@ -622,6 +623,7 @@ function unpackPackedJs(html) {
 }
 
 async function resolveViaVkspeed(epUrl, part) {
+  if (part > 1) { const e = missError("Vkspeed: single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const m = epUrl.match(
     /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
   );
@@ -757,7 +759,9 @@ async function resolveViaApneTV(epUrl, part) {
     if (/[aeiou]$/.test(v)) variants.push(v + v.slice(-1));
   }
   // 1) Direct predictable player slug — fastest, no catalogue fetch.
-  for (const variant of variants) {
+  // Part 1 only: the player ignores part>=2 on full-episode uploads
+  // (returns the same full video), so it cannot prove extra parts.
+  for (const variant of part === 1 ? variants : []) {
     const slug = variant + "-" + dateSlug + "-full-episode";
     try {
       const r = await megaPlaysResolve(slug, part, APNE_HOSTS[0] + "/", true);
@@ -800,7 +804,8 @@ async function resolveViaApneTV(epUrl, part) {
       )) embeds[Number(em[2])] = em[1];
       const parts = Object.keys(embeds).map(Number).sort((a, b) => a - b);
       if (!parts.length) { inconclusive = true; continue; }
-      const usePart = embeds[part] ? part : parts[0];
+      if (!embeds[part]) { const e = missError("ApneTV: part " + part + " not available", false); e.parts = parts; throw e; }
+      const usePart = part;
       const r = await megaPlaysResolve(embeds[usePart], usePart, epPageUrl);
       const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
       return { title, subtitles: [], parts, part: usePart, source: "apnetv", ...r };
@@ -848,8 +853,12 @@ async function resolveViaZdk(epUrl, part) {
   let page;
   try { page = await fetchText(hit.link, {}, 6000); }
   catch (e) { throw missError("ZDK: watch page failed", true); }
-  const emb = page.match(/https:\/\/upbolt\.to\/e\/[a-z0-9]+/i);
-  if (!emb) throw missError("ZDK: no embed on watch page", true);
+  const embAll = [...new Set([...page.matchAll(/https:\/\/upbolt\.to\/e\/[a-z0-9]+/gi)].map((x) => x[0]))];
+  const embs = embAll.length > 1 && /part\s*2/i.test(page) ? embAll : embAll.slice(0, 1);
+  if (!embs.length) throw missError("ZDK: no embed on watch page", true);
+  const zdkParts = embs.map((_, i) => i + 1);
+  if (!embs[part - 1]) { const e = missError("ZDK: part " + part + " not available", false); e.parts = zdkParts; throw e; }
+  const emb = [embs[part - 1]];
   // Direct stream (18 Dec 2026 late, user: BB Tamil must autoplay
   // like Mann Sundar, not sit on embed inner-play). MRET traffic
   // from his Chrome: POST /dl (Document) -> JW8 player -> Media
@@ -861,12 +870,12 @@ async function resolveViaZdk(epUrl, part) {
     const direct = await upboltDirect(emb[0], hit.link);
     if (direct && direct.video) {
       return { title: hit.title.rendered, video: direct.video, playUrl: direct.video,
-        subtitles: [], parts: [1], part: 1, source: "zdk",
+        subtitles: [], parts: zdkParts, part, source: "zdk",
         quality: direct.quality || "HD", embed: false };
     }
   } catch (_) { /* embed fallback below */ }
   return { title: hit.title.rendered, video: emb[0], playUrl: emb[0],
-    subtitles: [], parts: [1], part: 1, source: "zdk", quality: "HD", embed: true };
+    subtitles: [], parts: zdkParts, part, source: "zdk", quality: "HD", embed: true };
 }
 function upboltParse(html) {
   if (!html) return null;
@@ -988,16 +997,26 @@ async function resolveViaDesiTVBox(epUrl, part) {
   }
   if (!page) throw missError("DesiTVBox: episode not found", inconclusive);
   const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
-  // UpBolt first: direct MP4, single full episode.
-  const ub = page.match(/upbolt\.to\/emb-([a-z0-9]+)/i) ||
-             page.match(/upbolt\.to\/e\/([a-z0-9]+)/i);
+  // UpBolt first: direct MP4. Pages that split an episode carry
+  // one UpBolt embed per part (Part 1/2/3 in page order); a single
+  // embed is the full episode. Expose every part, never Part 1 only.
+  // Stacked embeds are usually alternate servers, not parts: only
+  // treat multiple UpBolt embeds as parts when the page labels them.
+  const ubAll = [...new Set([...page.matchAll(/upbolt\.to\/(?:emb-|e\/)([a-z0-9]+)/gi)].map((x) => x[1]))];
+  const ubIds = ubAll.length > 1 && /part\s*2/i.test(page) ? ubAll : ubAll.slice(0, 1);
+  const dtbParts = ubIds.map((_, i) => i + 1);
+  if (ubIds.length && !ubIds[part - 1]) {
+    const e = missError("DesiTVBox: part " + part + " not available", false);
+    e.parts = dtbParts; throw e;
+  }
+  const ub = ubIds[part - 1] ? [null, ubIds[part - 1]] : null;
   if (ub) {
     const embedUrl = "https://upbolt.to/e/" + ub[1];
     try {
       const direct = await withDeadline(upboltDirect(embedUrl, pageUrl), 6000);
       if (direct && direct.video) {
         return { title, video: direct.video, playUrl: direct.video,
-          subtitles: [], parts: [1], part: 1, source: "desitvbox",
+          subtitles: [], parts: dtbParts, part, source: "desitvbox",
           quality: direct.quality || "HD", embed: false };
       }
     } catch (_) { /* vkspeed/embed below */ }
@@ -1006,7 +1025,7 @@ async function resolveViaDesiTVBox(epUrl, part) {
   }
   if (typeof ubEmbed !== "undefined" && ubEmbed) {
     return { title, video: ubEmbed, playUrl: ubEmbed, subtitles: [],
-      parts: [1], part: 1, source: "desitvbox", quality: "HD", embed: true };
+      parts: dtbParts, part, source: "desitvbox", quality: "HD", embed: true };
   }
   throw missError("DesiTVBox: no player on episode page", true);
 }
@@ -1095,6 +1114,16 @@ async function resolveFallbacksRace(epUrl, part) {
       ]);
       if (better) return better;
     }
+    if (!winner.parts || winner.parts.length < 2) {
+      const discovered = await Promise.race([
+        Promise.any(attempts.map((a) => a.then((r) => {
+          if (r && r.parts && r.parts.length > 1) return r.parts;
+          throw new Error("no parts");
+        }))).catch(() => null),
+        new Promise((res) => setTimeout(() => res(null), 1500)),
+      ]);
+      if (discovered) winner.parts = discovered;
+    }
     return winner;
   } catch (agg) {
     const errs = (agg && agg.errors) || [];
@@ -1170,7 +1199,8 @@ async function listServers(epUrl, part) {
     if (!!x.embed !== !!y.embed) return x.embed ? 1 : -1; // native before embed
     return (qn(y) - qn(x)) || (x.ms - y.ms);
   });
-  return { servers: servers.map(({ms, ...rest}) => rest), winner };
+  const allParts = [...new Set(servers.flatMap((x) => x.parts || [1]))].sort((a, b) => a - b);
+  return { servers: servers.map(({ms, ...rest}) => rest), winner, parts: allParts };
 }
 async function checkPlayable(epUrl) {
   epUrl = normalizeEpUrl(epUrl);
