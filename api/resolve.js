@@ -68,6 +68,12 @@
 // sent to the user's own browser, which plays them directly.
 
 const PLAYER_BASE = "https://ehgembxe.cfd/bintv/";
+// BinTV native player host is dead (403 on every channel,
+// referer host 451, verified 22 Dec 2026; no replacement host
+// found on bintv-cc/bintvapps). Skip the dead first attempt so
+// premium taps go straight to backups; site still appends the
+// watch-page fallback. Flip back if a live host is found.
+const BINTV_NATIVE_ENABLED = false;
 const PLAYER_REFERER = "https://bintv-sources.pages.dev/";
 const BACKUP_REFERER = "https://daddylive.mov/";
 
@@ -1188,7 +1194,7 @@ export default async function handler(req, res) {
   // (see DEPLOY-NOTE.md) or Vercel kills it first.
   const NATIVE_DEADLINE_MS = 25000;
   const handlerStart = Date.now();
-  const bintvP = path
+  const bintvP = path && BINTV_NATIVE_ENABLED
     ? (async () => {
         try {
           const { url, expires } = await resolveBintv(path);

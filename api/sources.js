@@ -2629,6 +2629,10 @@ async function collectBintv() {
       if (!s) continue;
       const url = String(s.stream_url || "").trim();
       if (!/^https:\/\//i.test(url)) continue;
+      // Hotstar-sourced streams are header/IP-gated (403 from
+      // every browser, verified 22 Dec 2026) — never list them.
+      if (/hotstar/i.test(url) || /hotstar/i.test(String(s.channel_name || "")) ||
+          /hotstar/i.test(String(s.referer || ""))) continue;
       if (!/\.(m3u8|mpd)($|\?)/i.test(url)) continue;
       const extras = {};
       if (s.kid && s.key) { extras.k = String(s.kid); extras.s = String(s.key); }
@@ -3832,6 +3836,35 @@ function paginate(payload, q) {
   if (limit) matches = matches.slice(offset, offset + limit);
   return { ...payload, matches, total, offset, limit: limit || total };
 }
+
+// Trimmed BinTV list for the site's browser leg (?bintv=1,
+// restored 22 Dec 2026 — the leg called this endpoint since
+// 12 Dec but it was never implemented, so it always 400'd).
+// Shape is exactly what streams.html bintvTrim() consumes.
+async function bintvTrimmedList() {
+  const entries = await collectBintv();
+  const byKey = new Map();
+  for (const e of entries) {
+    const k = [e.home, e.away, e.startTs, e.league].join("|");
+    if (!byKey.has(k)) {
+      byKey.set(k, {
+        teamA: { name: e.home },
+        teamB: { name: e.away },
+        tournament: { name: e.league || "" },
+        category: e.sport || "",
+        startTime: e.startTs ? new Date(e.startTs * 1000).toISOString() : "",
+        status: e.status === "live" ? "live" : "upcoming",
+        streams: [],
+      });
+    }
+    const m = byKey.get(k);
+    if (m.streams.length < 4) {
+      m.streams.push({ url: e.src.ref, name: e.src.quality || "" });
+    }
+  }
+  return { matches: [...byKey.values()] };
+}
+
 module.exports = async (req, res) => {
   const _reqT0 = Date.now();
   if (req.method === "OPTIONS") {
@@ -3889,7 +3922,16 @@ module.exports = async (req, res) => {
         jsonNoStore(res, 410, { error: "Source host unreachable." });
         return;
       }
-      const r = await resolveSource(kind, ref, iframeUrl);
+      // BinTV feed refs resolve by pure transform (instant);
+      // legacy embed refs fetch with a 3s cap. Hard 5s ceiling
+      // so a hung validation/DNS probe can never stall a tap
+      // for 20-30s (observed 22 Dec 2026) — fail fast instead.
+      const r = kind === "bintv"
+        ? await Promise.race([
+            resolveSource(kind, ref, iframeUrl),
+            new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+          ])
+        : await resolveSource(kind, ref, iframeUrl);
       if (!r) {
         jsonNoStore(res, 502, { error: "Could not resolve this source." });
         return;
@@ -3897,6 +3939,19 @@ module.exports = async (req, res) => {
       jsonNoStore(res, 200, r);
     } catch (e) {
       jsonNoStore(res, 502, { error: "Resolver failed." });
+    }
+    return;
+  }
+
+  if (q.bintv === "1" || q.bintv === 1) {
+    try {
+      const payload = await Promise.race([
+        bintvTrimmedList(),
+        new Promise((r) => setTimeout(() => r({ matches: [] }), 6000)),
+      ]);
+      json(res, 200, payload);
+    } catch (e) {
+      json(res, 200, { matches: [] });
     }
     return;
   }
