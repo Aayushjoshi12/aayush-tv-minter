@@ -1420,41 +1420,57 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
 // via= marker stops the Worker from falling back to itself;
 // ARCHIVE_FALLBACK_BASE="" disables, or points elsewhere.
 async function archiveDirectViaFallback(mod, quality, season, ep) {
+  // Try each other egress in turn. Live debug 23 Dec 2026:
+  // VM tap 302'd to MoviesMod homepage in ~2s while the same
+  // Worker URL from outside resolved DriveSeed in ~3.5s --
+  // the VM->workers.dev fetch fails fast (egress block), so
+  // one fallback base is not enough. Worker, then Vercel
+  // (still alive), then VM; self is skipped. ARCHIVE_FALLBACK_BASE
+  // overrides as a comma list; "" disables.
   try {
     const envBase = process.env.ARCHIVE_FALLBACK_BASE;
     if (envBase === "") return "";
-    const base = (envBase ||
-      "https://aayush-tv-minter.aayushjoshi592.workers.dev").replace(/\/$/, "");
+    const bases = (envBase ||
+      "https://aayush-tv-minter.aayushjoshi592.workers.dev," +
+      "https://aayush-tv-minter.vercel.app," +
+      "https://minter.balenshah.tech")
+      .split(",").map((b) => b.trim().replace(/\/$/, "")).filter(Boolean);
     const self = String(process.env.SELF_BASE || "").replace(/\/$/, "");
-    if (self && base === self) return "";
-    let url = base + "/api/resolve-movie?green=x&via=archive-fallback&mod=" +
-      encodeURIComponent(mod.site + "|" + mod.slug);
-    if (/^(480p|720p|1080p|2160p)$/.test(quality || "")) url += "&qual=" + quality;
-    if (Number.isInteger(season) && season > 0) url += "&sn=" + season;
-    if (Number.isInteger(ep) && ep > 0) url += "&ep=" + ep;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 40000);
-    if (timer.unref) timer.unref();
-    let loc = "";
-    try {
-      const r = await fetch(url, {
-        headers: { "User-Agent": UA },
-        redirect: "manual",
-        signal: ctrl.signal,
-      });
-      loc = r.headers.get("location") || "";
-      try { if (r.body) await r.body.cancel(); } catch {}
-    } finally {
-      clearTimeout(timer);
+    for (const base of bases) {
+      if (self && base === self) continue;
+      let url = base + "/api/resolve-movie?green=x&via=archive-fallback&mod=" +
+        encodeURIComponent(mod.site + "|" + mod.slug);
+      if (/^(480p|720p|1080p|2160p)$/.test(quality || "")) url += "&qual=" + quality;
+      if (Number.isInteger(season) && season > 0) url += "&sn=" + season;
+      if (Number.isInteger(ep) && ep > 0) url += "&ep=" + ep;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      if (timer.unref) timer.unref();
+      try {
+        const r = await fetch(url, {
+          headers: { "User-Agent": UA },
+          redirect: "manual",
+          signal: ctrl.signal,
+        });
+        const loc = r.headers.get("location") || "";
+        try { if (r.body) await r.body.cancel(); } catch {}
+        console.warn("[archiveDirect] fallback", base, "HTTP", r.status,
+          "loc", loc.slice(0, 80));
+        if (/^https:\/\/driveseed\.org\/file\/[A-Za-z0-9]+/.test(loc)) return loc;
+      } catch (e) {
+        console.warn("[archiveDirect] fallback", base, "failed",
+          String((e && e.message) || e).slice(0, 160));
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    return /^https:\/\/driveseed\.org\/file\/[A-Za-z0-9]+/.test(loc) ? loc : "";
+    return "";
   } catch (e) {
     console.warn("[archiveDirect] fallback failed",
       String((e && e.message) || e).slice(0, 200));
     return "";
   }
 }
-
 const normWords = (s) =>
   String(s || "")
     .toLowerCase()
@@ -2720,8 +2736,21 @@ async function hubBlocks(title, year) {
 // mirrors of the same file, same-quality other files, then
 // other qualities) so the tap handler can fall through when
 // every worker for the primary is Drive-quota-dead.
+// Quality-tap host: the archive chain resolves from the
+// Worker egress but not the VM's, and VM->Worker server-side
+// fetch is blocked, so mod taps go browser->Worker directly
+// (dlall itself stays on the VM; only downloadUrl host moves).
+// Worker tap failure still falls back server-side to
+// Vercel/VM via archiveDirectViaFallback. ARCHIVE_TAP_BASE=""
+// keeps taps on self.
+const tapUrl = (mod) => {
+  const env = process.env.ARCHIVE_TAP_BASE;
+  if (env === "" || !(mod && mod.site && mod.slug)) return selfUrl();
+  return (env || "https://aayush-tv-minter.aayushjoshi592.workers.dev")
+    .replace(/\/$/, "") + "/api/resolve-movie";
+};
 const greenDlUrl = (greens, mod, extra) =>
-  selfUrl() + "?green=" + encodeURIComponent(
+  tapUrl(mod) + "?green=" + encodeURIComponent(
     (Array.isArray(greens) ? greens : [greens]).filter(Boolean)
       .slice(0, 8).join("|")) +
   (mod && mod.site && mod.slug
