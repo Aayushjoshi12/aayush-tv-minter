@@ -144,7 +144,7 @@ import crypto from "node:crypto";
 let MODLIST_INDEX_CACHE = null;
 let MODLIST_INDEX_PROMISE = null;
 const MODLIST_INDEX_URL =
-  "https://aayush-tv-minter.vercel.app/modlist-index.json";
+  "https://raw.githubusercontent.com/Aayushjoshi12/aayush-tv-minter/main/public/modlist-index.json";
 async function loadMoviesModIndex() {
   if (MODLIST_INDEX_CACHE) return MODLIST_INDEX_CACHE;
   if (!MODLIST_INDEX_PROMISE) {
@@ -380,7 +380,8 @@ function fetchWithTimeout(url, headers, timeoutMs, mode, maxBytes) {
 }
 
 const selfUrl = () =>
-  "https://aayush-tv-minter.vercel.app/api/resolve-movie";
+  (process.env.SELF_BASE || "https://aayush-tv-minter.vercel.app") +
+  "/api/resolve-movie";
 
 // ---------- Nexus (nxsha.space) — direct resolver ----------
 //
@@ -1258,7 +1259,7 @@ const NAUKRI_BASE = "https://en.thenaukriadda.in";
 let ARCHIVE_INDEX_CACHE = null;
 let ARCHIVE_INDEX_PROMISE = null;
 const ARCHIVE_INDEX_URL =
-  "https://aayush-tv-minter.vercel.app/modpro-archive-index.json";
+  "https://raw.githubusercontent.com/Aayushjoshi12/aayush-tv-minter/main/public/modpro-archive-index.json";
 async function loadArchiveIndex() {
   if (ARCHIVE_INDEX_CACHE) return ARCHIVE_INDEX_CACHE;
   if (!ARCHIVE_INDEX_PROMISE) {
@@ -1313,7 +1314,7 @@ function archiveKeys(slug, quality, season, ep) {
 let DRIVESEED_INDEX_CACHE = null;
 let DRIVESEED_INDEX_PROMISE = null;
 const DRIVESEED_INDEX_URL =
-  "https://aayush-tv-minter.vercel.app/driveseed-index.json";
+  "https://raw.githubusercontent.com/Aayushjoshi12/aayush-tv-minter/main/public/driveseed-index.json";
 async function loadDriveseedIndex() {
   if (DRIVESEED_INDEX_CACHE) return DRIVESEED_INDEX_CACHE;
   if (!DRIVESEED_INDEX_PROMISE) {

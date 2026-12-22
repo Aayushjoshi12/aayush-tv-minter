@@ -1,0 +1,10 @@
+name = "aayush-tv-minter"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+SELF_BASE = "https://aayush-tv-minter.aayushjoshi592.workers.dev"
+
+[observability]
+enabled = true
