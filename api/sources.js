@@ -181,6 +181,49 @@ const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // wall-clock (UTC+6). That feed is the bintv leg's source now.
 const BINTV_FEED =
   "https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/Sports_data.json";
+// Self-healing mirrors (22 Dec 2026): raw main first, then the
+// jsDelivr CDN copy, then the refs/heads raw path. A mirror only
+// counts if it carries a plausible, fresh-looking payload
+// (>=20 matches, >=10 https streams); last-good is memoised
+// 30 min fresh / 3h stale-if-error so a feed outage degrades to
+// slightly old listings instead of an empty BinTV leg.
+const BINTV_FEED_MIRRORS = [
+  [BINTV_FEED, 4000],
+  ["https://cdn.jsdelivr.net/gh/sm-monirulislam/Upcoming-and-Live-Sports-Data@main/Sports_data.json", 3000],
+  ["https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json", 3000],
+];
+let bintvFeedMemo = null; // {data, at}
+let bintvFeedInflight = null;
+async function fetchBintvFeed() {
+  const now = Date.now();
+  if (bintvFeedMemo && now - bintvFeedMemo.at < 30 * 60 * 1000) return bintvFeedMemo.data;
+  if (bintvFeedInflight) return bintvFeedInflight;
+  bintvFeedInflight = (async () => {
+    try {
+      for (const [url, ms] of BINTV_FEED_MIRRORS) {
+        try {
+          const data = JSON.parse(await fetchText(url, ms, 2 * 1024 * 1024));
+          const matches = (data && data.matches) || [];
+          let httpsStreams = 0;
+          for (const ev of matches)
+            for (const st of (ev && ev.streams) || [])
+              if (/^https:\/\//i.test(String((st && st.stream_url) || ""))) httpsStreams++;
+          if (matches.length >= 20 && httpsStreams >= 10) {
+            bintvFeedMemo = { data, at: Date.now() };
+            return data;
+          }
+        } catch { /* next mirror */ }
+      }
+      // All mirrors failed/implausible: stale-if-error up to 3h.
+      if (bintvFeedMemo && Date.now() - bintvFeedMemo.at < 3 * 3600 * 1000)
+        return bintvFeedMemo.data;
+      return null;
+    } finally {
+      bintvFeedInflight = null;
+    }
+  })();
+  return bintvFeedInflight;
+}
 // Sports4U (sports4u.st, added 7 Dec 2026): a fixtures site with a
 // documented public API. /api/events/watchable lists events that
 // have streams; /api/events/<id>/watch returns health-checked
@@ -2564,13 +2607,8 @@ async function collectBintv() {
   // fragment (fragments are never sent upstream; resolveBintv
   // decodes it). Sources with an empty or non-https stream_url
   // (the app fills those from another API at runtime) are skipped.
-  let data = null;
-  try {
-    const text = await fetchText(BINTV_FEED, 4000, 2 * 1024 * 1024);
-    data = JSON.parse(text);
-  } catch (e) {
-    return [];
-  }
+  const data = await fetchBintvFeed();
+  if (!data) return [];
   const out = [];
   for (const ev of (data && data.matches) || []) {
     if (!ev || !Array.isArray(ev.streams)) continue;

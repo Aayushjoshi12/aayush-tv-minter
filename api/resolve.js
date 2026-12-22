@@ -67,13 +67,10 @@
 // shell, no storage. Returned URLs are time-limited and only ever
 // sent to the user's own browser, which plays them directly.
 
+// Legacy player host (dead 22 Dec 2026). Kept only as the last
+// native candidate behind runtime discovery (see nativeLeg);
+// its circuit breaker stops it costing time while dead.
 const PLAYER_BASE = "https://ehgembxe.cfd/bintv/";
-// BinTV native player host is dead (403 on every channel,
-// referer host 451, verified 22 Dec 2026; no replacement host
-// found on bintv-cc/bintvapps). Skip the dead first attempt so
-// premium taps go straight to backups; site still appends the
-// watch-page fallback. Flip back if a live host is found.
-const BINTV_NATIVE_ENABLED = false;
 const PLAYER_REFERER = "https://bintv-sources.pages.dev/";
 const BACKUP_REFERER = "https://daddylive.mov/";
 
@@ -829,6 +826,141 @@ const DIRECT = {
     { source: "Premier Sports 2 IE (direct)", url: "https://amg19223-amg19223c4-amgplt0351.playout.now3.amagi.tv/playlist/amg19223-amg19223c4-amgplt0351/playlist.m3u8" },
   ],};
 
+// Premium key -> DaddyLive 24-7 index titles (data-title,
+// lowercased), best first. Scraped live 22 Dec 2026 (900 cards);
+// ids are resolved at runtime so domain/id rotation self-heals.
+const DADDY_TITLES = {
+  "arena-sport-1-bih": ["arena sport 1 bih"],
+  "bein-max-4-francais": ["bein sports max 4 france"],
+  "bein-max-5-francais": ["bein sports max 5 france"],
+  "bein-max-6-francais": ["bein sports max 6 france"],
+  "bein-max-7-francais": ["bein sports max 7 france"],
+  "bein-mena-1": ["bein sports mena english 1", "bein sports 1 arabic"],
+  "bein-sports": ["bein sports usa"],
+  "bein-sports-francais-1": ["bein sports 1 france"],
+  "bein-sports-francais-2": ["bein sports 2 france"],
+  "bein-sports-francais-3": ["bein sports 3 france"],
+  "bein-sports-mena-2": ["bein sports 2 arabic"],
+  "bein-sports-mena-3": ["bein sports 3 arabic"],
+  "bein-sports-mena-4": ["bein sports 4 arabic"],
+  "bein-sports-mena-5": ["bein sports 5 arabic"],
+  "bein-sports-mena-6": ["bein sports 6 arabic"],
+  "bein-sports-mena-7": ["bein sports 7 arabic"],
+  "bein-sports-mena-8": ["bein sports 8 arabic"],
+  "bein-sports-mena-9": ["bein sports 9 arabic"],
+  "bein-sports-xtra": ["bein sports xtra 1"],
+  "bein-sports-xtra-en-espanol": ["bein sports en espa\u5358ol"],
+  "canal-sport-2-pl": ["canal+ sport 2 poland"],
+  "canal-sport-3-pl": ["canal+ sport 3 poland"],
+  "canal-sport-5-pl": ["canal+ sport 5 poland"],
+  "canal-sport-pl": ["canal+ sport poland"],
+  "cbs-sports-golazo-network": ["cbs sports golazo"],
+  "cbs-sports-network": ["cbs sports network (cbssn)"],
+  "dazn-1-es": ["dazn 1 spain"],
+  "dazn-1-germany": ["dazn 1 bar de"],
+  "dazn-1-portugal": ["dazn portugal fifa mundial de clubes"],
+  "dazn-2": ["dazn 2 spain"],
+  "dazn-2-germany": ["dazn 2 bar de"],
+  "dazn-2-spain": ["dazn 2 spain"],
+  "dazn-3": ["dazn 3 spain"],
+  "dazn-4": ["dazn 4 spain"],
+  "dazn-f1": ["dazn f1 es"],
+  "dazn-laliga": ["dazn laliga"],
+  "eleven-sports-1": ["eleven sports 1 portugal", "eleven sports 1 poland"],
+  "eleven-sports-2": ["eleven sports 2 portugal", "eleven sports 2 poland"],
+  "eleven-sports-3": ["eleven sports 3 portugal", "eleven sports 3 poland"],
+  "eleven-sports-4": ["eleven sports 4 portugal", "eleven sports 4 poland"],
+  "espn": ["espn usa"],
+  "espn-3": ["espn3 argentina", "espn 3 nl"],
+  "espn-deportes": ["espn deportes"],
+  "espn2": ["espn2 usa"],
+  "espnews": ["espnews"],
+  "espnu": ["espnu usa"],
+  "eurosport-1": ["eurosport 1 poland", "eurosport 1 nl", "eurosport 1 italy"],
+  "eurosport-2": ["eurosport 2 poland", "eurosport 2 nl", "eurosport 2 italy"],
+  "fox-sports-1": ["fox sports 1 usa"],
+  "fox-sports-2": ["fox sports 2 usa"],
+  "fox-sports-502": ["fox sports 502 au"],
+  "fox-sports-503": ["fox sports 503 au"],
+  "fox-sports-504": ["fox sports 504 au"],
+  "fox-sports-505": ["fox sports 505 au"],
+  "fox-sports-506": ["fox sports 506 au"],
+  "fox-sports-507": ["fox sports 507 au"],
+  "golf-channel": ["golf channel usa"],
+  "mlb-network": ["mlb network usa"],
+  "movistar-deportes": ["movistar deportes spain"],
+  "movistar-deportes-2": ["movistar deportes 2 spain"],
+  "movistar-deportes-3": ["movistar deportes 3 spain"],
+  "movistar-laliga": ["movistar laliga"],
+  "nba-tv": ["nba tv usa"],
+  "nbc-sports-bay-area": ["nbc sports bay area"],
+  "nbc-sports-philadelphia": ["nbc sports philadelphia"],
+  "nfl-network": ["nfl network"],
+  "nhl-network": ["nhl network usa"],
+  "polsat-sport-1": ["polsat sport poland"],
+  "polsat-sport-2": ["polsat sport 2 poland"],
+  "polsat-sport-3": ["polsat sport 3 poland"],
+  "polsat-sport-fight": ["polsat sport fight hd poland"],
+  "premier-sports-1": ["premier sports ireland 1"],
+  "premier-sports-1-ie": ["premier sports ireland 1"],
+  "premier-sports-2": ["premier sports ireland 2"],
+  "premier-sports-2-ie": ["premier sports ireland 2"],
+  "sky-main-event": ["sky sports main event"],
+  "sky-pl": ["sky sports premier league"],
+  "sky-sport-1-nz": ["sky sport 1 nz"],
+  "sky-sport-2-nz": ["sky sport 2 nz"],
+  "sky-sport-24": ["sky sport 24 italy"],
+  "sky-sport-3-nz": ["sky sport 3 nz"],
+  "sky-sport-4-nz": ["sky sport 4 nz"],
+  "sky-sport-5-nz": ["sky sport 5 nz"],
+  "sky-sport-6-nz": ["sky sport 6 nz"],
+  "sky-sport-7-nz": ["sky sport 7 nz"],
+  "sky-sport-8-nz": ["sky sport 8 nz"],
+  "sky-sport-9-nz": ["sky sport 9 nz"],
+  "sky-sport-arena-it": ["sky sport arena italy"],
+  "sky-sport-bundesliga": ["sky sport bundesliga 1 hd"],
+  "sky-sport-calcio-it": ["sky sport calcio italy"],
+  "sky-sport-f1-italia": ["sky sport f1 italy"],
+  "sky-sport-max-it": ["sky sport max italy"],
+  "sky-sport-motogp-it": ["sky sport motogp italy"],
+  "sky-sport-select-nz": ["sky sport select nz"],
+  "sky-sport-tennis-it": ["sky sport tennis italy"],
+  "sky-sport-uno": ["sky sport uno italy"],
+  "sky-sports": ["sky sports+ plus"],
+  "sky-sports-action": ["sky sports action uk"],
+  "sky-sports-cricket": ["sky sports cricket"],
+  "sky-sports-f1": ["sky sports f1 uk"],
+  "sky-sports-football": ["sky sports football uk"],
+  "sky-sports-golf": ["sky sports golf uk"],
+  "sky-sports-mix": ["sky sports mix uk"],
+  "sky-sports-news": ["sky sports news uk"],
+  "sky-sports-racing": ["sky sports racing uk"],
+  "sky-sports-tennis": ["sky sports tennis uk"],
+  "sony-sports-network": ["sony ten 1"],
+  "sony-sports-network-2": ["sony ten 2"],
+  "sony-sports-network-3": ["sony ten 3"],
+  "sport-tv1": ["sport tv1 portugal"],
+  "sport-tv2": ["sport tv2 portugal"],
+  "sport-tv3": ["sport tv3 portugal"],
+  "sport-tv4": ["sport tv4 portugal"],
+  "sport-tv5": ["sport tv5 portugal"],
+  "sportsnet-360": ["sportsnet 360"],
+  "sportsnet-one": ["sportsnet one"],
+  "star-sports-1": ["star sports 1 in", "star sports hindi in"],
+  "supersport-football": ["supersport football"],
+  "supersport-premier-league": ["supersport premier league"],
+  "tennis-channel": ["tennis channel"],
+  "tnt-1": ["tnt sports 1 uk"],
+  "tnt-sports-2": ["tnt sports 2 uk"],
+  "tnt-sports-3": ["tnt sports 3 uk"],
+  "tnt-sports-4": ["tnt sports 4 uk"],
+  "tnt-sports-5": ["tnt sports 5 uk"],
+  "tsn-2": ["tsn2"],
+  "tsn1": ["tsn1"],
+  "willow-cricket": ["willow cricket"],
+  "willow-cricket-2": ["willow 2 cricket"],
+};
+
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36";
@@ -1045,24 +1177,154 @@ function fetchWithTimeout(url, headers, timeoutMs, maxBytes) {
   return fetchGuarded(url, { headers }, timeoutMs, maxBytes || 2 * 1024 * 1024);
 }
 
-async function resolveBintv(path) {
-  // The original chain, unchanged: player page -> decode -> ticket
-  // -> signed .m3u8. Returns {url, expires} or throws.
-  const page = await fetchWithTimeout(
-    PLAYER_BASE + path,
-    { "User-Agent": UA, Referer: PLAYER_REFERER },
-    15000
-  );
-  if (!page.ok) throw new Error(`Player page ${page.status}`);
-  const html = await page.text();
+// --- Self-healing native discovery (22 Dec 2026) ----------------
+// The premium player host rotates (ehgembxe.cfd died; the current
+// host was found live 22 Dec 2026 behind tim-streams.com's public
+// channel API). Instead of hard-coding a host + manual on/off
+// flag, discover player URLs from that API, cache them, and let a
+// per-host circuit breaker skip a dead host automatically. When
+// the host rotates again, discovery picks the new one up within
+// the cache TTL with no code change.
+const TIM_API = "https://tim-streams.com/api/channels";
+const TIM_WATCH = "https://tim-streams.com/api/watch/";
+const TIM_REFERER = "https://tim-streams.com/";
+// Site key -> discovery slug, where they differ. Path-suffix
+// matching (below) covers most renames; these are the known ones.
+const TIM_ALIASES = {
+  "bein-mena-1": "bein-sports-mena-1",
+  "dazn-1-es": "dazn-1-spain",
+  "sky-pl": "sky-sports-premier-league",
+  "sky-main-event": "sky-sports-main-event",
+  "sky-sports": "sky-sports-plus",
+  "tnt-1": "tnt-sports-1",
+  "fox-sports-501": "fox-sports-501-cricket",
+  "fox-sports-502": "fox-sports-502-league",
+  "fox-sports-504": "fox-sports-504-footy",
+};
+let discoveryCache = null; // {bySlug,byPath,host,count,at}
+let discoveryInflight = null;
+let discoveryFailAt = 0;
+const breakers = new Map(); // host -> {fails, openUntil}
+function breakerState(host) {
+  const b = breakers.get(host);
+  if (!b) return { state: "closed", fails: 0, openUntil: null };
+  if (b.openUntil && Date.now() < b.openUntil)
+    return { state: "open", fails: b.fails, openUntil: new Date(b.openUntil).toISOString() };
+  if (b.openUntil) return { state: "half-open", fails: b.fails, openUntil: null };
+  return { state: "closed", fails: b.fails, openUntil: null };
+}
+function breakerAllows(host) {
+  const b = breakers.get(host);
+  return !b || !b.openUntil || Date.now() >= b.openUntil;
+}
+function breakerRecord(host, ok) {
+  if (!host) return;
+  if (ok) { breakers.delete(host); return; }
+  const b = breakers.get(host) || { fails: 0, openUntil: 0 };
+  b.fails += 1;
+  // 3 consecutive failures: open for 10 min, then one half-open
+  // probe decides (success closes, failure re-opens).
+  if (b.fails >= 3) b.openUntil = Date.now() + 10 * 60 * 1000;
+  breakers.set(host, b);
+}
+function repairPlayerUrl(raw) {
+  // Validate a discovered player URL; repair a missing slash
+  // between host and path ("https://hostabc123-456").
+  let s = String(raw || "").trim();
+  const m = s.match(/^(https:\/\/[a-z0-9.-]+)([a-z0-9]{6,}-\d{2,})$/i);
+  if (m && !s.includes("/", 8)) s = m[1] + "/" + m[2];
+  const u = parsePublicUrl(s, true);
+  if (!u) return null;
+  if (!/^\/[a-z0-9]+-\d+$/i.test(u.pathname)) return null;
+  return u.href;
+}
+async function discoverPlayerUrls() {
+  const now = Date.now();
+  if (discoveryCache && now - discoveryCache.at < 15 * 60 * 1000) return discoveryCache;
+  if (discoveryFailAt && now - discoveryFailAt < 60 * 1000) {
+    // Negative cache: serve stale (up to 6h) instead of hammering.
+    return discoveryCache && now - discoveryCache.at < 6 * 3600 * 1000 ? discoveryCache : null;
+  }
+  if (discoveryInflight) return discoveryInflight;
+  discoveryInflight = (async () => {
+    try {
+      const res = await fetchWithTimeout(TIM_API, { "User-Agent": UA, Accept: "application/json" }, 2500, 1024 * 1024);
+      if (!res.ok) throw new Error("discovery " + res.status);
+      const data = await res.json();
+      const chans = Array.isArray(data && data.channels) ? data.channels : [];
+      if (chans.length <= 50) throw new Error("discovery too few channels");
+      const bySlug = new Map(), byPath = new Map(), hostCount = new Map();
+      for (const c of chans) {
+        if (!c || !Array.isArray(c.streams)) continue;
+        for (const s of c.streams) {
+          const url = repairPlayerUrl(s && s.url);
+          if (!url) continue;
+          const u = new URL(url);
+          hostCount.set(u.hostname, (hostCount.get(u.hostname) || 0) + 1);
+          if (c.url && !bySlug.has(String(c.url))) bySlug.set(String(c.url), url);
+          const p = u.pathname.slice(1);
+          if (!byPath.has(p)) byPath.set(p, url);
+          break; // first valid stream per channel
+        }
+      }
+      if (bySlug.size <= 50) throw new Error("discovery too few player urls");
+      const host = [...hostCount.entries()].sort((a, b) => b[1] - a[1])[0][0];
+      discoveryCache = { bySlug, byPath, host, count: chans.length, at: Date.now() };
+      discoveryFailAt = 0;
+      return discoveryCache;
+    } catch {
+      discoveryFailAt = Date.now();
+      // Stale-if-error: a rotated-but-working host beats nothing.
+      if (discoveryCache && Date.now() - discoveryCache.at < 6 * 3600 * 1000) return discoveryCache;
+      return null;
+    } finally {
+      discoveryInflight = null;
+    }
+  })();
+  return discoveryInflight;
+}
+async function watchPlayerUrl(key) {
+  // Fallback when the channel list has no match: per-channel API.
+  for (const slug of [TIM_ALIASES[key], key].filter(Boolean)) {
+    try {
+      const res = await fetchWithTimeout(TIM_WATCH + encodeURIComponent(slug),
+        { "User-Agent": UA, Accept: "application/json" }, 1500, 256 * 1024);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const streams = data && data.item && data.item.streams;
+      if (Array.isArray(streams)) {
+        for (const s of streams) {
+          const url = repairPlayerUrl(s && s.url);
+          if (url) return url;
+        }
+      }
+    } catch { /* try next slug */ }
+  }
+  return null;
+}
 
-  // Ticket URL, three shapes. Current (6 Dec 2026): the player
-  // page is a small shell carrying <meta name="tk" content="<hex>">
-  // and the external bundle builds
-  // https://tims-001.servehttp.com/p/<tk> from it. Before that the
-  // decoded inline script held a CFG {"ticketUrl":".../p/<hex>"}
-  // (26 Nov 2026), and before that a loadStreamUrl("...") call.
-  // Try newest first, keep the older shapes as fallbacks.
+// Mint a signed manifest URL from a player page: page -> ticket
+// -> XOR-decrypt (chain unchanged since Nov 2026; only the host
+// and referer moved). budgetMs caps the whole chain.
+async function mintPlayer(playerUrl, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  const left = (cap) => Math.max(300, Math.min(cap, deadline - Date.now()));
+  const origin = new URL(playerUrl).origin + "/";
+  let html = null, pageUrl = playerUrl, lastErr = null;
+  // Referer candidates, best first; only retry on a failed page
+  // fetch (the current host answers any referer, older ones did
+  // not — from Vercel this is the difference that matters).
+  for (const referer of [TIM_REFERER, PLAYER_REFERER, origin]) {
+    if (Date.now() >= deadline) break;
+    try {
+      const page = await fetchWithTimeout(playerUrl, { "User-Agent": UA, Referer: referer }, left(2200));
+      if (!page.ok) { lastErr = new Error("Player page " + page.status); continue; }
+      html = await page.text();
+      pageUrl = page.url || playerUrl;
+      break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!html) throw lastErr || new Error("Player page failed");
   let ticket = null;
   const metaTk = html.match(/<meta name="tk" content="([0-9a-fA-F]+)"/);
   if (metaTk) {
@@ -1074,263 +1336,448 @@ async function resolveBintv(path) {
     ticket = (cfgTicket && cfgTicket[1]) || (oldTicket && oldTicket[1]);
   }
   if (!ticket) throw new Error("Ticket URL not found");
-
-  const ticketRes = await fetchWithTimeout(
-    ticket,
-    { "User-Agent": UA, Referer: page.url },
-    15000,
-    64 * 1024
-  );
-  if (!ticketRes.ok) throw new Error(`Ticket ${ticketRes.status}`);
+  const ticketRes = await fetchWithTimeout(ticket,
+    { "User-Agent": UA, Referer: pageUrl }, left(1800), 64 * 1024);
+  if (!ticketRes.ok) throw new Error("Ticket " + ticketRes.status);
   const buf = await ticketRes.arrayBuffer();
-
   const url = decryptTicket(ticket, buf);
-  if (!url.startsWith("https://") || !url.includes(".m3u8")) {
-    throw new Error("Bad stream URL");
-  }
-  // The signed URL carries its expiry as a path segment:
-  // .../secure/<token>/<epoch>/name.m3u8
+  if (!url.startsWith("https://") || !url.includes(".m3u8")) throw new Error("Bad stream URL");
   const expires = parseInt(url.split("/").slice(-2, -1)[0], 10) || null;
   return { url, expires };
 }
 
-async function manifestLoads(url) {
-  // A signed link is only useful if its manifest actually loads —
-  // BINTV's backend has been returning 404 for these all day, so a
-  // link that fails here is skipped instead of handed to the site.
-  // The check mirrors what the browser needs: the request carries
-  // the site's Origin, and the manifest must answer with
-  // Access-Control-Allow-Origin: * — without it, hls.js in the
-  // browser cannot fetch it cross-origin, however well the server
-  // itself can load it. (Several player9 direct feeds fail on
-  // exactly this: their segments load, but no CORS header.)
+async function manifestLoads(url, opts) {
+  // A stream is only useful if its manifest actually loads the
+  // way the browser will fetch it. Direct feeds: request carries
+  // the site Origin and the manifest must answer CORS "*" or an
+  // echoed site origin (aayushlife.live or balenshah.tech — the
+  // site answers on both). Native: the manifest is referer-gated
+  // to the player/tim hosts (404 for the site's own referer,
+  // verified 22 Dec 2026), so it is probed with that referer and
+  // handed to the browser through the playlist relay below,
+  // which re-fetches it server-side; segments are CORS-open and
+  // still load direct from the CDN (no video proxying).
+  const o = opts || {};
   try {
-    const res = await fetchWithTimeout(
-      url,
-      { "User-Agent": UA, Origin: "https://aayushlife.live" },
-      8000,
-      512 * 1024
-    );
+    const headers = { "User-Agent": UA, Origin: "https://aayushlife.live" };
+    if (o.referer) headers.Referer = o.referer;
+    const res = await fetchWithTimeout(url, headers, o.timeoutMs || 3500, 512 * 1024);
     if (!res.ok) return false;
-    const cors = res.headers.get("access-control-allow-origin");
-    // The browser accepts "*" or its own origin; a feed that
-    // answers our Origin with our origin plays fine in the site.
-    if (cors !== "*" && cors !== "https://aayushlife.live") return false;
+    if (o.needCors !== false) {
+      const cors = res.headers.get("access-control-allow-origin");
+      if (cors !== "*" && cors !== "https://aayushlife.live" && cors !== "https://balenshah.tech") return false;
+    }
     const text = await res.text();
-    return text.startsWith("#EXTM3U");
+    return text.trimStart().startsWith("#EXTM3U");
   } catch {
     return false;
   }
 }
 
-async function pageLoads(url) {
-  // Check a backup embed's player page and measure how fast it
-  // answers. Returns the answer time in ms when the page loads,
-  // null when it does not — the handler orders working embeds
-  // fastest first, so the quickest source is tried first.
+async function pageLoads(url, timeoutMs, referer) {
   const start = Date.now();
   try {
-    const res = await fetchWithTimeout(
-      url,
-      { "User-Agent": UA, Referer: BACKUP_REFERER },
-      6000,
-      512 * 1024
-    );
+    const res = await fetchWithTimeout(url,
+      { "User-Agent": UA, Referer: referer || BACKUP_REFERER },
+      timeoutMs || 5000, 512 * 1024);
     const ok = res.ok;
-    await res.cancel(); // status-only check; body not needed
+    await res.cancel();
     return ok ? Date.now() - start : null;
   } catch {
     return null;
   }
 }
 
+// --- Direct HLS lists (22 Dec 2026) -----------------------------
+// Public playlists carrying real direct feeds for channels the
+// native leg does not cover (Star/Sony/Willow/Eurosport/beIN
+// XTRA/Premier). Fetched server-side, parsed, mapped to premium
+// keys, https/no-raw-IP/no-expiring-token filtered, then each
+// candidate is manifest+CORS probed before it is offered. The
+// lists rotate URLs themselves, so this leg self-heals too.
+const DIRECT_LISTS = [
+  "https://raw.githubusercontent.com/saeidrahmanbd/BDIX-IPTV/main/IPTV-Playlist.m3u",
+  "https://raw.githubusercontent.com/saeidrahmanbd/BDIX-IPTV/main/International-Playlist.m3u",
+  "https://raw.githubusercontent.com/iqbal8846/sports-iptv/main/output/sports_all.m3u",
+];
+// key -> [name regex, url exclude regex?]
+const DIRECT_RULES = {
+  "star-sports-1": [/^star sports 1( hindi| hd)?$/],
+  "star-sports-2": [/^star sports 2( hindi| hd)?$/],
+  "star-sports-select-1": [/^star sports select 1( hd)?$/],
+  "star-sports-select-2": [/^star sports select 2( hd)?$/],
+  "sony-sports-network": [/^sony (sports )?ten 1( hd)?$/, /sony_sports_1|sony_ten_1/],
+  "sony-sports-network-2": [/^sony (sports )?ten 2( hd)?$/],
+  "sony-sports-network-3": [/^sony (sports )?ten 3( hd hindi| hd)?$/],
+  "sony-sports-network-4": [/^sony (sports )?ten 4( hd)?$/],
+  "sony-sports-network-5": [/^sony (sports )?ten 5( hd)?$/, /sony_sports_5|sony_ten_5/],
+  "willow-cricket": [/^willow (sports|tv|cricket)( hd)?$/],
+  "willow-cricket-2": [/^willow (sports )?2( hd)?$/],
+  "eurosport-1": [/^eurosport 1( uk| hd)?$/],
+  "eurosport-2": [/^eurosport 2( uk| hd)?$/],
+  "bein-sports-xtra": [/^bein sports xtra( 1)?$/, /espanol|beinxtraesp|esp-xumo/],
+  "bein-sports-xtra-en-espanol": [/^bein sports xtra en espanol$/],
+  "bein-sports": [/^bein sports$/, /amagi/], // amagi "beIN SPORTS" is XTRA/Espanol mislabelled
+  "premier-sports-1": [/^premier sports 1$/],
+  "premier-sports-2": [/^premier sports 2$/],
+  "premier-sports-1-ie": [/^premier sports 1$/],
+  "premier-sports-2-ie": [/^premier sports 2$/],
+  "espn-3": [/^espn ?3( hd)?$/],
+  "espn2": [/^espn ?2( hd)?$/],
+  "dazn-combat": [/^dazn combat$/],
+};
+let directListCache = null; // {map: key->[url], at}
+let directListInflight = null;
+let directListFailAt = 0;
+function parseDirectList(text, map) {
+  let name = "";
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("#EXTINF")) {
+      name = line.slice(line.lastIndexOf(",") + 1).trim()
+        .replace(/^\[[^\]]*\]\s*/, "")
+        .replace(/\s*\((?:\d+p|hd|fhd)\)\s*$/i, "")
+        .replace(/\s+/g, " ").toLowerCase();
+    } else if (line.startsWith("https://") && name) {
+      const url = line.trim();
+      // https + .m3u8 only, no raw IPs, no expiring token URLs,
+      // no header-gated Hotstar feeds.
+      if (!/\.m3u8($|\?)/i.test(url) || /[?&]token=/i.test(url) || /hotstar/i.test(url)) continue;
+      const u = parsePublicUrl(url, true);
+      if (!u || /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname)) continue;
+      for (const [key, rule] of Object.entries(DIRECT_RULES)) {
+        if (!rule[0].test(name)) continue;
+        if (rule[1] && rule[1].test(url) && !rule[1].test(name)) {
+          // sony rules use the second regex as an allow-hint on
+          // the URL slug; bein rules use it as an exclude.
+          if (key.startsWith("sony")) { /* slug match is fine */ }
+          else continue;
+        }
+        const arr = map.get(key) || [];
+        if (!arr.includes(url) && arr.length < 6) arr.push(url);
+        map.set(key, arr);
+      }
+      name = "";
+    }
+  }
+}
+async function directListUrls(key) {
+  if (!DIRECT_RULES[key]) return [];
+  const now = Date.now();
+  if (directListCache && now - directListCache.at < 2 * 3600 * 1000)
+    return directListCache.map.get(key) || [];
+  if (directListFailAt && now - directListFailAt < 5 * 60 * 1000)
+    return directListCache ? directListCache.map.get(key) || [] : [];
+  if (!directListInflight) {
+    directListInflight = (async () => {
+      try {
+        const texts = await Promise.all(DIRECT_LISTS.map(async (u) => {
+          try {
+            const r = await fetchWithTimeout(u, { "User-Agent": UA }, 3000, 3 * 1024 * 1024);
+            return r.ok ? await r.text() : "";
+          } catch { return ""; }
+        }));
+        const map = new Map();
+        for (const t of texts) if (t) parseDirectList(t, map);
+        if (!map.size) throw new Error("direct lists empty");
+        directListCache = { map, at: Date.now() };
+        directListFailAt = 0;
+      } catch {
+        directListFailAt = Date.now();
+      } finally {
+        directListInflight = null;
+      }
+    })();
+  }
+  await directListInflight;
+  return directListCache ? directListCache.map.get(key) || [] : [];
+}
+
+// --- DaddyLive embed leg (22 Dec 2026) --------------------------
+// 24-7 channel index scraped for name -> id; the domain rotates
+// (thedaddy.li -> dlstreams.pk at check time) so the redirect is
+// followed and the embed is built on the final origin. Embeds
+// rank below verified direct/native, above the old backup embeds.
+const DADDY_INDEX = "https://thedaddy.li/24-7-channels.php";
+let daddyCache = null; // {origin, byTitle: Map, at}
+let daddyInflight = null;
+let daddyFailAt = 0;
+async function daddyEmbed(key) {
+  const titles = DADDY_TITLES[key];
+  if (!titles) return null;
+  const now = Date.now();
+  const fresh = daddyCache && now - daddyCache.at < 6 * 3600 * 1000;
+  if (!fresh && !(daddyFailAt && now - daddyFailAt < 5 * 60 * 1000)) {
+    if (!daddyInflight) {
+      daddyInflight = (async () => {
+        try {
+          const res = await fetchWithTimeout(DADDY_INDEX, { "User-Agent": UA, Referer: "https://thedaddy.li/" }, 3500, 1024 * 1024);
+          if (!res.ok) throw new Error("daddy index " + res.status);
+          const html = await res.text();
+          const byTitle = new Map();
+          for (const m of html.matchAll(/href="\/watch\.php\?id=(\d+)"\s+data-title="([^"]*)"/g)) {
+            const t = m[2].trim().toLowerCase();
+            if (!byTitle.has(t)) byTitle.set(t, m[1]);
+          }
+          if (byTitle.size < 100) throw new Error("daddy index too small");
+          daddyCache = { origin: new URL(res.url).origin, byTitle, at: Date.now() };
+          daddyFailAt = 0;
+        } catch {
+          daddyFailAt = Date.now(); // stale cache (24h) still used below
+        } finally {
+          daddyInflight = null;
+        }
+      })();
+    }
+    await daddyInflight;
+  }
+  if (!daddyCache || Date.now() - daddyCache.at > 24 * 3600 * 1000) return null;
+  for (const t of titles) {
+    const id = daddyCache.byTitle.get(t);
+    if (id) return { url: `${daddyCache.origin}/stream/stream-${id}.php`, origin: daddyCache.origin };
+  }
+  return null;
+}
+
+// Native leg: discovery -> mint -> manifest probe, capped.
+// Returns {native, playerEmbed} (either may be null). The player
+// page itself is kept as an embed fallback: in the browser its
+// own referer satisfies the manifest gate.
+async function nativeLeg(key, budgetMs, hostForRelay) {
+  const started = Date.now();
+  const left = () => budgetMs - (Date.now() - started);
+  let playerUrl = null;
+  const disc = await discoverPlayerUrls();
+  if (disc) {
+    playerUrl =
+      disc.bySlug.get(TIM_ALIASES[key] || key) ||
+      disc.bySlug.get(key) ||
+      (CHANNELS[key] ? disc.byPath.get(CHANNELS[key]) : null) ||
+      null;
+  }
+  if (!playerUrl && left() > 1500) playerUrl = await watchPlayerUrl(key);
+  const candidates = [];
+  if (playerUrl) candidates.push(playerUrl);
+  // Legacy host last, only when discovery itself failed (dead at
+  // check time; if discovery works and the channel is absent, the
+  // legacy host will not have it either — do not burn the budget).
+  if (!disc && CHANNELS[key]) candidates.push(PLAYER_BASE + CHANNELS[key]);
+  let playerEmbed = null;
+  for (const cand of candidates) {
+    if (left() < 800) break;
+    const host = new URL(cand).hostname;
+    if (!breakerAllows(host)) {
+      if (!playerEmbed && cand === playerUrl) playerEmbed = cand;
+      continue;
+    }
+    try {
+      const { url, expires } = await mintPlayer(cand, Math.max(800, left() - 1200));
+      const ok = await manifestLoads(url, { referer: TIM_REFERER, needCors: false, timeoutMs: Math.max(600, Math.min(2000, left())) });
+      breakerRecord(host, ok);
+      if (!playerEmbed && cand === playerUrl) playerEmbed = cand;
+      if (ok) {
+        const relay = `https://${hostForRelay}/api/resolve?pl=1&u=` +
+          Buffer.from(url, "utf8").toString("base64url");
+        return {
+          native: { kind: "hls", source: "BINTV", url: relay, expires, ok: true },
+          playerEmbed,
+        };
+      }
+    } catch {
+      breakerRecord(host, false);
+      if (!playerEmbed && cand === playerUrl) playerEmbed = cand;
+    }
+  }
+  return { native: null, playerEmbed };
+}
+
 export default async function handler(req, res) {
-  // Responses carry signed/time-limited stream URLs (or live
-  // manifests): never stored by browser/CDN caches. Without
-  // this Vercel sent "public, max-age=0, must-revalidate".
-  res.setHeader("Cache-Control", "no-store");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  if (req.method === "OPTIONS") {
-    return res.status(204).end();
+  if (req.method === "OPTIONS") return res.status(204).end();
+  const q = req.query || {};
+
+  // Playlist relay for the native leg: re-fetch the referer-gated
+  // manifest server-side and return just the playlist text (a few
+  // hundred bytes; segments load direct from their CDN in the
+  // browser — this is not a video proxy). Only signed-manifest
+  // shaped URLs are relayed.
+  if (q.pl) {
+    if (rateLimited(req, 300, 60, "pl")) {
+      res.setHeader("Retry-After", "60");
+      return res.status(429).json({ error: "Too many requests" });
+    }
+    let target = null;
+    try {
+      const raw = Buffer.from(String(q.u || ""), "base64url").toString("utf8");
+      const u = parsePublicUrl(raw, true);
+      if (u && /\/secure\/[0-9a-f]+\/\d+\/[^/]+\.m3u8$/i.test(u.pathname) && !u.search)
+        target = u.href;
+    } catch { /* bad param below */ }
+    if (!target) return res.status(400).json({ error: "bad pl param" });
+    try {
+      const r = await fetchWithTimeout(target,
+        { "User-Agent": UA, Referer: TIM_REFERER }, 4000, 512 * 1024);
+      if (!r.ok) return res.status(502).json({ error: "manifest " + r.status });
+      let text = await r.text();
+      if (!text.trimStart().startsWith("#EXTM3U"))
+        return res.status(502).json({ error: "not a playlist" });
+      // Absolutise relative segment/variant URIs.
+      text = text.split(/\r?\n/).map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith("#")) return line.replace(/URI="([^"]+)"/g,
+          (m, uri) => `URI="${new URL(uri, target).href}"`);
+        return new URL(t, target).href;
+      }).join("\n");
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      // Short CDN cache: many polls, tiny body, live window moves
+      // every few seconds so keep it brief.
+      res.setHeader("Cache-Control", "public, s-maxage=3, max-age=0");
+      return res.status(200).send(text);
+    } catch {
+      return res.status(502).json({ error: "playlist relay failed" });
+    }
   }
-  // Legit use is one call per channel tap (answers are cached
-  // 30 min in the browser); 60/min/IP is far above channel-surfing.
+
+  // Health for the uptime cron: discovery + breaker state only,
+  // no minting. Host changes are reported but are not a failure.
+  if (q.health) {
+    if (rateLimited(req, 60, 30, "health")) {
+      res.setHeader("Retry-After", "60");
+      return res.status(429).json({ error: "Too many requests" });
+    }
+    const disc = await discoverPlayerUrls();
+    const breaker = disc ? breakerState(disc.host) : { state: "unknown", fails: 0, openUntil: null };
+    const ok = Boolean(disc) && disc.count > 50 && breaker.state !== "open";
+    res.setHeader("Cache-Control", "public, s-maxage=300, max-age=0");
+    return res.status(200).json({
+      ok,
+      host: disc ? disc.host : null,
+      channelCount: disc ? disc.count : 0,
+      checkedAt: disc ? new Date(disc.at).toISOString() : null,
+      breaker,
+    });
+  }
+
+  res.setHeader("Cache-Control", "no-store");
   if (rateLimited(req, 60, 30)) {
     res.setHeader("Retry-After", "60");
     return res.status(429).json({ error: "Too many requests" });
   }
-  const key = req.query.ch;
-  const path = CHANNELS[key];
-  // A channel is known if it has a BINTV path, backup embeds, or a
-  // direct stream. Channels from the other sources have no BINTV
-  // path, so they skip the BINTV step below and go straight to
-  // their backups.
-  if (!path && !(BACKUPS[key] || []).length && !(DIRECT[key] || []).length) {
-    return res.status(400).json({ error: "Unknown channel" });
-  }
+  const key = q.ch;
+  const known = CHANNELS[key] || (BACKUPS[key] || []).length ||
+    (DIRECT[key] || []).length || DADDY_TITLES[key] || DIRECT_RULES[key] ||
+    TIM_ALIASES[key];
+  if (!known) return res.status(400).json({ error: "Unknown channel" });
 
-  // Every check runs at the same time, but NATIVE IS PREFERRED
-  // (fix 6 Dec 2026). The old fastest-side-wins race was the root
-  // cause of embed-only Premium: backup checks finish in <=6s
-  // while the BINTV chain (player page + ticket + manifest check)
-  // can take up to ~38s, so embeds almost always "won" — and the
-  // 23 channels with no backup/direct at all returned
-  // {sources: []} instantly, without ever waiting for BINTV.
-  // Now:
-  //   - BINTV resolves with a working manifest: return at once,
-  //     native first, with any already-checked backups appended
-  //     as fallbacks (the site's source switcher keeps working).
-  //   - Backups/direct finish first WITH a working direct native
-  //     stream: return at once (native is already in hand).
-  //   - Backups finish first with only embeds (or nothing):
-  //     keep waiting for BINTV until it settles or the native
-  //     deadline passes — embeds are a fallback, not a winner.
-  //   - BINTV fails or the deadline passes: return the ordered
-  //     backup list. Empty is only returned once BINTV is known
-  //     dead or out of time, never while it is still pending.
-  // The deadline needs the function to be allowed to run that
-  // long: vercel.json must set maxDuration >= 30 for this file
-  // (see DEPLOY-NOTE.md) or Vercel kills it first.
-  const NATIVE_DEADLINE_MS = 25000;
+  // All legs race; native is preferred but capped (~6.5s) so the
+  // answer always lands well inside the site's 12s timeout.
   const handlerStart = Date.now();
-  const bintvP = path && BINTV_NATIVE_ENABLED
-    ? (async () => {
-        try {
-          const { url, expires } = await resolveBintv(path);
-          if (await manifestLoads(url)) {
-            return { kind: "hls", source: "BINTV", url, expires, ok: true };
-          }
-        } catch {
-          // BINTV down: fall through to the backups.
-        }
-        return null;
-      })()
-    : Promise.resolve(null);
-  const directP = Promise.all(
-    (DIRECT[key] || []).map(async (d) => {
-      const start = Date.now();
-      const ok = await manifestLoads(d.url);
-      return { kind: "hls", source: d.source, url: d.url, expires: null, ok, ms: ok ? Date.now() - start : null };
-    })
-  );
-  const backups = BACKUPS[key] || [];
-  const checkedP = Promise.all(
-    backups.map(async (b) => {
-      const ms = await pageLoads(b.url);
-      return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms, last: Boolean(b.last), first: Boolean(b.first) };
-    })
-  );
-  const restP = Promise.all([directP, checkedP]).then(
-    ([direct, checked]) => ({ kind: "rest", direct, checked })
-  );
-  const sendSources = (sources) => {
-    if (!sources.length) {
-      return res.status(200).json({ url: null, expires: null, kind: null, source: null, sources: [] });
+  const hostForRelay = String((req.headers && req.headers.host) || "aayush-tv-minter.vercel.app");
+  const nativeP = nativeLeg(key, 6500, hostForRelay).catch(() => ({ native: null, playerEmbed: null }));
+  const directP = (async () => {
+    const listed = await directListUrls(key).catch(() => []);
+    const seen = new Set();
+    const cands = [];
+    for (const d of DIRECT[key] || []) { if (!seen.has(d.url)) { seen.add(d.url); cands.push(d); } }
+    for (const url of listed) {
+      if (seen.has(url) || cands.length >= 6) continue;
+      seen.add(url);
+      cands.push({ source: "Direct", url });
     }
+    return Promise.all(cands.map(async (d) => {
+      const start = Date.now();
+      const ok = await manifestLoads(d.url, { timeoutMs: 3500 });
+      return { kind: "hls", source: d.source, url: d.url, expires: null, ok, ms: ok ? Date.now() - start : null };
+    }));
+  })();
+  const daddyP = (async () => {
+    const found = await daddyEmbed(key).catch(() => null);
+    if (!found) return null;
+    const ms = await pageLoads(found.url, 3500, found.origin + "/");
+    return { kind: "embed", source: "DaddyLive", url: found.url, expires: null, ok: ms !== null, ms };
+  })();
+  const backups = BACKUPS[key] || [];
+  const checkedP = Promise.all(backups.map(async (b) => {
+    const ms = await pageLoads(b.url, 5000);
+    return { kind: "embed", source: b.source, url: b.url, expires: null, ok: ms !== null, ms, last: Boolean(b.last), first: Boolean(b.first) };
+  }));
+  const restP = Promise.all([directP, daddyP, checkedP])
+    .then(([direct, daddy, checked]) => ({ kind: "rest", direct, daddy, checked }));
+  const sendSources = (sources) => {
+    if (!sources.length)
+      return res.status(200).json({ url: null, expires: null, kind: null, source: null, sources: [] });
     const first = sources[0];
     return res.status(200).json({
-      url: first.url,
-      expires: first.expires || null,
-      kind: first.kind,
-      source: first.source,
-      sources,
+      url: first.url, expires: first.expires || null,
+      kind: first.kind, source: first.source, sources,
     });
   };
-  // Order: BINTV native first when it works, then working direct
-  // native streams fastest first, then working embeds fastest
-  // first, then the ones whose pages did not answer, in their
-  // original order.
-  const orderSources = (bintv, direct, checked) => {
+  // Order: native, verified direct (fastest first), DaddyLive
+  // embed, player-page embed, verified backups (playable before
+  // known-dead-behind-a-page), then unverified fallbacks — only
+  // behind something that answered.
+  const orderSources = (native, direct, daddy, checked, playerEmbed) => {
     const directOk = direct.filter((s) => s.ok).sort((a, b) => a.ms - b.ms);
-    // Verified embeds, fastest first — except 104game and
-    // TVNow247, which go last among them: their pages load fast but
-    // their streams are dead (104game's upstream, trendplace.top,
-    // shows "STREAM IS OFFLINE" — DAZN LaLiga 5x, ESPN2; TVNow247's
-    // beIN players load black at 00:00 and never start even after
-    // pressing Play — MENA 2 and MENA 4, 2026-11-11). The fastest
-    // source that actually plays should run first, not the fastest
-    // page that opens on a dead screen.
-    // Entries marked first:true (Eurosport CDNLiveTV, 6 Dec 2026)
-    // must stay ahead of a faster-loading but busy Matchora page:
-    // page-load speed is not playback, so declared order wins.
     const verified = checked.filter((s) => s.ok).sort((a, b) => (b.first - a.first) || (a.ms - b.ms));
-    // Entries marked last:true in BACKUPS are known-dead streams
-    // behind a loading player page (e.g. Matchora beIN Sports,
-    // 6 Dec 2026): page speed must not promote them, so they go
-    // after every other verified embed, kept only as a fallback.
     const verifiedPlayable = verified.filter((s) => s.source !== "104game" && s.source !== "Matchora" && s.source !== "StreamTP" && !s.last);
     const verified104 = verified.filter((s) => (s.source === "104game" || s.source === "Matchora" || s.source === "StreamTP") && !s.last);
     const verifiedLast = verified.filter((s) => s.last);
     const unverified = checked.filter((s) => !s.ok);
-    // Unverified embeds are only offered as extra fallbacks behind
-    // a source that answered. When nothing answered, return empty
-    // (site shows OFFLINE) instead of handing the browser a dead
-    // embed page — that is how the matchora.to DNS-error page
-    // reached the user on 6 Dec 2026.
-    const hasWorking = Boolean(bintv) || directOk.length > 0 || verified.length > 0;
+    const daddyOk = daddy && daddy.ok ? [{ kind: "embed", source: daddy.source, url: daddy.url, expires: null, ok: true }] : [];
+    const playerOk = playerEmbed ? [{ kind: "embed", source: "BINTV", url: playerEmbed, expires: null, ok: true }] : [];
+    const hasWorking = Boolean(native) || directOk.length > 0 || daddyOk.length > 0 || verified.length > 0;
     const rest = [
-      ...(bintv ? [bintv] : []),
+      ...(native ? [native] : []),
       ...directOk.map(({ ms, ...s }) => s),
+      ...daddyOk,
+      ...playerOk,
       ...verifiedPlayable.map(({ ms, last, first, ...s }) => s),
       ...verified104.map(({ ms, last, first, ...s }) => s),
       ...verifiedLast.map(({ ms, last, first, ...s }) => s),
       ...(hasWorking ? unverified.map(({ ms, last, first, ...s }) => s) : []),
+      ...(hasWorking && daddy && !daddy.ok
+        ? [{ kind: "embed", source: daddy.source, url: daddy.url, expires: null, ok: false }] : []),
     ];
-    // A direct stream whose manifest failed the server check is
-    // still worth one native try when it is the ONLY thing a
-    // channel has — the browser's network may reach it even when
-    // the server's cannot. Otherwise it stays hidden, so it never
-    // delays the working sources.
-    if (!rest.length) {
-      rest.push(...direct.filter((s) => !s.ok).map(({ ms, ...s }) => s));
-    }
-    return rest;
+    if (!rest.length) rest.push(...direct.filter((s) => !s.ok).map(({ ms, ...s }) => s));
+    // Dedupe by URL, keep first (best-ranked) copy.
+    const seen = new Set();
+    return rest.filter((s) => (seen.has(s.url) ? false : (seen.add(s.url), true)));
   };
-  // Track settlement so a native success can include backups
-  // that already finished without waiting for the slow ones.
-  let restSettled = null;
+  let restSettled = null, nativeSettled = null;
   restP.then((r) => { restSettled = r; });
+  nativeP.then((n) => { nativeSettled = n; });
   const deadlineP = new Promise((resolve) => {
-    const t = setTimeout(
-      () => resolve({ kind: "deadline" }),
-      Math.max(0, NATIVE_DEADLINE_MS - (Date.now() - handlerStart))
-    );
-    if (t.unref) t.unref(); // never hold the function open for it
+    const t = setTimeout(() => resolve({ kind: "deadline" }),
+      Math.max(0, 9500 - (Date.now() - handlerStart)));
+    if (t.unref) t.unref();
   });
   const first = await Promise.race([
-    bintvP.then((b) => ({ kind: "bintv", bintv: b })),
+    nativeP.then((n) => ({ kind: "native", ...n })),
     restP,
     deadlineP,
   ]);
-  if (first.kind === "bintv" && first.bintv) {
-    // Native won. Append backups only if their checks already
-    // finished — never delay native playback for them.
-    if (restSettled) {
-      return sendSources(orderSources(first.bintv, restSettled.direct, restSettled.checked));
-    }
-    return sendSources([first.bintv]);
+  if (first.kind === "native" && first.native) {
+    if (restSettled)
+      return sendSources(orderSources(first.native, restSettled.direct, restSettled.daddy, restSettled.checked, first.playerEmbed));
+    return sendSources(orderSources(first.native, [], null, [], first.playerEmbed));
   }
   if (first.kind === "rest" && first.direct.some((d) => d.ok)) {
-    // A working direct native stream is already in hand; do not
-    // hold it hostage to the slower BINTV chain.
-    return sendSources(orderSources(null, first.direct, first.checked));
+    // Verified direct native in hand; do not hold it for native.
+    const pe = nativeSettled ? nativeSettled.playerEmbed : null;
+    return sendSources(orderSources(null, first.direct, first.daddy, first.checked, pe));
   }
-  if (first.kind === "bintv" && !first.bintv) {
-    // BINTV finished first but failed: embeds are all there is.
-    const { direct, checked } = await restP;
-    return sendSources(orderSources(null, direct, checked));
+  if (first.kind === "native" && !first.native) {
+    const { direct, daddy, checked } = await Promise.race([restP, deadlineP.then(() => restSettled || { direct: [], daddy: null, checked: [] })]);
+    return sendSources(orderSources(null, direct, daddy, checked, first.playerEmbed));
   }
-  // Embeds-only (or empty) rest finished first, or the deadline
-  // hit while checks were still running: wait for BINTV to
-  // settle, but no longer than the native deadline.
+  // Embeds-only rest first, or deadline: give native its capped
+  // window, then answer with the best of everything settled.
   const waited = await Promise.race([
-    bintvP.then((b) => ({ kind: "bintv", bintv: b })),
+    nativeP.then((n) => ({ kind: "native", ...n })),
     deadlineP,
   ]);
-  const { direct, checked } = await restP;
-  if (waited.kind === "bintv" && waited.bintv) {
-    return sendSources(orderSources(waited.bintv, direct, checked));
-  }
-  return sendSources(orderSources(null, direct, checked));
+  const rest = restSettled || await Promise.race([restP, deadlineP.then(() => ({ direct: [], daddy: null, checked: [] }))]);
+  const nat = waited.kind === "native" ? waited : (nativeSettled || { native: null, playerEmbed: null });
+  return sendSources(orderSources(nat.native, rest.direct, rest.daddy, rest.checked, nat.playerEmbed));
 }

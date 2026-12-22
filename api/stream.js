@@ -182,7 +182,10 @@ export default async function handler(req, res) {
       const t = new URL(String(req.query.pmwrap));
       if (t.protocol==="https:" && !t.username && !t.password && !t.port &&
           ((t.hostname==="matchora.st" && t.pathname.startsWith("/embed/channel/")) ||
-           (t.hostname==="cdnlivetv.tv" && t.pathname.startsWith("/api/v1/channels/player")))) target = t.href;
+           (t.hostname==="cdnlivetv.tv" && t.pathname.startsWith("/api/v1/channels/player")) ||
+           // DaddyLive channel embeds (domain rotates, path shape
+           // is stable): same sandbox-detection/ad treatment.
+           /^\/stream\/stream-\d+\.php$/.test(t.pathname))) target = t.href;
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad pmwrap param" });
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
