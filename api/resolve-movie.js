@@ -1204,7 +1204,13 @@ async function loklokPlay(title, year) {
 // The index now covers the WHOLE modlist network (12 Nov 2026 —
 // the user asked for all sites, not just MoviesMod):
 //   mm  = moviesmod.fi (Hollywood)     — ~21,705 entries
-//   ml  = moviesleech.help (Bollywood)— ~3,235 entries
+//   ml  = moviesleech.baby (Bollywood)— ~3,235 entries
+//         (.help 403-challenges server fetches; .baby is the
+//         same site/slugs and answers 200 server-side, verified
+//         23 Dec 2026 — Dangal/Jawan/Pathaan/3 Idiots pages load
+//         with their leechpro.blog quality archives, and the
+//         existing archive -> sid -> DriveSeed chain resolves
+//         them from Azure. No challenge is bypassed.)
 //   uhd = uhdmovies.ceo (4K/UHD)    — ~5,461 entries
 //   af  = animeflix.my (anime)         — ~759 entries
 // (gamesleech / softwareleech are games + software, not movies.)
@@ -1213,7 +1219,7 @@ async function loklokPlay(title, year) {
 // Entry: {s: slug, site: mm|ml|uhd|af, p: poster URL}.
 const MODLIST_SITES = {
   mm: { base: "https://moviesmod.fi", name: "MoviesMod" },
-  ml: { base: "https://moviesleech.help", name: "MoviesLeech" },
+  ml: { base: "https://moviesleech.baby", name: "MoviesLeech" },
   uhd: { base: "https://uhdmovies.ceo", name: "UHDMovies" },
   af: { base: "https://animeflix.my", name: "AnimeFlix" },
 };
@@ -1226,7 +1232,7 @@ const MOVIESMOD_BASE = "https://moviesmod.fi";
 // other network sites keep their own bases.
 const MODLIST_PAGE_BASES = {
   mm: "https://moviesmod.free",
-  ml: "https://moviesleech.help",
+  ml: "https://moviesleech.baby",
   uhd: "https://uhdmovies.ceo",
   af: "https://animeflix.my",
 };
@@ -1997,7 +2003,10 @@ async function moviesModArchives(title, year, siteCode, slug) {
       )].map((m) => `${m[1]}|${m[2]}`)
     ),
   ].filter((link) => !link.startsWith("episodes."));
-  for (const link of blogLinks) {
+  // Fetch archives in parallel (order preserved): a Hindi page
+  // lists up to 8 quality archives and sequential fetches made
+  // dlall take ~40s (23 Dec 2026).
+  const fetchedArchives = await Promise.all(blogLinks.map(async (link) => {
     const [blogBase, archiveId] = link.split("|");
     try {
       const r = await fetchWithTimeout(
@@ -2005,7 +2014,7 @@ async function moviesModArchives(title, year, siteCode, slug) {
         { "User-Agent": UA },
         12000
       );
-      if (!r.ok) continue;
+      if (!r.ok) return null;
       const modHtml = await r.text();
       // The page has two <title> tags: the blog name and the post
       // title ("... 720p – ..."). Use the one that names a quality.
@@ -2022,17 +2031,18 @@ async function moviesModArchives(title, year, siteCode, slug) {
           )
         ),
       ];
-      if (!sids.length) continue;
-      archives.push({
+      if (!sids.length) return null;
+      return {
         archiveId,
         blogBase,
         quality: qInTitle ? `${qInTitle[1]}p` : "",
         sids,
-      });
+      };
     } catch {
-      continue;
+      return null;
     }
-  }
+  }));
+  archives.push(...fetchedArchives.filter(Boolean));
   // (b) Direct thenaukriadda sids on the movie page itself
   // (uhdmovies). These are servers for the page's quality set;
   // the quality is read from the file name after resolving.
@@ -2193,20 +2203,33 @@ async function moviesModAllQualities(title, year, siteCode, slug) {
   const found = await moviesModArchives(title, year, siteCode, slug);
   if (!found) return [];
   const { pageUrl, archives } = found;
-  // Dedupe blog archives by quality (a title can list the same
-  // quality twice) and sort highest first.
+  // Group blog archives by quality (a title can list the same
+  // quality twice — e.g. Hindi + Multi-Audio + UHD variants;
+  // page order keeps the plain Hindi one first) and sort
+  // highest first. If the first archive for a quality is dead,
+  // try its alternates instead of dropping the quality
+  // (Jawan 480p, 23 Dec 2026).
   const byQuality = new Map();
   for (const arch of archives) {
     if (!arch.archiveId) continue; // direct sids handled below
     const key = arch.quality || "unknown";
-    if (!byQuality.has(key)) byQuality.set(key, arch);
+    if (!byQuality.has(key)) byQuality.set(key, []);
+    byQuality.get(key).push(arch);
   }
-  const unique = [...byQuality.values()].sort(
-    (a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0)
+  const groups = [...byQuality.values()].sort(
+    (a, b) =>
+      (parseInt(b[0].quality, 10) || 0) - (parseInt(a[0].quality, 10) || 0)
   );
   const results = (
     await Promise.all(
-      unique.map((arch) => resolveMoviesModArchive(arch, pageUrl))
+      groups.map(async (group) => {
+        for (const arch of group) {
+          const file = await resolveMoviesModArchive(arch, pageUrl)
+            .catch(() => null);
+          if (file) return file;
+        }
+        return null;
+      })
     )
   ).filter(Boolean);
   // Direct sids (uhdmovies): resolve up to 8 servers in parallel
