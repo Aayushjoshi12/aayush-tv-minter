@@ -697,6 +697,10 @@ const APNE_HOSTS = [
   // apnetv (titles reworded), same hex-guid URLs, same MegaPlays
   // player, no gate. Failover vs domain death only.
   "https://desitv.com.in",
+  // Fresh skins health-checked 25 Dec 2026: same MegaPlays player,
+  // 24 Dec episodes, no gate. Failover vs domain death.
+  "https://gogoserial.cc",
+  "https://yodesitv.org.in",
 ];
 async function megaPlaysResolve(slug, part, referer, definitiveNoRt) {
   const embedUrl =
