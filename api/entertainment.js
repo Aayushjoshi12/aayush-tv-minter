@@ -1369,7 +1369,7 @@ async function globalSearch(q){
     const key=showSlug+"|"+dateSlug;
     if(eps.has(key)){ if(it.poster&&!eps.get(key).poster)eps.get(key).poster=it.poster; continue; }
     eps.set(key,{show:p.show,channel:"Other",date:day+" "+monName+" "+year,episode:p.episode||it.episode||null,
-      guid:"s"+Buffer.from(key).toString("hex").slice(0,15),
+      guid:"s"+require("crypto").createHash("sha1").update(key).digest("hex").slice(0,16),
       link:it.link&&/desitashan/.test(it.link)?it.link:"https://www.desitashan.su/"+showSlug+"-"+dateSlug+"-full-episode-other/",
       poster:it.poster||"",pubDate:it.date||""});
   }
