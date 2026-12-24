@@ -516,63 +516,101 @@ async function probeManifestDead(url) {
    Nothing verified -> best 3 unverified kept (honest fallback,
    geo/datacentre blocks can differ from the browser). */
 async function probeManifestPlayable(url, extras) {
+  /* Browser-condition probe (24 Dec India S3/S4 MPD passed old
+     probe, failed in Chrome): fetch exactly as Shaka/hls.js on
+     balenshah.tech would — Origin + site Referer (browser cannot
+     send the feed's referer/UA hints), require CORS readable
+     (ACAO * or our origin) on manifest AND segments, validate
+     every AdaptationSet's init+media segment, and for encrypted
+     MPD check ClearKey kid/key format, default_KID, and the KID
+     bytes inside the init segment (tenc). Anything unprovable
+     is soft/dead, never "good" — only verified servers show
+     when a verified one exists. */
   const t0 = Date.now();
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 3500);
+  const t = setTimeout(() => ctrl.abort(), 4500);
+  const BH = { "User-Agent": UA, Origin: "https://balenshah.tech", Referer: "https://balenshah.tech/" };
+  const corsOk = (r) => {
+    const a = String(r.headers.get("access-control-allow-origin") || "").trim();
+    return a === "*" || a === "https://balenshah.tech" || a === "https://aayushlife.live";
+  };
+  const segBytes = async (u) => {
+    const sr = await fetch(u, { headers: { ...BH, Range: "bytes=0-16383" }, signal: ctrl.signal }).catch(() => null);
+    if (!sr || !(sr.ok || sr.status === 206)) return null;
+    if (!corsOk(sr)) return null; // browser fetch would block it
+    const buf = Buffer.from(await sr.arrayBuffer().catch(() => new ArrayBuffer(0)));
+    return buf.length >= 16 ? buf : null;
+  };
   try {
-    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    const r = await fetch(url, { headers: BH, signal: ctrl.signal });
     if (!r.ok) return { v: (r.status === 401 || r.status === 403) ? "soft" : "dead", ms: Date.now() - t0 };
-    const body = (await r.text().catch(() => "")).slice(0, 200000);
+    if (!corsOk(r)) return { v: "dead", ms: Date.now() - t0 };
+    const body = (await r.text().catch(() => "")).slice(0, 400000);
     if (/\.mpd(\?|#|$)/i.test(url)) {
       if (!/<MPD[\s>]/.test(body)) return { v: "dead", ms: Date.now() - t0 };
-      // Encrypted MPD: key must exist, be 16-byte hex, and its
-      // kid must match the MPD default_KID (24 Dec India S5/6:
-      // valid MPD + wrong key = dash.js key failure in browser).
       const kids = [...body.matchAll(/default_KID="([^"]+)"/gi)].map((m) => m[1].replace(/-/g, "").toLowerCase());
-      if (kids.length) {
-        const kid = String((extras && extras.k) || "").replace(/-/g, "").toLowerCase();
-        const key = String((extras && extras.s) || "");
-        if (!kid || !kids.includes(kid) || !/^[0-9a-f]{32}$/i.test(key))
+      const kid = String((extras && extras.k) || "").replace(/-/g, "").toLowerCase();
+      const key = String((extras && extras.s) || "").toLowerCase();
+      const encrypted = kids.length > 0 || /urn:mpeg:dash:mp4protection|urn:uuid:e2719d58|ContentProtection/i.test(body);
+      if (encrypted && (!/^[0-9a-f]{32}$/.test(kid) || !/^[0-9a-f]{32}$/.test(key) || (kids.length && !kids.includes(kid))))
+        return { v: "dead", ms: Date.now() - t0 };
+      const base = (body.match(/<BaseURL>([^<]+)<\/BaseURL>/i) || [])[1];
+      const resolve = (u) => new URL(u, base ? new URL(base.trim(), url).href : url).href;
+      // Every AdaptationSet (video+audio): init + latest media.
+      const sets = [...body.matchAll(/<AdaptationSet\b[^>]*>([\s\S]*?)<\/AdaptationSet>/gi)].map((m) => m[1]);
+      const blocks = sets.length ? sets.slice(0, 4) : [body];
+      let checked = 0;
+      for (const blk of blocks) {
+        const tplM = blk.match(/<SegmentTemplate\b([^>]*)>/i) || body.match(/<SegmentTemplate\b([^>]*)>/i);
+        if (!tplM) continue;
+        const attrs = tplM[1];
+        const media = (attrs.match(/media="([^"]+)"/i) || [])[1];
+        const init = (attrs.match(/initialization="([^"]+)"/i) || [])[1];
+        if (!media || !init || /\$Time\$/.test(media)) return { v: "soft", ms: Date.now() - t0 };
+        const startN = parseInt((attrs.match(/startNumber="(\d+)"/i) || [])[1] || "1", 10);
+        const rep = (blk.match(/<Representation id="([^"]+)"/i) || [])[1] || "1";
+        const bw = (blk.match(/bandwidth="(\d+)"/i) || [])[1] || "1";
+        let lastN = startN;
+        for (const m of blk.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
+        const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(lastN)).replace(/\$Bandwidth\$/g, bw).replace(/\$\$/g, "$");
+        const initBuf = await segBytes(resolve(fill(init)));
+        if (!initBuf || !/ftyp|moov|styp/.test(initBuf.toString("latin1", 0, 64)))
           return { v: "dead", ms: Date.now() - t0 };
+        if (encrypted) {
+          // Init must carry our KID (tenc) — wrong/absent KID =
+          // Shaka key failure however valid the MPD looks.
+          const kidBytes = Buffer.from(kid, "hex");
+          if (!initBuf.includes(kidBytes) && /tenc|sinf|schi/.test(initBuf.toString("latin1")))
+            return { v: "dead", ms: Date.now() - t0 };
+          if (!/tenc|sinf|encv|enca/.test(initBuf.toString("latin1")) && kids.length)
+            return { v: "soft", ms: Date.now() - t0 };
+        }
+        const mediaBuf = await segBytes(resolve(fill(media)));
+        if (!mediaBuf || !/moof|styp|ftyp|sidx/.test(mediaBuf.toString("latin1", 0, 64)))
+          return { v: "dead", ms: Date.now() - t0 };
+        checked++;
       }
-      // Segment probe: init + latest media segment must answer.
-      const tpl = body.match(/<SegmentTemplate[^>]*media="([^"]+)"[^>]*>/i);
-      const init = body.match(/initialization="([^"]+)"/i);
-      const startN = parseInt((body.match(/startNumber="(\d+)"/i) || [])[1] || "1", 10);
-      const rep = (body.match(/<Representation id="([^"]+)"/i) || [])[1] || "1";
-      let lastN = startN;
-      for (const m of body.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
-      const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(lastN)).replace(/\$Bandwidth\$/g, "1");
-      for (const u of [init && init[1], tpl && tpl[1]].filter(Boolean)) {
-        if (/\$Time\$/.test(u)) continue;
-        const sr = await fetch(new URL(fill(u), url).href, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/", Range: "bytes=0-1023" }, signal: ctrl.signal }).catch(() => null);
-        try { if (sr && sr.body) sr.body.cancel(); } catch {}
-        if (!sr || !(sr.ok || sr.status === 206)) return { v: sr && (sr.status === 404 || sr.status === 410 || sr.status === 403) ? "dead" : "soft", ms: Date.now() - t0 };
-      }
-      return { v: "good", ms: Date.now() - t0 };
+      return { v: checked ? "good" : "soft", ms: Date.now() - t0 };
     }
     if (!body.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
     if (/#EXT-X-ENDLIST/.test(body)) {
       const dur = [...body.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
       if (dur < 180) return { v: "dead", ms: Date.now() - t0 };
     }
-    // Variant playlist -> fetch media playlist first.
     let mediaUrl = url, mediaBody = body;
     if (/#EXT-X-STREAM-INF/.test(body)) {
       const variant = body.split(/\r?\n/).find((l) => l && !l.startsWith("#"));
       if (!variant) return { v: "dead", ms: Date.now() - t0 };
       mediaUrl = new URL(variant.trim(), url).href;
-      const mr = await fetch(mediaUrl, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal }).catch(() => null);
-      if (!mr || !mr.ok) return { v: "dead", ms: Date.now() - t0 };
+      const mr = await fetch(mediaUrl, { headers: BH, signal: ctrl.signal }).catch(() => null);
+      if (!mr || !mr.ok || !corsOk(mr)) return { v: "dead", ms: Date.now() - t0 };
       mediaBody = (await mr.text().catch(() => "")).slice(0, 200000);
       if (!mediaBody.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
     }
     const segs = mediaBody.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
     if (!segs.length) return { v: "dead", ms: Date.now() - t0 };
-    const segUrl = new URL(segs[segs.length - 1].trim(), mediaUrl).href;
-    const sr = await fetch(segUrl, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/", Range: "bytes=0-1023" }, signal: ctrl.signal }).catch(() => null);
-    try { if (sr && sr.body) sr.body.cancel(); } catch {}
-    return { v: sr && (sr.ok || sr.status === 206) ? "good" : sr && (sr.status === 404 || sr.status === 410) ? "dead" : "soft", ms: Date.now() - t0 };
+    const segBuf = await segBytes(new URL(segs[segs.length - 1].trim(), mediaUrl).href);
+    return { v: segBuf ? "good" : "dead", ms: Date.now() - t0 };
   } catch { return { v: "soft", ms: Date.now() - t0 }; }
   finally { clearTimeout(t); }
 }
