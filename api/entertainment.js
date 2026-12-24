@@ -1100,7 +1100,20 @@ async function resolveFallbacksRace(epUrl, part) {
     ),
   ];
   try {
-    const winner = await Promise.any(attempts);
+    let winner = await Promise.any(attempts);
+    if (winner.embed) {
+      // Ad-embed grace (24 Dec 2026, Aayush: "server 3 has ads"):
+      // an embed must not win first play while a clean direct source
+      // is still resolving. Wait briefly for a non-embed result;
+      // embed stays only when nothing direct arrives.
+      const direct = await Promise.race([
+        Promise.any(attempts.map((a) => a.then((r) => {
+          if (r && !r.embed) return r; throw new Error("embed");
+        }))).catch(() => null),
+        new Promise((res) => setTimeout(() => res(null), 2500)),
+      ]);
+      if (direct) winner = direct;
+    }
     const qn = parseInt(winner.quality, 10) || (winner.embed ? 720 : 0);
     if (qn && qn <= 360) {
       // Quality grace: a fast 360p must not beat a 720p arriving
@@ -1199,8 +1212,22 @@ async function listServers(epUrl, part) {
     if (!!x.embed !== !!y.embed) return x.embed ? 1 : -1; // native before embed
     return (qn(y) - qn(x)) || (x.ms - y.ms);
   });
-  const allParts = [...new Set(servers.flatMap((x) => x.parts || [1]))].sort((a, b) => a - b);
-  return { servers: servers.map(({ms, ...rest}) => rest), winner, parts: allParts };
+  // Ad embeds hidden when clean direct servers exist (24 Dec 2026):
+  // embed players carry ad overlays, so they are not offered as a
+  // Server button at all when a direct source covers the same
+  // parts. An embed is kept only as sole source, or when it covers
+  // parts no direct source has (multi-part safety).
+  let offered = servers;
+  const directServers = servers.filter((x) => !x.embed);
+  if (directServers.length) {
+    const directParts = new Set(directServers.flatMap((x) => x.parts || [1]));
+    offered = servers.filter((x) => !x.embed ||
+      (x.parts || [1]).some((pp) => !directParts.has(pp)));
+  }
+  const allParts = [...new Set(offered.flatMap((x) => x.parts || [1]))].sort((a, b) => a - b);
+  return { servers: offered.map(({ms, ...rest}) => rest),
+           winner: offered.some((x) => x.code === winner) ? winner : (offered[0] && offered[0].code) || null,
+           parts: allParts };
 }
 async function checkPlayable(epUrl) {
   epUrl = normalizeEpUrl(epUrl);
