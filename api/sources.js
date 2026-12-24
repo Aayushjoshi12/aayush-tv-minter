@@ -350,7 +350,7 @@ const EMBED_HOSTS = [
 ];
 // Dead embed page signatures (6 Dec 2026 tap-test + probe):
 // refusal text, expired/parked-domain landers, CF blocked page.
-const DEAD_PAGE_RE = /not allowed to stream|contact admin|domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
+const DEAD_PAGE_RE = /not allowed to stream|contact admin|verify (you are|you're) (a )?human|human verification|complete (the )?(quick )?verification|checking your browser|just a moment\.\.\.|attention required|sandbox (mode )?(detected|not allowed)|remove sandboxing|disable sandbox|ad ?block(er)? detected|please disable your ad/i; const _DEAD2 = /domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
 // Demembed channels proven dead client-side in the user's Chrome
 // (6 Dec 2026 tap-test: "Not allowed to stream. Contact admin."
 // on Fenerbahce id=1010, Erzurumspor id=63, Bacau id=400).
@@ -399,7 +399,7 @@ function isDeadPage(status, body, finalUrl, rootProbe) {
   // text probe above can never see it. Null sources = dead.
   const zt = text.match(/ZT_SOURCES\s*=\s*(\[[^\]]*\])/);
   if (zt && !/"url"\s*:\s*"https?:/.test(zt[1])) return true;
-  return DEAD_PAGE_RE.test(text);
+  return DEAD_PAGE_RE.test(text) || _DEAD2.test(text);
 }
 const HOST_HEALTH_TTL_MS = 5 * 60 * 1000;
 const HOST_PROBE_MS = 2500;
@@ -504,25 +504,98 @@ async function probeManifestDead(url) {
     return dur < 180 ? "dead" : false;
   } catch { return false; } finally { clearTimeout(t); }
 }
-async function dropDeadEmbedUrls(sources) {
-  const checks = await Promise.all(sources.map(async (s) => {
-    if ((s.kind === "iframe" || s.kind === "fly") && /^https?:\/\//i.test(String(s.ref || ""))) {
-      return (await probeEmbedUrl(String(s.ref))) ? null : s;
+/* Verified-playable pruning (24 Dec, India v Sri Lanka: 12
+   servers listed, only 1-3 played; 4 homepage iframe, 5/6 MPD
+   fail, 7 wrong content, 8/9 refused, 10/11 human-verify,
+   12 sandbox-detected). Every candidate is probed in parallel:
+   direct manifests must fetch + first segment answer; embeds
+   must be frameable, carry a player, and show no verify/
+   sandbox/homepage/wrong-match signature. Verified servers
+   sort first (native before embed, faster first), unverified
+   are dropped when any verified exists, list capped at 6.
+   Nothing verified -> best 3 unverified kept (honest fallback,
+   geo/datacentre blocks can differ from the browser). */
+async function probeManifestPlayable(url) {
+  const t0 = Date.now();
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    if (!r.ok) return { v: (r.status === 401 || r.status === 403) ? "soft" : "dead", ms: Date.now() - t0 };
+    const body = (await r.text().catch(() => "")).slice(0, 200000);
+    if (/\.mpd(\?|#|$)/i.test(url)) {
+      if (!/<MPD[\s>]/.test(body)) return { v: "dead", ms: Date.now() - t0 };
+      // Valid MPD served = playable candidate (encrypted/template
+      // MPDs cannot segment-probe without keys; failing MPDs
+      // 403/404 or serve non-MPD, caught above).
+      return { v: "good", ms: Date.now() - t0 };
     }
-    if ((s.kind === "bintv" || s.kind === "hls") && /\.(m3u8|mpd)(\?|#|$)/i.test(String(s.ref || ""))) {
-      const verdict = await probeManifestDead(String(s.ref).split("#")[0]);
-      if (verdict === "dead" || verdict === true) return null;
-      if (verdict === "soft") return { ...s, _softDead: true };
-      return s;
+    if (!body.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
+    if (/#EXT-X-ENDLIST/.test(body)) {
+      const dur = [...body.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
+      if (dur < 180) return { v: "dead", ms: Date.now() - t0 };
     }
-    return s;
+    // Variant playlist -> fetch media playlist first.
+    let mediaUrl = url, mediaBody = body;
+    if (/#EXT-X-STREAM-INF/.test(body)) {
+      const variant = body.split(/\r?\n/).find((l) => l && !l.startsWith("#"));
+      if (!variant) return { v: "dead", ms: Date.now() - t0 };
+      mediaUrl = new URL(variant.trim(), url).href;
+      const mr = await fetch(mediaUrl, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal }).catch(() => null);
+      if (!mr || !mr.ok) return { v: "dead", ms: Date.now() - t0 };
+      mediaBody = (await mr.text().catch(() => "")).slice(0, 200000);
+      if (!mediaBody.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
+    }
+    const segs = mediaBody.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
+    if (!segs.length) return { v: "dead", ms: Date.now() - t0 };
+    const segUrl = new URL(segs[segs.length - 1].trim(), mediaUrl).href;
+    const sr = await fetch(segUrl, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/", Range: "bytes=0-1023" }, signal: ctrl.signal }).catch(() => null);
+    try { if (sr && sr.body) sr.body.cancel(); } catch {}
+    return { v: sr && (sr.ok || sr.status === 206) ? "good" : sr && (sr.status === 404 || sr.status === 410) ? "dead" : "soft", ms: Date.now() - t0 };
+  } catch { return { v: "soft", ms: Date.now() - t0 }; }
+  finally { clearTimeout(t); }
+}
+async function probeEmbedPlayable(url, home, away) {
+  const t0 = Date.now();
+  if (await probeEmbedUrl(url)) return { v: "dead", ms: Date.now() - t0 };
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    const body = (await r.text().catch(() => "")).slice(0, 300000);
+    const finalPath = (() => { try { return new URL(r.url).pathname; } catch { return ""; } })();
+    const reqPath = (() => { try { return new URL(url).pathname; } catch { return ""; } })();
+    // Homepage redirect: asked for a player page, landed on "/".
+    if ((finalPath === "/" || finalPath === "") && reqPath && reqPath !== "/") return { v: "dead", ms: Date.now() - t0 };
+    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body)) return { v: "dead", ms: Date.now() - t0 };
+    // Wrong match: page title names a fixture with neither team.
+    const title = (body.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || "";
+    if (/\bvs\.?\b/i.test(title) && home && away) {
+      const words = (x) => String(x).toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2);
+      const tw = title.toLowerCase();
+      if (!words(home).some((w) => tw.includes(w)) && !words(away).some((w) => tw.includes(w)))
+        return { v: "dead", ms: Date.now() - t0 };
+    }
+    const hasPlayer = /<video|jwplayer|clappr|videojs|plyr|hls\.js|\.m3u8|player|embed/i.test(body);
+    return { v: hasPlayer ? "good" : "soft", ms: Date.now() - t0 };
+  } catch { return { v: "soft", ms: Date.now() - t0 }; }
+  finally { clearTimeout(t); }
+}
+async function dropDeadEmbedUrls(sources, home, away) {
+  const scored = await Promise.all(sources.map(async (s, i) => {
+    const ref = String(s.ref || "").split("#")[0];
+    let r = { v: "soft", ms: 9999 }; // non-URL kinds: unverifiable server-side
+    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) r = await probeManifestPlayable(ref);
+    else if (/^https?:\/\//i.test(ref)) r = await probeEmbedPlayable(ref, home, away);
+    else if (s.iframe && /^https?:\/\//i.test(String(s.iframe))) r = await probeEmbedPlayable(String(s.iframe), home, away);
+    const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
+    return { s, i, ...r, native };
   }));
-  const kept = checks.filter(Boolean);
-  const good = kept.filter((s) => !s._softDead);
-  const soft = kept.filter((s) => s._softDead).map(({ _softDead, ...s }) => s);
-  // Soft-dead servers never outrank a working one, and are
-  // dropped entirely when any good server remains.
-  return good.length ? good : soft;
+  const alive = scored.filter((x) => x.v !== "dead");
+  const good = alive.filter((x) => x.v === "good")
+    .sort((a, b) => (b.native - a.native) || (a.ms - b.ms) || (a.i - b.i));
+  if (good.length) return good.slice(0, 6).map((x) => x.s);
+  return alive.sort((a, b) => a.i - b.i).slice(0, 3).map((x) => x.s);
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -4346,7 +4419,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const startTsList = hits
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
-    let singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered))), deadHosts))));
+    let singleSources = stripInternal(hideAdServer(dropSameFeedEmbed(dropDeadHosts(await dropDeadEmbedUrls(dropChannelFeeds(dedupeSources(ordered)), home, away), deadHosts))));
     const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
