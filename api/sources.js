@@ -463,6 +463,15 @@ async function probeEmbedUrl(url) {
     });
     const body = await r.text().catch(() => "");
     dead = isDeadPage(r.status, body, r.url);
+    /* Broken-iframe-icon fix (24 Dec, Al-Nasr Server 2 HD):
+       X-Frame-Options DENY/SAMEORIGIN or CSP frame-ancestors
+       excluding this site = grey broken icon in the player,
+       however healthy the page is server-side. Dead for us. */
+    const xfo = String(r.headers.get("x-frame-options") || "").toLowerCase();
+    const csp = String(r.headers.get("content-security-policy") || "").toLowerCase();
+    if (/deny|sameorigin/.test(xfo)) dead = true;
+    const fa = csp.match(/frame-ancestors([^;]*)/);
+    if (fa && !/\*|balenshah\.tech|aayushlife\.live/.test(fa[1])) dead = true;
   } catch (e) {
     dead = isDnsDeadError(e);
   } finally {
@@ -471,15 +480,34 @@ async function probeEmbedUrl(url) {
   embedUrlHealth.set(url, { dead, at: Date.now() });
   return dead;
 }
+async function probeManifestDead(url) {
+  /* Dead live manifest (24 Dec): ENDLIST + seconds-long total
+     (Al-Nasr bintv: 17s, sequence 0) plays a clip then ends —
+     never a live server. Fail open on network errors. */
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
+  try {
+    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    if (!r.ok) return r.status === 404 || r.status === 410;
+    const body = await r.text().catch(() => "");
+    if (!body.startsWith("#EXTM3U")) return false;
+    if (!/#EXT-X-ENDLIST/.test(body)) return false;
+    const dur = [...body.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
+    return dur < 180;
+  } catch { return false; } finally { clearTimeout(t); }
+}
 async function dropDeadEmbedUrls(sources) {
   const checks = await Promise.all(sources.map(async (s) => {
     if ((s.kind === "iframe" || s.kind === "fly") && /^https?:\/\//i.test(String(s.ref || ""))) {
       return (await probeEmbedUrl(String(s.ref))) ? null : s;
     }
+    if ((s.kind === "bintv" || s.kind === "hls") && /\.m3u8(\?|$)/i.test(String(s.ref || ""))) {
+      return (await probeManifestDead(String(s.ref))) ? null : s;
+    }
     return s;
   }));
   const kept = checks.filter(Boolean);
-  return kept.length ? kept : sources.filter((s) => s.kind !== "iframe" && s.kind !== "fly");
+  return kept; // all dead = honest empty, never resurrect broken servers
 }
 async function probeEmbedHosts() {
   const now = Date.now();
