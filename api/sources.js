@@ -709,7 +709,16 @@ async function probeEmbedPlayable(url, home, away) {
     const reqPath = (() => { try { return new URL(url).pathname; } catch { return ""; } })();
     // Homepage redirect: asked for a player page, landed on "/".
     if ((finalPath === "/" || finalPath === "") && reqPath && reqPath !== "/") return { v: "dead", ms: Date.now() - t0 };
-    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /adex|captcha|turnstile|verify|unlock/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
+    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /adex|captcha|turnstile|verify|unlock|sandbox|not[-_ ]?allowed/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
+    const scriptUrls=[...body.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m=>{try{return new URL(m[1],r.url).href;}catch(e){return null;}}).filter(Boolean).slice(0,4);
+    for(const su of scriptUrls){
+      try{
+        const sr=await fetch(su,{headers:{"User-Agent":UA,Referer:r.url},signal:ctrl.signal});
+        const sb=(await sr.text().catch(()=>"")).slice(0,300000);
+        if(/sandbox[^<]{0,80}(not allowed|detected|remove|disable)|remove sandbox|not allowed[^<]{0,40}sandbox/i.test(sb))
+          return {v:"dead",ms:Date.now()-t0};
+      }catch(e){}
+    }
     // Wrong match: page title names a fixture with neither team.
     const title = ((body.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || "") + " " +
       ((body.match(/property="og:title"[^>]*content="([^"]+)"/i) || [])[1] || "");
@@ -750,6 +759,7 @@ function identityOk(src,home,away,sport){
  if(src._eh&&src._ea&&home&&away&&
    !((namesMatch(src._eh,home)&&namesMatch(src._ea,away))||
      (namesMatch(src._eh,away)&&namesMatch(src._ea,home)))) return false;
+ if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||'')) return false;
  if(src._keepChannel) return true;
  if(!isChannelFeed(src)) return true; // event-specific collector, pair above
  const prog=String(src._programme||'');
@@ -776,8 +786,20 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     // verified server exists, native first). Identity gate stays.
     const probe = (async () => {
     if(!identityOk(s,home,away,sport)) return {s,i,v:'dead',ms:0,native:false};
-    if(['tvapp','footybite','huri','dami'].includes(s.kind))
-      return {s,i,v:'good',ms:0,native:s.kind!=='huri'&&s.kind!=='dami'};
+    if(s.kind==='tvapp'||s.kind==='footybite'){
+      const api=s.kind==='tvapp'?TVAPP_API:FB_API;
+      const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
+      return {s,i,...r,native:true};
+    }
+    if(s.kind==='huri'||s.kind==='dami'){
+      let inner=null; try{inner=new URL(String(s.ref)).searchParams.get('url');}catch(e){}
+      if(inner&&/\.(m3u8|mpd)(\?|$)/i.test(inner)){
+        const r=await probeManifestPlayable(inner,null);
+        if(r.v==='good') return {s,i,...r,native:false};
+      }
+      const r=await probeEmbedPlayable(String(s.ref),home,away);
+      return {s,i,...r,native:false};
+    }
     const ref = String(s.ref || "").split("#")[0];
     let extras = null;
     const bm = String(s.ref || "").match(/#btv=([A-Za-z0-9_-]+)/);
@@ -2425,8 +2447,8 @@ async function collectTvapp(home, away, listMode) {
       out.push({
         home: teams.home,
         away: teams.away,
-        league: "",
-        sport: "",
+        league: String(m.tagLeague || ""),
+        sport: String(m.category || ""),
         startTs,
         status,
         src: { kind: "tvapp", ref: String(m.id), quality: "1080p" },
@@ -2477,8 +2499,8 @@ async function collectTvapp(home, away, listMode) {
     {
       home,
       away,
-      league: "",
-      sport: "",
+      league: String(data.tagLeague || ""),
+      sport: String(data.category || ""),
       startTs,
       status,
       src: { kind: "tvapp", ref: String(data.id), quality: "1080p" },
@@ -2722,7 +2744,7 @@ function fbEntry(home, away, startTs, status, id) {
     home,
     away,
     league: "",
-    sport: "",
+    sport: "football",
     startTs,
     status,
     src: { kind: "footybite", ref: String(id), quality: "720p" },
@@ -3201,7 +3223,7 @@ async function collectLivetv() {
       home: teams.home,
       away: teams.away,
       league: "",
-      sport: "",
+      sport: "football",
       startTs,
       status,
       // kind livetv: the direct .m3u8 is resolved at click time
@@ -3904,7 +3926,7 @@ function qualKey(name) {
   const key = String(name || "");
   let v = _qualCache.get(key);
   if (v === undefined) {
-    const qual = ["women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+    const qual = ["bk","basketball","women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
     v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
     if (_qualCache.size > 5000) _qualCache.clear();
     _qualCache.set(key, v);
@@ -3956,8 +3978,11 @@ function namesMatch(a, b) {
 // families that differ never merge/match; unknown/other/empty
 // stays compatible (upstreams mislabel sport often).
 function sportFamily(sport, league) {
-  const t = String(sport || "").toLowerCase();
-  if (!t || /^(other|others|sports?|unknown)$/.test(t.trim())) return "";
+  let t = String(sport || "").toLowerCase();
+  if (!t || /^(other|others|sports?|unknown)$/.test(t.trim()))
+    t = String(league || "").toLowerCase();
+  if (!t) return "";
+  if (/basket|euroleague|\bnba\b|\bwnba\b/.test(t)) return "basketball";
   if (/american[- ]football|\bnfl\b|ncaa football/.test(t)) return "american-football";
   if (/basket/.test(t)) return "basketball";
   if (/soccer|football|futsal/.test(t)) return "football";
@@ -4229,7 +4254,7 @@ async function bintvTrimmedList() {
   for (const e of entries) {
     const k = [e.home, e.away, e.startTs, e.league].join("|");
     if (!byKey.has(k)) byKey.set(k,{e,srcs:[]});
-    byKey.get(k).srcs.push({...e.src,_eh:e.home,_ea:e.away,_esport:e.sport||''});
+    byKey.get(k).srcs.push({...e.src,_eh:e.home,_ea:e.away,_esport:e.sport||'',_eleague:e.league||''});
   }
   // Same verified-only prune as list/single: browser leg must
   // not re-add dead MPD / wrong-channel servers to the card.
@@ -4538,7 +4563,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
       m._rank.push(rankKey(e.src));
-      m._ids.push({h:e.home,a:e.away,sp:e.sport||''});
+      m._ids.push({h:e.home,a:e.away,sp:e.sport||'',lg:e.league||''});
     }
     // Same channel/ref claimed by 2+ live fixtures = programme
     // unproven for all of them (identity gate rejects _conflict).
@@ -4562,7 +4587,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           }
         }
         const order = m.sources
-          .map((s, i) => ({ s:{...s,_eh:m._ids[i].h,_ea:m._ids[i].a,_esport:m._ids[i].sp}, r: m._rank[i] }))
+          .map((s, i) => ({ s:{...s,_eh:m._ids[i].h,_ea:m._ids[i].a,_esport:m._ids[i].sp,_eleague:m._ids[i].lg||'',_cardLeague:m.league||''}, r: m._rank[i] }))
           .sort((a, b) => a.r - b.r)
           .map((x) => x.s);
         // Dead hosts are dropped BEFORE hideAdServer: if the
@@ -4665,7 +4690,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       }
     }
     const ordered = hits
-      .map((e) => ({ src: {...e.src,_eh:e.home||home,_ea:e.away||away,_esport:e.sport||''}, r: rankKey(e.src) }))
+      .map((e) => ({ src: {...e.src,_eh:e.home||home,_ea:e.away||away,_esport:e.sport||'',_eleague:e.league||''}, r: rankKey(e.src) }))
       .sort((a, b) => a.r - b.r)
       .map((x) => x.src);
     const startTsList = hits
