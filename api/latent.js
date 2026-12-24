@@ -12,6 +12,14 @@
 // The worker URL has rotated before (moivies -> uppcldirect, per the
 // fan site's /config.json), so both are tried in order.
 //
+// GET /api/latent?list=1
+//   -> { "ok": true, "count": N, "episodes": [{id, yt, title, season,
+//        dataId, thumb}, ...] }  live episode list from the archive,
+//        host-discovered (the archive host has moved before). The site
+//        merges this over its static cards: new episodes appear on
+//        their own, nothing is ever removed by a short/empty reply
+//        (guard below refuses lists under 35).
+//
 // GET /api/latent?id=<episode hex id>
 //   -> { "streams": [{ "type": "1080p", "url": "..." }, ...], "best": { "type": "1080p", "url": "..." } }
 // On failure: { "error": "..." } with 502.
@@ -32,10 +40,10 @@ function cors(res) {
   res.setHeader("Access-Control-Allow-Headers", "*");
 }
 
-function json(res, status, obj) {
+function json(res, status, obj, cache) {
   cors(res);
   // Signed stream URLs / live playback URLs: never cached.
-  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Cache-Control", cache || "no-store");
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.end(JSON.stringify(obj));
@@ -95,6 +103,65 @@ function rateLimited(req, limitPerMin, burst, scope) {
   return false;
 }
 
+// Archive hosts, newest first. The list file is /okcdn.json on the
+// live host; dead hosts answer HTML/525, so a reply only counts when
+// it parses as a long episode array (self-healing discovery).
+const LIST_HOSTS = [
+  "https://igl4.freeforall.dev",
+  "https://india-got-latent-3ms.pages.dev",
+  "https://indiassgottlatent.freeforall.dev",
+  "https://igl-8wky.freeforall.dev",
+  "https://indiassgetlentp.freeforall.dev",
+];
+const LIST_MIN = 35; // guard: a short/empty rebuild never replaces good data
+let listMemo = { at: 0, data: null };
+
+async function fetchList() {
+  if (listMemo.data && Date.now() - listMemo.at < 10 * 60 * 1000) return listMemo.data;
+  let lastErr = "";
+  for (const host of LIST_HOSTS) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 6000);
+      let r;
+      try {
+        r = await fetch(host + "/okcdn.json", {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: ctrl.signal,
+        });
+      } finally { clearTimeout(t); }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const eps = await r.json();
+      if (!Array.isArray(eps) || eps.length < LIST_MIN) {
+        throw new Error("short list " + (Array.isArray(eps) ? eps.length : "n/a"));
+      }
+      const base = new URL(r.url || host).origin;
+      const episodes = eps
+        .filter((e) => e && e.title && (e.id || e.youtubeId))
+        .map((e) => ({
+          id: /^[0-9a-f]{12,64}$/i.test(e.id || "") ? e.id : "",
+          yt: e.youtubeId || "",
+          title: String(e.title),
+          season: e.season || "",
+          dataId: e.dataId || "",
+          // Poster on the answering host (old-host thumb URLs are dead);
+          // YouTube thumbs stay on the image CDN.
+          thumb: e.localImage
+            ? base + "/img/" + e.localImage
+            : (e.thumbnail || ""),
+        }));
+      if (episodes.length < LIST_MIN) throw new Error("short usable list");
+      const data = { ok: true, count: episodes.length, episodes };
+      listMemo = { at: Date.now(), data };
+      return data;
+    } catch (e) {
+      lastErr = host + ": " + String((e && e.message) || e);
+    }
+  }
+  if (listMemo.data) return listMemo.data; // stale-if-error
+  throw new Error(lastErr || "no list host answered");
+}
+
 export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     cors(res);
@@ -106,6 +173,16 @@ export default async function handler(req, res) {
   if (rateLimited(req, 60, 30)) {
     res.setHeader("Retry-After", "60");
     json(res, 429, { error: "Too many requests" });
+    return;
+  }
+
+  if (req.query && req.query.list) {
+    try {
+      const data = await fetchList();
+      json(res, 200, data, "public, s-maxage=600, stale-while-revalidate=3600");
+    } catch (e) {
+      json(res, 502, { ok: false, error: "latent list failed", detail: String((e && e.message) || e) });
+    }
     return;
   }
 
