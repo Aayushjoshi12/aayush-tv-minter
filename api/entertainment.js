@@ -770,11 +770,20 @@ async function resolveViaApneTV(epUrl, part) {
         'href="(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'
       );
       const q = encodeURIComponent(variant.replace(/-/g, " "));
-      for (const u of [host + "/category/" + variant + "/",
-                       host + "/search.php?s=" + q]) {
+      // Rev-eng 25 Dec 2026: gogoserial.cc/yodesitv.org.in are
+      // WordPress skins (no feed.xml/search.php; WP REST search +
+      // predictable slug, embed slug may lag post date by a day).
+      const wpHost = /gogoserial\.cc|yodesitv\.org\.in/.test(host);
+      for (const u of wpHost
+        ? [host + "/wp-json/wp/v2/search?search=" +
+             encodeURIComponent(variant.replace(/-/g, " ") + " " + dateSlug.replace(/-/g, " ")) +
+             "&per_page=5&_fields=url,title"]
+        : [host + "/category/" + variant + "/",
+           host + "/search.php?s=" + q]) {
         try {
-          const html = await fetchText(u, {}, 4000);
-          const lm = html.match(linkRe);
+          const html = (await fetchText(u, {}, 4000)).replace(/\\\//g, "/");
+          const lm = html.match(linkRe) ||
+            html.match(new RegExp('"(?:https?://[^"/]+)?(/' + escRe(variant) + '[^"]*' + escRe(dateSlug) + '[^"]*)"'));
           if (lm) { epPageUrl = host + lm[1].replace(/&amp;/g, "&"); break; }
         } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
       }
@@ -789,8 +798,8 @@ async function resolveViaApneTV(epUrl, part) {
       const page = await fetchText(epPageUrl, {}, 4000);
       const embeds = {};
       for (const em of page.matchAll(
-        /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)(?:&amp;|&)part=(\d+)/g
-      )) embeds[Number(em[2])] = em[1];
+        /hindi\.megaplays\.se\/embed\.php\?slug=([^"&]+)(?:(?:&amp;|&)part=(\d+))?/g
+      )) embeds[Number(em[2] || 1)] = em[1];
       const parts = Object.keys(embeds).map(Number).sort((a, b) => a - b);
       if (!parts.length) { inconclusive = true; continue; }
       if (!embeds[part]) { const e = missError("ApneTV: part " + part + " not available", false); e.parts = parts; throw e; }
