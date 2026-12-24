@@ -1324,6 +1324,59 @@ function parseLatestFeed(feedXml, numbers) {
   }
   return episodes;
 }
+
+// --- Global search: ?search=<q> (25 Dec 2026, like Movies) ---
+// Parallel across every source catalogue: WP skins, DTB mirrors,
+// ZDK, list-host search pages. Merged/deduped episodes+shows,
+// canonical episode links so existing FCFS race plays them.
+function parseSearchTitle(t){
+  t=String(t||"").replace(/&amp;/g,"&").replace(/&#0?39;|&apos;/g,"'").trim();
+  let m=t.match(/^(.*?)\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+(\d{4})\b.*?(?:episode\s*(\d+))?/i);
+  if(m) return {show:m[1].trim(),day:m[2],mon:m[3],year:m[4],episode:m[5]?Number(m[5]):null};
+  m=t.match(/^(.*?)\s+(?:watch online\s+)?episode\s*(\d+)\b/i);
+  if(m) return {show:m[1].replace(/\s+\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4}.*$/i,"").trim(),episode:Number(m[2])};
+  return {show:t.replace(/\s+(full episode|watch online|video episode).*$/i,"").trim(),episode:null};
+}
+const MON={january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,september:9,october:10,november:11,december:12,jan:1,feb:2,mar:3,apr:4,jun:6,jul:7,aug:8,sep:9,sept:9,oct:10,nov:11,dec:12};
+function ord(n){n=+n;return n+((n%10===1&&n%100!==11)?"st":(n%10===2&&n%100!==12)?"nd":(n%10===3&&n%100!==13)?"rd":"th");}
+async function globalSearch(q){
+  const jobs=[];
+  const wpHosts=["https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+  for(const host of wpHosts) jobs.push((async()=>{
+    const posts=await fetchJson(host+"/wp-json/wp/v2/posts?search="+encodeURIComponent(q)+"&per_page=20&_fields=slug,link,title,date",{},6000);
+    return (Array.isArray(posts)?posts:[]).map(x=>({title:(x.title&&x.title.rendered)||"",slug:x.slug||"",date:x.date||""}));
+  })().catch(()=>[]));
+  jobs.push((async()=>{
+    const posts=await fetchJson("https://zdkserials.site/wp-json/wp/v2/ps_episode?search="+encodeURIComponent(q)+"&per_page=20&_fields=slug,title,date",{},6000);
+    return (Array.isArray(posts)?posts:[]).map(x=>({title:(x.title&&x.title.rendered)||"",slug:x.slug||"",date:x.date||""}));
+  })().catch(()=>[]));
+  for(const host of LIST_HOSTS.slice(0,3)) jobs.push((async()=>{
+    const html=await fetchText(host+"/search.php?q="+encodeURIComponent(q),{},6000);
+    return parseCategoryPage(html,host).map(e=>({title:e.title,slug:"",date:e.date,poster:e.poster,link:e.url,episode:e.episode}));
+  })().catch(()=>[]));
+  const all=(await Promise.all(jobs)).flat();
+  const eps=new Map(), shows=new Map();
+  for(const it of all){
+    const p=parseSearchTitle(it.title); if(!p.show||p.show.length<2) continue;
+    const showSlug=p.show.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
+    if(!shows.has(showSlug)) shows.set(showSlug,{slug:showSlug,name:p.show,channel:"Other",poster:it.poster||""});
+    else if(it.poster&&!shows.get(showSlug).poster) shows.get(showSlug).poster=it.poster;
+    let day=p.day,mon=p.mon,year=p.year;
+    if(!day&&it.date){const d=new Date(it.date); if(!isNaN(d)){day=d.getUTCDate();mon=d.toLocaleString("en",{month:"long",timeZone:"UTC"});year=d.getUTCFullYear();}}
+    if(!day||!MON[String(mon).toLowerCase()]) continue;
+    const monName=String(mon)[0].toUpperCase()+String(mon).slice(1).toLowerCase();
+    const dateSlug=ord(day)+"-"+monName.toLowerCase()+"-"+year;
+    const key=showSlug+"|"+dateSlug;
+    if(eps.has(key)){ if(it.poster&&!eps.get(key).poster)eps.get(key).poster=it.poster; continue; }
+    eps.set(key,{show:p.show,channel:"Other",date:day+" "+monName+" "+year,episode:p.episode||it.episode||null,
+      guid:"s"+Buffer.from(key).toString("hex").slice(0,15),
+      link:it.link&&/desitashan/.test(it.link)?it.link:"https://www.desitashan.su/"+showSlug+"-"+dateSlug+"-full-episode-other/",
+      poster:it.poster||"",pubDate:it.date||""});
+  }
+  const episodes=[...eps.values()].sort((a,b)=>Date.parse(b.date)-Date.parse(a.date)).slice(0,60);
+  return {episodes,shows:[...shows.values()].slice(0,60),count:episodes.length};
+}
+
 module.exports = async (req, res) => {
   if (req.method === "OPTIONS") {
     cors(res);
@@ -1684,6 +1737,15 @@ module.exports = async (req, res) => {
     return json(res, 200, { posters }, {
       "Cache-Control": "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800",
     });
+  }
+
+
+  if (req.query.search) {
+    const q=String(req.query.search).trim().slice(0,80);
+    if(q.length<2) return json(res,200,{episodes:[],shows:[],count:0});
+    try{ return json(res,200,await withDeadline(globalSearch(q),12000),
+      {"Cache-Control":"public, max-age=0, s-maxage=300, stale-while-revalidate=600"}); }
+    catch(e){ return json(res,200,{episodes:[],shows:[],count:0}); }
   }
 
   // --- Latest episodes: ?latest=1 ---
