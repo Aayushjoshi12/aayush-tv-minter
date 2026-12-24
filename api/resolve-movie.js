@@ -2736,14 +2736,19 @@ async function hubBlocks(title, year) {
           const q = (ft.match(/(\d{3,4})p/) || text.match(/(\d{3,4})p/) || [])[1];
           if (!q) continue;
           const sz = text.match(/([0-9.]+)\s*(GB|MB)/i);
-          const se = ft.match(/S(\d{1,2})E(\d{1,3})/i);
-          const sn = ft.match(/S(\d{1,2})(?![0-9E])/i);
+          // Explicit "Season 02" wins over S-tokens, and an
+          // S<digit> preceded by a letter is not a season:
+          // "Wednesday Season 02 1080p DS4K ..." was grouped as
+          // phantom Season 4 from the S4 inside DS4K.
+          const explicitSeason = ft.match(/\bSeason\s*0?(\d{1,2})\b/i);
+          const se = ft.match(/(?<![A-Za-z])S(\d{1,2})E(\d{1,3})/i);
+          const sn = ft.match(/(?<![A-Za-z])S(\d{1,2})(?![0-9E])/i);
           blocks.push({
             quality: q + "p",
             size: sz ? sz[1] + " " + sz[2].toUpperCase() : "",
             sizeMB: sz ? parseFloat(sz[1]) * (/GB/i.test(sz[2]) ? 1024 : 1) : 1e9,
             filename: ft.trim(),
-            season: se ? +se[1] : (sn ? +sn[1] : 0),
+            season: se ? +se[1] : (explicitSeason ? +explicitSeason[1] : (sn ? +sn[1] : 0)),
             ep: se ? +se[2] : null,
             green: greens[0].green,
           greens: greens.map((g) => g.green),
