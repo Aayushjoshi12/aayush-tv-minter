@@ -622,54 +622,39 @@ function unpackPackedJs(html) {
   return p;
 }
 
-async function resolveViaVkspeed(epUrl, part) {
-  if (part > 1) { const e = missError("Vkspeed: single-video source, no part " + part, false); e.parts = [1]; throw e; }
-  const m = epUrl.match(
-    /\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i
-  );
-  if (!m) throw new Error("Vkspeed: cannot parse show/date from episode URL");
-  const showSlug = m[1];
-  const dateSlug = m[2].toLowerCase();
-  // 1) Category page, then WordPress search, per slug variant
-  // (alias spellings included — see SHOW_ALIASES).
-  let epPageUrl = null; let inconclusive = false;
-  for (const variant of slugVariants(showSlug)) {
-    const vRe = new RegExp(
-      'href="(https?://desiserials\\.watch/' + escRe(variant) + "-" + escRe(dateSlug) + '-full-episode-[^"#]*)"'
-    );
-    const q = encodeURIComponent(variant.replace(/-/g, " "));
-    for (const u of [
-      DESISERIALS_WATCH + "/category/" + variant + "/",
-      DESISERIALS_WATCH + "/?s=" + q,
-    ]) {
-      try {
-        const html = await fetchText(u, {}, 4000);
-        const lm = html.match(vRe);
-        if (lm) { epPageUrl = lm[1].replace(/&amp;/g, "&"); break; }
-      } catch (e) { if (!isDefinitiveMiss(e)) inconclusive = true; }
-    }
-    if (epPageUrl) break;
-  }
-  if (!epPageUrl) throw missError("Vkspeed: episode not found", inconclusive);
-  // 2) Episode page -> Vkspeed embed id.
-  const epHtml = await fetchText(epPageUrl, {}, 4000);
-  const emb = epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
-  if (!emb) throw missError("Vkspeed: no Vkspeed player on episode page", true);
-  const embedUrl = "https://vkspeed.com/embed-" + emb[1] + ".html";
-  // 3) Embed page -> unpack packed JW Player setup -> direct MP4s.
+async function vkspeedDirect(embedId) {
+  const embedUrl = "https://vkspeed.com/embed-" + embedId + ".html";
   const embHtml = await fetchText(embedUrl, {}, 4000);
   const unpacked = unpackPackedJs(embHtml);
   if (!unpacked) throw missError("Vkspeed: unpack failed", true);
-  const files = [...unpacked.matchAll(
-    /file\s*:\s*"([^"]+)"\s*,\s*label\s*:\s*"([^"]+)"/g
-  )].map((x) => ({ file: x[1], label: x[2] }));
+  const files = [...unpacked.matchAll(/file\s*:\s*"([^"]+)"\s*,\s*label\s*:\s*"([^"]+)"/g)]
+    .map((x) => ({ file: x[1], label: x[2] }));
   if (!files.length) throw missError("Vkspeed: no video file in player setup", true);
-  files.sort((a, b) => {
-    const na = parseInt(a.label, 10) || 0;
-    const nb = parseInt(b.label, 10) || 0;
-    return nb - na;
-  });
-  const best = files[0];
+  files.sort((a,b)=>(parseInt(b.label,10)||0)-(parseInt(a.label,10)||0));
+  return files[0];
+}
+async function desiserialsPage(epUrl) {
+  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i);
+  if (!m) throw new Error("cannot parse show/date from episode URL");
+  const showSlug=m[1], dateSlug=m[2].toLowerCase();
+  let inconclusive=false; const jobs=[];
+  for (const variant of slugVariants(showSlug)) {
+    const vRe=new RegExp('href="(https?://desiserials\\.watch/'+escRe(variant)+"-"+escRe(dateSlug)+'-full-episode-[^"#]*)"');
+    const q=encodeURIComponent(variant.replace(/-/g," "));
+    for (const u of [DESISERIALS_WATCH+"/category/"+variant+"/",DESISERIALS_WATCH+"/?s="+q])
+      jobs.push(fetchText(u,{},4000).then(html=>{const lm=html.match(vRe); if(!lm) throw missError("absent",false); return lm[1].replace(/&amp;/g,"&");}).catch(e=>{if(!isDefinitiveMiss(e)&&!(e&&e.message==="absent"))inconclusive=true; throw e;}));
+  }
+  let epPageUrl;
+  try{ epPageUrl=await Promise.any(jobs); }catch(_){ throw missError("episode not found",inconclusive); }
+  const epHtml=await fetchText(epPageUrl,{},4000);
+  return {epPageUrl,epHtml};
+}
+async function resolveViaVkspeed(epUrl, part) {
+  if (part > 1) { const e = missError("Vkspeed: single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const { epHtml } = await desiserialsPage(epUrl);
+  const emb = epHtml.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
+  if (!emb) throw missError("Vkspeed: no Vkspeed player on episode page", true);
+  const best = await vkspeedDirect(emb[1]);
   const title = ((epHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || "")
     .replace(/\s*\|\s*Desi Serials\s*$/i, "").trim();
   // Single full-episode video: parts is [1] whatever part was asked.
@@ -1030,6 +1015,33 @@ async function resolveViaDesiTVBox(epUrl, part) {
   throw missError("DesiTVBox: no player on episode page", true);
 }
 
+// Extra direct servers (25 Dec 2026): pages already fetched carry a
+// second unused direct player. g=UpBolt on desiserials page,
+// h=Vkspeed on DesiTVBox page. Opaque codes only in UI.
+async function resolveViaDesiSerialsUpBolt(epUrl, part) {
+  if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const { epPageUrl, epHtml } = await desiserialsPage(epUrl);
+  const ub = epHtml.match(/upbolt\.to\/(?:emb-|e\/)([a-z0-9]+)/i);
+  if (!ub) throw missError("no UpBolt player on episode page", true);
+  const embedUrl = "https://upbolt.to/e/" + ub[1];
+  const direct = await withDeadline(upboltDirect(embedUrl, epPageUrl), 6000).catch(() => null);
+  if (direct && direct.video) return { title:"", video:direct.video, playUrl:direct.video, subtitles:[], parts:[1], part:1, source:"dsupbolt", quality:direct.quality||"HD", embed:false };
+  return { title:"", video:embedUrl, playUrl:embedUrl, subtitles:[], parts:[1], part:1, source:"dsupbolt", quality:"HD", embed:true };
+}
+async function resolveViaDtbVkspeed(epUrl, part) {
+  if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
+  if (!m) throw new Error("cannot parse show/date from episode URL");
+  const showSlug=m[1].replace(/-season-\d+$/,""), dateSlug=m[2].toLowerCase(); const jobs=[];
+  for (const host of DTB_HOSTS) for (const variant of slugVariants(showSlug)) {
+    const u=host+"/"+variant+"-"+dateSlug+"-video-episode-update-online/";
+    jobs.push(fetchText(u,{},5000).then(html=>{ const vk=html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i); if(!vk) throw missError("absent",false); return vk[1]; }));
+  }
+  let embedId;
+  try{ embedId=await Promise.any(jobs); }catch(_){ throw missError("episode not found",true); }
+  const best=await vkspeedDirect(embedId);
+  return { title:"", video:best.file, playUrl:best.file, subtitles:[], parts:[1], part:1, source:"dtbvkspeed", quality:best.label||"360p", embed:false };
+}
 // --- Playability check (30 Nov 2026) ---
 // "If a serial can't play, it should not be there" (user, 30 Nov).
 // Same link-finding as the resolvers, but stops at "the episode link
@@ -1079,26 +1091,9 @@ async function resolveFallbacksRace(epUrl, part) {
   // Staggered race: 720p sources first, 360p Vkspeed joins after
   // 1.5s if neither has answered. First success wins; if all fail,
   // rethrow YoDesi's parts error when it carried one.
-  const attempts = [
-    resolveViaSerialHub(epUrl, part),
-    resolveViaYoDesi(epUrl, part),
-    // ApneTV-network (another Desi-Tashan-like catalogue, no gate)
-    // joins at 400ms: redundancy for just-aired episodes the 720p
-    // sources lag on; quality varies 360-720p by show.
-    resolveViaApneTV(epUrl, part), // PRIMARY desi source
-    new Promise((res) => setTimeout(res, 1400)).then(() =>
-      resolveViaVkspeed(epUrl, part)
-    ),
-    // ZDK regional catalogue joins last (18 Dec 2026): only source
-    // covering regional Bigg Boss; embed player.
-    new Promise((res) => setTimeout(res, regional ? 300 : 1600)).then(() =>
-      resolveViaZdk(epUrl, part)
-    ),
-    // DesiTVBox-network (21 Dec 2026): independent UpBolt copy.
-    new Promise((res) => setTimeout(res, 1800)).then(() =>
-      resolveViaDesiTVBox(epUrl, part)
-    ),
-  ];
+  // FCFS (25 Dec 2026): all sources parallel from t0, earliest
+  // clean direct wins immediately, no stagger/quality grace.
+  const attempts = SOURCE_DEFS.map((d) => d.fn(epUrl, part));
   try {
     let winner = await Promise.any(attempts);
     if (winner.embed) {
@@ -1110,32 +1105,9 @@ async function resolveFallbacksRace(epUrl, part) {
         Promise.any(attempts.map((a) => a.then((r) => {
           if (r && !r.embed) return r; throw new Error("embed");
         }))).catch(() => null),
-        new Promise((res) => setTimeout(() => res(null), 2500)),
+        new Promise((res) => setTimeout(() => res(null), 800)),
       ]);
       if (direct) winner = direct;
-    }
-    const qn = parseInt(winner.quality, 10) || (winner.embed ? 720 : 0);
-    if (qn && qn <= 360) {
-      // Quality grace: a fast 360p must not beat a 720p arriving
-      // moments later. Wait briefly for a better pending source.
-      const better = await Promise.race([
-        Promise.any(attempts.map((a) => a.then((r) => {
-          const q2 = parseInt(r.quality, 10) || (r.embed ? 720 : 0);
-          if (q2 > qn) return r; throw new Error("not better");
-        }))).catch(() => null),
-        new Promise((res) => setTimeout(() => res(null), 900)),
-      ]);
-      if (better) return better;
-    }
-    if (!winner.parts || winner.parts.length < 2) {
-      const discovered = await Promise.race([
-        Promise.any(attempts.map((a) => a.then((r) => {
-          if (r && r.parts && r.parts.length > 1) return r.parts;
-          throw new Error("no parts");
-        }))).catch(() => null),
-        new Promise((res) => setTimeout(() => res(null), 1500)),
-      ]);
-      if (discovered) winner.parts = discovered;
     }
     return winner;
   } catch (agg) {
@@ -1169,9 +1141,11 @@ const SOURCE_DEFS = [
   { code: "a", name: "serialhub", fn: resolveViaSerialHub, delay: 0 },
   { code: "b", name: "yodesi", fn: resolveViaYoDesi, delay: 0 },
   { code: "c", name: "apnetv", fn: resolveViaApneTV, delay: 0 },
-  { code: "d", name: "vkspeed", fn: resolveViaVkspeed, delay: 600 },
-  { code: "e", name: "desitvbox", fn: resolveViaDesiTVBox, delay: 800 },
-  { code: "f", name: "zdk", fn: resolveViaZdk, delay: 1000 },
+  { code: "d", name: "vkspeed", fn: resolveViaVkspeed, delay: 0 },
+  { code: "e", name: "desitvbox", fn: resolveViaDesiTVBox, delay: 0 },
+  { code: "f", name: "zdk", fn: resolveViaZdk, delay: 0 },
+  { code: "g", name: "dsupbolt", fn: resolveViaDesiSerialsUpBolt, delay: 0 },
+  { code: "h", name: "dtbvkspeed", fn: resolveViaDtbVkspeed, delay: 0 },
 ];
 function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
 async function resolveOneSource(code, epUrl, part) {
@@ -1201,7 +1175,7 @@ async function listServers(epUrl, part) {
   const done = [];
   jobs.forEach((j) => j.then((v) => done.push(v), () => {}));
   await Promise.race([Promise.allSettled(jobs),
-    new Promise((r) => setTimeout(r, 8000))]);
+    new Promise((r) => setTimeout(r, 6000))]);
   const servers = done;
   const cached = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
   const winner = cached && Date.now() - cached.at < 20*60*1000 ? sourceCode(cached.alt.source) : null;
@@ -1210,7 +1184,7 @@ async function listServers(epUrl, part) {
     if (x.code === winner) return -1;
     if (y.code === winner) return 1;
     if (!!x.embed !== !!y.embed) return x.embed ? 1 : -1; // native before embed
-    return (qn(y) - qn(x)) || (x.ms - y.ms);
+    return (x.ms - y.ms) || (qn(y) - qn(x)); // FCFS order
   });
   // Ad embeds hidden when clean direct servers exist (24 Dec 2026):
   // embed players carry ad overlays, so they are not offered as a
@@ -1458,7 +1432,7 @@ module.exports = async (req, res) => {
         }
       }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
-      const serverCode = /^[a-f]$/.test(req.query.server || "") ? req.query.server : null;
+      const serverCode = /^[a-h]$/.test(req.query.server || "") ? req.query.server : null;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
       if (serverCode) {
