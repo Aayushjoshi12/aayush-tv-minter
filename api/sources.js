@@ -350,7 +350,7 @@ const EMBED_HOSTS = [
 ];
 // Dead embed page signatures (6 Dec 2026 tap-test + probe):
 // refusal text, expired/parked-domain landers, CF blocked page.
-const DEAD_PAGE_RE = /not allowed to stream|contact admin|verify (you are|you're) (a )?human|human verification|complete (the )?(quick )?verification|checking your browser|just a moment\.\.\.|attention required|sandbox (mode )?(detected|not allowed)|remove sandboxing|disable sandbox|ad ?block(er)? detected|please disable your ad/i; const _DEAD2 = /domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
+const DEAD_PAGE_RE = /adex|verify (to|before) (watch|stream|play)|complete verification to|unlock (the )?(stream|player|video)|human check|not a robot|captcha|turnstile|hcaptcha|recaptcha|verify you are human|ad verification|watch (an? )?ad to (unlock|continue|watch)|not allowed to stream|contact admin|verify (you are|you're) (a )?human|human verification|complete (the )?(quick )?verification|checking your browser|just a moment\.\.\.|attention required|sandbox (mode )?(detected|not allowed)|remove sandboxing|disable sandbox|ad ?block(er)? detected|please disable your ad/i; const _DEAD2 = /domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
 // Demembed channels proven dead client-side in the user's Chrome
 // (6 Dec 2026 tap-test: "Not allowed to stream. Contact admin."
 // on Fenerbahce id=1010, Erzurumspor id=63, Bacau id=400).
@@ -379,6 +379,7 @@ function isDeadPage(status, body, finalUrl, rootProbe) {
   if (status === 521 || status === 522 || status === 523) return true;
   if (!rootProbe && (status === 404 || status === 410)) return true;
   if (finalUrl && /sedoparking|hugedomains|afternic|dan\.com/i.test(finalUrl)) return true;
+  if (finalUrl && /adex|captcha|turnstile|verify|human-check|unlock/i.test(finalUrl)) return true;
   const raw = String(body || "");
   // Demembed globals sit at the very end of a ~660KB page.
   const text = raw.length > 400000 ? raw.slice(0, 200000) + raw.slice(-200000) : raw;
@@ -708,7 +709,7 @@ async function probeEmbedPlayable(url, home, away) {
     const reqPath = (() => { try { return new URL(url).pathname; } catch { return ""; } })();
     // Homepage redirect: asked for a player page, landed on "/".
     if ((finalPath === "/" || finalPath === "") && reqPath && reqPath !== "/") return { v: "dead", ms: Date.now() - t0 };
-    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body)) return { v: "dead", ms: Date.now() - t0 };
+    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /adex|captcha|turnstile|verify|unlock/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
     // Wrong match: page title names a fixture with neither team.
     const title = ((body.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || "") + " " +
       ((body.match(/property="og:title"[^>]*content="([^"]+)"/i) || [])[1] || "");
@@ -770,6 +771,10 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // count verified once identity passes; every other kind is
   // resolved/probed exactly as the player would play it.
   const scored = await Promise.all(sources.map(async (s, i) => {
+    // Probe deadline: one hanging probe must not stall the list
+    // or drop every server — timeout = soft (kept only if no
+    // verified server exists, native first). Identity gate stays.
+    const probe = (async () => {
     if(!identityOk(s,home,away,sport)) return {s,i,v:'dead',ms:0,native:false};
     if(['tvapp','footybite','huri','dami'].includes(s.kind))
       return {s,i,v:'good',ms:0,native:s.kind!=='huri'&&s.kind!=='dami'};
@@ -792,10 +797,18 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     }
     const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
     return { s, i, ...r, native };
+    })();
+    const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv"].includes(s.kind);
+    return Promise.race([probe,
+      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess}),5000))]);
   }));
-  return scored.filter((x)=>x.v==='good')
-    .sort((a,b)=>(b.native-a.native)||(a.ms-b.ms)||(a.i-b.i))
-    .slice(0,6).map((x)=>x.s);
+  const byRank=(a,b)=>(b.native-a.native)||(a.ms-b.ms)||(a.i-b.i);
+  const good=scored.filter((x)=>x.v==='good').sort(byRank);
+  if (good.length) return good.slice(0,6).map((x)=>x.s);
+  // Nothing verified (probe timeouts/upstream blip): keep best
+  // 3 identity-proven soft servers instead of an empty/black
+  // card. Dead (ADEX/verify/refused) never falls back.
+  return scored.filter((x)=>x.v==='soft').sort(byRank).slice(0,3).map((x)=>x.s);
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -4105,12 +4118,26 @@ const buildsInFlight = new Map();
 function cacheEntry(key) {
   return cache.get(key) || null;
 }
+function snapshotCount(d){return d&&Array.isArray(d.matches)?d.matches.length:(d&&Array.isArray(d.sources)?d.sources.length:0);}
 function cacheSet(key, data) {
+  // Last-good guard: an empty/degraded build (upstream timeouts)
+  // never overwrites a recent good snapshot — counts must not
+  // flip 14 -> 5 -> 14 between polls. Serve-time revalidation
+  // still drops finished rows from the kept snapshot.
+  const prev = cache.get(key);
+  if (prev && Date.now()-prev.ts < SNAPSHOT_MAX_MS) {
+    const pc = snapshotCount(prev.data), nc = snapshotCount(data);
+    if (pc > 0 && (nc === 0 || nc < pc * 0.6)) return false;
+  }
   if (cache.size >= CACHE_MAX_KEYS && !cache.has(key)) {
     const first = cache.keys().next().value;
     if (first) cache.delete(first);
   }
-  cache.set(key, { ts: Date.now(), data });
+  // Empty snapshot: cache only ~10s so recovery is picked up
+  // fast instead of serving empty for the full 60s TTL.
+  const empty = snapshotCount(data) === 0;
+  cache.set(key, { ts: empty ? Date.now() - (CACHE_TTL_MS - 10000) : Date.now(), data });
+  return true;
 }
 // Per-collector last-good leg (list mode): when one upstream leg
 // fails or answers empty, reuse its last good answer (<=10 min)
@@ -4372,9 +4399,10 @@ module.exports = async (req, res) => {
     json(res, 502, { error: "Aggregator failed." });
     return;
   }
-  if (!debug) cacheSet(cacheKey, built.out);
+  const kept = !debug && cacheSet(cacheKey, built.out) === false;
   const entryNow = cacheEntry(cacheKey);
-  let payload = await revalidateSnapshot(built.out, listMode, entryNow ? entryNow.ts : Date.now());
+  let payload = await revalidateSnapshot(kept && entryNow ? entryNow.data : built.out, listMode, entryNow ? entryNow.ts : Date.now());
+  if (kept) payload = { ...payload, stale: true, degradedBuildDropped: true };
   if (debug) payload = { ...payload, debug: built.dbg };
   payload = paginate(payload, q);
   res.setHeader("Server-Timing", "total;dur=" + (Date.now() - _reqT0) + ", build;dur=" + (payload.buildMs || 0));
@@ -4400,7 +4428,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // slow leg stretched builds past 10s and starved rebuilds.
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
-  const LEG_TIMEOUT_MS = 4000;
+  const LEG_TIMEOUT_MS = 6500; // balance: 4s cut slow-but-good legs -> empty/fluctuating list; legs run parallel, client cap 15s
   const add = (tag, fn) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
