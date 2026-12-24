@@ -488,12 +488,20 @@ async function probeManifestDead(url) {
   const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
   try {
     const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
-    if (!r.ok) return r.status === 404 || r.status === 410;
+    if (!r.ok) {
+      if (r.status === 404 || r.status === 410) return "dead";
+      // Soft-dead (24 Dec, India v Sri Lanka Server 3): manifest
+      // 403s with the site Referer the browser also sends, so it
+      // fails in Chrome too. Demote/drop when a good server
+      // exists; keep only as last resort (geo blocks can differ).
+      if (r.status === 401 || r.status === 403) return "soft";
+      return false;
+    }
     const body = await r.text().catch(() => "");
     if (!body.startsWith("#EXTM3U")) return false;
     if (!/#EXT-X-ENDLIST/.test(body)) return false;
     const dur = [...body.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
-    return dur < 180;
+    return dur < 180 ? "dead" : false;
   } catch { return false; } finally { clearTimeout(t); }
 }
 async function dropDeadEmbedUrls(sources) {
@@ -501,13 +509,20 @@ async function dropDeadEmbedUrls(sources) {
     if ((s.kind === "iframe" || s.kind === "fly") && /^https?:\/\//i.test(String(s.ref || ""))) {
       return (await probeEmbedUrl(String(s.ref))) ? null : s;
     }
-    if ((s.kind === "bintv" || s.kind === "hls") && /\.m3u8(\?|$)/i.test(String(s.ref || ""))) {
-      return (await probeManifestDead(String(s.ref))) ? null : s;
+    if ((s.kind === "bintv" || s.kind === "hls") && /\.(m3u8|mpd)(\?|#|$)/i.test(String(s.ref || ""))) {
+      const verdict = await probeManifestDead(String(s.ref).split("#")[0]);
+      if (verdict === "dead" || verdict === true) return null;
+      if (verdict === "soft") return { ...s, _softDead: true };
+      return s;
     }
     return s;
   }));
   const kept = checks.filter(Boolean);
-  return kept; // all dead = honest empty, never resurrect broken servers
+  const good = kept.filter((s) => !s._softDead);
+  const soft = kept.filter((s) => s._softDead).map(({ _softDead, ...s }) => s);
+  // Soft-dead servers never outrank a working one, and are
+  // dropped entirely when any good server remains.
+  return good.length ? good : soft;
 }
 async function probeEmbedHosts() {
   const now = Date.now();

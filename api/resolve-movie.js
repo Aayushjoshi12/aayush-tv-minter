@@ -3417,6 +3417,18 @@ function rewriteManifestText(text, target, embedRef) {
 // admin-ajax action=ajax_getlinkstream returns
 // servers_iframe.streamsvr (goodstream embed). Exact title+year
 // match only; IMDb id verified against the page when supplied.
+async function embedUnframeable(url) {
+  try {
+    const r = await fetchWithTimeout(url, { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36", Referer: "https://balenshah.tech/", "Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "cross-site" }, 8000, null, 65536);
+    const xfo = String(r.headers.get("x-frame-options") || "").toLowerCase();
+    const csp = String(r.headers.get("content-security-policy") || "").toLowerCase();
+    try { if (r.body) await r.body.cancel(); } catch {}
+    if (/deny|sameorigin/.test(xfo)) return true;
+    const fa = csp.match(/frame-ancestors([^;]*)/);
+    if (fa && !/\*|balenshah\.tech|aayushlife\.live/.test(fa[1])) return true;
+    return false;
+  } catch { return false; } // unknown != blocked; fail open
+}
 async function hollyResolve(title, year, imdb) {
   const norm = (t) => String(t || "").toLowerCase().replace(/&amp;/g, "&").replace(/[^a-z0-9]/g, "");
   const H = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "application/json,text/html,*/*", "Accept-Language": "en-US,en;q=0.9", Referer: "https://hollymoviehd.cc/" };
@@ -3457,8 +3469,15 @@ async function hollyResolve(title, year, imdb) {
   if (Array.isArray(d.mq)) d.mq.forEach((m) => { if (m && m.servers_iframe) cands.push(m.servers_iframe.streamsvr); });
   if (d.servers_iframe) cands.push(d.servers_iframe.streamsvr);
   for (const u of cands) {
-    const m = String(u || "").match(/^https:\/\/goodstream\.cc\/embed\/([A-Za-z0-9]{6,20})/);
-    if (m) return { embed: "https://goodstream.cc/embed/" + m[1], title: hit.title };
+    const m = String(u || "").match(/^https:\/\/goodstream\.cc\/embed\/([A-Za-z0-9]{6,20})(\?e=[A-Za-z0-9_-]+)?/);
+    if (!m) continue;
+    const embed = "https://goodstream.cc/embed/" + m[1] + (m[2] || "");
+    // Frameability (24 Dec, Avengers CAM): this embed answered
+    // 403 + X-Frame-Options SAMEORIGIN, so Chrome refused to
+    // frame it and showed a grey broken iframe. Never hand the
+    // site an embed proven unframeable; try next candidate/base.
+    if (await embedUnframeable(embed)) continue;
+    return { embed, title: hit.title };
   }
   return null;
 }
@@ -3760,7 +3779,9 @@ export default async function handler(req, res) {
         !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/player-4aq\.pages\.dev\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
+        !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/goodstream\.cc\/embed\/[A-Za-z0-9]{6,20}(\?.*)?$/.test(target) &&
+        !/^https:\/\/vidsrc\.me\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
       ) {
         return res.status(400).json({ error: "Bad embed URL" });
       }
@@ -3781,6 +3802,8 @@ export default async function handler(req, res) {
             "vidgod.site": "https://skyflix.me/",
             "player-4aq.pages.dev": "https://skyflix.me/",
             "nhdapi.com": "https://skyflix.me/",
+            "goodstream.cc": "https://balenshah.tech/",
+            "vidsrc.me": "https://balenshah.tech/",
           }[new URL(target).hostname] || "https://aayushlife.live/",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
@@ -3793,8 +3816,12 @@ export default async function handler(req, res) {
         512 * 1024
       );
       const status = r.status;
+      const xfo = String(r.headers.get("x-frame-options") || "").toLowerCase();
+      const csp = String(r.headers.get("content-security-policy") || "").toLowerCase();
+      const fa = csp.match(/frame-ancestors([^;]*)/);
+      const frameable = !(/deny|sameorigin/.test(xfo) || (fa && !/\*|balenshah\.tech|aayushlife\.live/.test(fa[1])));
       await r.cancel(); // status-only check; body not needed
-      return res.status(200).json({ status });
+      return res.status(200).json({ status, frameable });
     } catch {
       return res.status(200).json({ status: 0 });
     }
