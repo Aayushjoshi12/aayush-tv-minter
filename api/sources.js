@@ -515,7 +515,7 @@ async function probeManifestDead(url) {
    are dropped when any verified exists, list capped at 6.
    Nothing verified -> best 3 unverified kept (honest fallback,
    geo/datacentre blocks can differ from the browser). */
-async function probeManifestPlayable(url) {
+async function probeManifestPlayable(url, extras) {
   const t0 = Date.now();
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 3500);
@@ -525,9 +525,30 @@ async function probeManifestPlayable(url) {
     const body = (await r.text().catch(() => "")).slice(0, 200000);
     if (/\.mpd(\?|#|$)/i.test(url)) {
       if (!/<MPD[\s>]/.test(body)) return { v: "dead", ms: Date.now() - t0 };
-      // Valid MPD served = playable candidate (encrypted/template
-      // MPDs cannot segment-probe without keys; failing MPDs
-      // 403/404 or serve non-MPD, caught above).
+      // Encrypted MPD: key must exist, be 16-byte hex, and its
+      // kid must match the MPD default_KID (24 Dec India S5/6:
+      // valid MPD + wrong key = dash.js key failure in browser).
+      const kids = [...body.matchAll(/default_KID="([^"]+)"/gi)].map((m) => m[1].replace(/-/g, "").toLowerCase());
+      if (kids.length) {
+        const kid = String((extras && extras.k) || "").replace(/-/g, "").toLowerCase();
+        const key = String((extras && extras.s) || "");
+        if (!kid || !kids.includes(kid) || !/^[0-9a-f]{32}$/i.test(key))
+          return { v: "dead", ms: Date.now() - t0 };
+      }
+      // Segment probe: init + latest media segment must answer.
+      const tpl = body.match(/<SegmentTemplate[^>]*media="([^"]+)"[^>]*>/i);
+      const init = body.match(/initialization="([^"]+)"/i);
+      const startN = parseInt((body.match(/startNumber="(\d+)"/i) || [])[1] || "1", 10);
+      const rep = (body.match(/<Representation id="([^"]+)"/i) || [])[1] || "1";
+      let lastN = startN;
+      for (const m of body.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
+      const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(lastN)).replace(/\$Bandwidth\$/g, "1");
+      for (const u of [init && init[1], tpl && tpl[1]].filter(Boolean)) {
+        if (/\$Time\$/.test(u)) continue;
+        const sr = await fetch(new URL(fill(u), url).href, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/", Range: "bytes=0-1023" }, signal: ctrl.signal }).catch(() => null);
+        try { if (sr && sr.body) sr.body.cancel(); } catch {}
+        if (!sr || !(sr.ok || sr.status === 206)) return { v: sr && (sr.status === 404 || sr.status === 410 || sr.status === 403) ? "dead" : "soft", ms: Date.now() - t0 };
+      }
       return { v: "good", ms: Date.now() - t0 };
     }
     if (!body.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
@@ -569,14 +590,21 @@ async function probeEmbedPlayable(url, home, away) {
     if ((finalPath === "/" || finalPath === "") && reqPath && reqPath !== "/") return { v: "dead", ms: Date.now() - t0 };
     if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body)) return { v: "dead", ms: Date.now() - t0 };
     // Wrong match: page title names a fixture with neither team.
-    const title = (body.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || "";
+    const title = ((body.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || "") + " " +
+      ((body.match(/property="og:title"[^>]*content="([^"]+)"/i) || [])[1] || "");
     if (/\bvs\.?\b/i.test(title) && home && away) {
       const words = (x) => String(x).toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2);
       const tw = title.toLowerCase();
-      if (!words(home).some((w) => tw.includes(w)) && !words(away).some((w) => tw.includes(w)))
+      // Both teams must appear: one-team title = wrong opponent.
+      if (!words(home).some((w) => tw.includes(w)) || !words(away).some((w) => tw.includes(w)))
         return { v: "dead", ms: Date.now() - t0 };
     }
-    const hasPlayer = /<video|jwplayer|clappr|videojs|plyr|hls\.js|\.m3u8|player|embed/i.test(body);
+    // Blog/article pages are not players (24 Dec India S4 blog).
+    const host = (() => { try { return new URL(r.url).hostname; } catch { return ""; } })();
+    if (/(^|\.)blogspot\.|(^|\.)wordpress\.|blog/i.test(host) ||
+        /<article[\s>]|blogger|wp-content\/themes/i.test(body) && !/<video|jwplayer|clappr/i.test(body))
+      return { v: "dead", ms: Date.now() - t0 };
+    const hasPlayer = /<video|jwplayer|clappr|videojs|plyr|hls\.js|dash\.js|\.m3u8|\.mpd|<iframe[^>]+src="[^"]*(player|embed|stream)/i.test(body);
     return { v: hasPlayer ? "good" : "soft", ms: Date.now() - t0 };
   } catch { return { v: "soft", ms: Date.now() - t0 }; }
   finally { clearTimeout(t); }
@@ -584,8 +612,11 @@ async function probeEmbedPlayable(url, home, away) {
 async function dropDeadEmbedUrls(sources, home, away) {
   const scored = await Promise.all(sources.map(async (s, i) => {
     const ref = String(s.ref || "").split("#")[0];
+    let extras = null;
+    const bm = String(s.ref || "").match(/#btv=([A-Za-z0-9_-]+)/);
+    if (bm) { try { extras = JSON.parse(Buffer.from(bm[1], "base64url").toString("utf8")); } catch {} }
     let r = { v: "soft", ms: 9999 }; // non-URL kinds: unverifiable server-side
-    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) r = await probeManifestPlayable(ref);
+    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) r = await probeManifestPlayable(ref, extras);
     else if (/^https?:\/\//i.test(ref)) r = await probeEmbedPlayable(ref, home, away);
     else if (s.iframe && /^https?:\/\//i.test(String(s.iframe))) r = await probeEmbedPlayable(String(s.iframe), home, away);
     const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
@@ -4346,6 +4377,15 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
             () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
         ]);
         sources = await dropCappedCdnlivetvOnly(sources, m.status === "live");
+        // List handoff must be pruned too (24 Dec: player raced
+        // stored list-mode sources, pruning only ran single-mode,
+        // wrong/blog/MPD-key servers shown). Live only, deadline.
+        if (m.status === "live" && sources.length > 1) {
+          sources = await Promise.race([
+            dropDeadEmbedUrls(sources.slice(0, 10), m.home, m.away),
+            new Promise((r) => setTimeout(() => r(sources.slice(0, 6)), 4500)),
+          ]);
+        }
         delete m._rank;
         delete m._nh;
         delete m._na;
