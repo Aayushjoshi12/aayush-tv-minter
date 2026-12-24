@@ -515,6 +515,86 @@ async function probeManifestDead(url) {
    are dropped when any verified exists, list capped at 6.
    Nothing verified -> best 3 unverified kept (honest fallback,
    geo/datacentre blocks can differ from the browser). */
+
+/* Actual ClearKey decrypt check: kid format matching is not
+   enough (wrong key value = Shaka key fail in Chrome). Parse
+   moof/trun/senc, AES-128-CTR decrypt first protected range,
+   require plausible NAL/ADTS. Unparseable = not verified. */
+function mp4Boxes(buf, start, end) {
+  const out = []; let p = start;
+  while (p + 8 <= end) {
+    let size = buf.readUInt32BE(p); const type = buf.toString("latin1", p + 4, p + 8);
+    let hdr = 8;
+    if (size === 1) { size = Number(buf.readBigUInt64BE(p + 8)); hdr = 16; }
+    else if (size === 0) size = end - p;
+    if (size < hdr) break; // truncated last box (Range fetch) clamps below
+    out.push({ type, start: p, hdr, size: Math.min(size, end - p) });
+    p += size;
+  }
+  return out;
+}
+function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
+  try {
+    const crypto = require("crypto");
+    // tenc IV size from init
+    let ivSize = 8;
+    const ti = initBuf.indexOf(Buffer.from("tenc"));
+    if (ti >= 0 && ti + 8 < initBuf.length) ivSize = initBuf[ti + 7] || 8;
+    const moof = mp4Boxes(mediaBuf, 0, mediaBuf.length).find((b) => b.type === "moof");
+    const mdat = mp4Boxes(mediaBuf, 0, mediaBuf.length).find((b) => b.type === "mdat");
+    if (!moof || !mdat) return false;
+    const traf = mp4Boxes(mediaBuf, moof.start + moof.hdr, moof.start + moof.size).find((b) => b.type === "traf");
+    if (!traf) return false;
+    const kids = mp4Boxes(mediaBuf, traf.start + traf.hdr, traf.start + traf.size);
+    const trun = kids.find((b) => b.type === "trun"), senc = kids.find((b) => b.type === "senc");
+    if (!trun || !senc) return false;
+    const tfhd = kids.find((b) => b.type === "tfhd");
+    let defaultSize = 0;
+    if (tfhd) {
+      const flags = mediaBuf.readUInt32BE(tfhd.start + tfhd.hdr) & 0xffffff;
+      let p = tfhd.start + tfhd.hdr + 4 + 4;
+      if (flags & 0x1) p += 8; if (flags & 0x2) p += 4;
+      if (flags & 0x8) p += 4;
+      if (flags & 0x10) { defaultSize = mediaBuf.readUInt32BE(p); p += 4; }
+    }
+    const tflags = mediaBuf.readUInt32BE(trun.start + trun.hdr) & 0xffffff;
+    let p = trun.start + trun.hdr + 4;
+    const count = mediaBuf.readUInt32BE(p); p += 4;
+    let dataOffset = null;
+    if (tflags & 0x1) { dataOffset = mediaBuf.readInt32BE(p); p += 4; }
+    if (tflags & 0x4) p += 4;
+    const sizes = [];
+    for (let i = 0; i < count; i++) {
+      if (tflags & 0x100) p += 4;
+      sizes.push((tflags & 0x200) ? mediaBuf.readUInt32BE(p) : defaultSize);
+      if (tflags & 0x200) p += 4;
+      if (tflags & 0x400) p += 4;
+      if (tflags & 0x800) p += 4;
+    }
+    if (!sizes[0]) return false;
+    const sflags = mediaBuf.readUInt32BE(senc.start + senc.hdr) & 0xffffff;
+    let sp = senc.start + senc.hdr + 4 + 4; // version/flags + sample_count
+    const iv = Buffer.alloc(16);
+    mediaBuf.copy(iv, 0, sp, sp + Math.min(ivSize, 16)); sp += ivSize;
+    let clear = 0, enc = sizes[0];
+    if (sflags & 0x2) {
+      const nSub = mediaBuf.readUInt16BE(sp); sp += 2;
+      if (!nSub) return false;
+      clear = mediaBuf.readUInt16BE(sp); enc = mediaBuf.readUInt32BE(sp + 2);
+    }
+    const sampleAt = dataOffset != null ? moof.start + dataOffset : mdat.start + mdat.hdr;
+    const encAt = sampleAt + clear;
+    if (enc < 16 || encAt + 16 > mediaBuf.length) return false;
+    const cipher = crypto.createDecipheriv("aes-128-ctr", Buffer.from(keyHex, "hex"), iv);
+    const plain = Buffer.concat([cipher.update(mediaBuf.subarray(encAt, encAt + Math.min(enc, 64))), cipher.final()]);
+    // H.264/HEVC NAL length-prefixed or Annex-B, AAC ADTS, or MP4 box
+    const nalLen = plain.readUInt32BE(0);
+    if (nalLen > 0 && nalLen <= enc && (plain[4] & 0x1f) >= 1 && (plain[4] & 0x1f) <= 12) return true;
+    if (plain[0] === 0 && plain[1] === 0 && plain[2] === 0 && plain[3] === 1) return true;
+    if (plain[0] === 0xff && (plain[1] & 0xf6) === 0xf0) return true;
+    return false;
+  } catch { return false; }
+}
 async function probeManifestPlayable(url, extras) {
   /* Browser-condition probe (24 Dec India S3/S4 MPD passed old
      probe, failed in Chrome): fetch exactly as Shaka/hls.js on
@@ -534,8 +614,8 @@ async function probeManifestPlayable(url, extras) {
     const a = String(r.headers.get("access-control-allow-origin") || "").trim();
     return a === "*" || a === "https://balenshah.tech" || a === "https://aayushlife.live";
   };
-  const segBytes = async (u) => {
-    const sr = await fetch(u, { headers: { ...BH, Range: "bytes=0-16383" }, signal: ctrl.signal }).catch(() => null);
+  const segBytes = async (u, rangeEnd) => {
+    const sr = await fetch(u, { headers: { ...BH, Range: "bytes=0-" + ((rangeEnd || 16384) - 1) }, signal: ctrl.signal }).catch(() => null);
     if (!sr || !(sr.ok || sr.status === 206)) return null;
     if (!corsOk(sr)) return null; // browser fetch would block it
     const buf = Buffer.from(await sr.arrayBuffer().catch(() => new ArrayBuffer(0)));
@@ -585,9 +665,11 @@ async function probeManifestPlayable(url, extras) {
           if (!/tenc|sinf|encv|enca/.test(initBuf.toString("latin1")) && kids.length)
             return { v: "soft", ms: Date.now() - t0 };
         }
-        const mediaBuf = await segBytes(resolve(fill(media)));
+        const mediaBuf = await segBytes(resolve(fill(media)), 262144);
         if (!mediaBuf || !/moof|styp|ftyp|sidx/.test(mediaBuf.toString("latin1", 0, 64)))
           return { v: "dead", ms: Date.now() - t0 };
+        if (encrypted && !verifyClearKeyDecrypt(initBuf, mediaBuf, key))
+          return { v: "dead", ms: Date.now() - t0 }; // wrong key value: browser key-fail
         checked++;
       }
       return { v: checked ? "good" : "soft", ms: Date.now() - t0 };
