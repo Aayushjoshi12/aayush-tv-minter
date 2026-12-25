@@ -17,6 +17,58 @@ const HANDLERS = {
 };
 const unwrap = (h) => (typeof h === "function" ? h : h && h.default);
 
+// CPU trim (25 Dec 2026): handlers already declare s-maxage, but
+// workers.dev has no CDN cache in front, so every request re-ran
+// the heavy work (serial global search ~3-6s, live list ~5-6s,
+// latest ~2s, repeat identical). Honor s-maxage via Cache API +
+// in-flight dedupe per isolate. Signed/streaming responses are
+// never cached: no-store/private, Range, and video/stream/hls/sub
+// query routes bypass entirely. Browser-facing headers unchanged.
+const INFLIGHT = new Map();
+function cacheKeyUrl(url) {
+  const u = new URL(url);
+  const params = [...u.searchParams.entries()]
+    .filter(([k]) => k !== "v" && k !== "_")
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : 1));
+  u.search = new URLSearchParams(params).toString();
+  return u.toString();
+}
+function cacheableRequest(request, url) {
+  if (request.method !== "GET" || request.headers.has("range")) return false;
+  for (const k of ["video", "stream", "hls", "sub"]) if (url.searchParams.has(k)) return false;
+  return true;
+}
+async function runCached(handler, request, url, ctx) {
+  if (!cacheableRequest(request, url)) return runHandler(handler, request, url, ctx);
+  const key = cacheKeyUrl(url);
+  const cache = caches.default;
+  const hit = await cache.match(key).catch(() => null);
+  if (hit) {
+    const h = new Headers(hit.headers);
+    h.set("x-atv-cache", "hit");
+    return new Response(hit.body, { status: hit.status, headers: h });
+  }
+  if (INFLIGHT.has(key)) {
+    const shared = await INFLIGHT.get(key).catch(() => null);
+    if (shared) return shared.clone();
+  }
+  const work = (async () => {
+    const resp = await runHandler(handler, request, url, ctx);
+    const cc = resp.headers.get("cache-control") || "";
+    const m = cc.match(/s-maxage=(\d+)/);
+    const ttl = m ? Math.min(Number(m[1]), 3600) : 0;
+    if (resp.status === 200 && ttl >= 2 && !/no-store|private/.test(cc)) {
+      const stored = resp.clone();
+      const h = new Headers(stored.headers);
+      h.set("cache-control", `public, max-age=${ttl}`);
+      ctx.waitUntil(cache.put(key, new Response(stored.body, { status: 200, headers: h })).catch(() => {}));
+    }
+    return resp;
+  })();
+  INFLIGHT.set(key, work);
+  try { return await work; } finally { INFLIGHT.delete(key); }
+}
+
 // Static indexes live in public/ on GitHub; serve via raw with the
 // same cache headers vercel.json used (too big to bundle: ~6.7MB).
 const RAW = "https://raw.githubusercontent.com/Aayushjoshi12/aayush-tv-minter/main/public";
@@ -130,7 +182,7 @@ export default {
       return resp;
     }
     const m = url.pathname.match(/^\/api\/([a-z-]+)\/?$/);
-    if (m && HANDLERS[m[1]]) return runHandler(unwrap(HANDLERS[m[1]]), request, url, ctx);
+    if (m && HANDLERS[m[1]]) return runCached(unwrap(HANDLERS[m[1]]), request, url, ctx);
     if (url.pathname === "/" || url.pathname === "/health")
       return Response.json({ ok: true, service: "aayush-tv-minter", host: "cloudflare-workers" },
         { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } });
