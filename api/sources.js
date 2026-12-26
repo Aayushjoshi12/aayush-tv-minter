@@ -294,9 +294,18 @@ async function servePlayerMint(req, res, q) {
     if (k.startsWith("pq_")) up.searchParams.set(k.slice(3), String(v));
   }
   try {
-    const r = await fetch(up.href, {
-      headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin },
-    });
+    // Forward method/body: some mints are POST; a bare GET
+    // forward (and the handler 405 below) starved the ticket.
+    const method = String(req.method || "GET").toUpperCase();
+    const headers = { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin };
+    let reqBody;
+    if (method !== "GET" && method !== "HEAD" && req.body != null && req.body !== "") {
+      const ct = String((req.headers && (req.headers["content-type"] || req.headers["Content-Type"])) || "");
+      if (typeof req.body === "string") { reqBody = req.body; if (ct) headers["Content-Type"] = ct; }
+      else if (ct.includes("application/x-www-form-urlencoded")) { reqBody = new URLSearchParams(req.body).toString(); headers["Content-Type"] = ct; }
+      else { reqBody = JSON.stringify(req.body); headers["Content-Type"] = ct || "application/json"; }
+    }
+    const r = await fetch(up.href, { method, headers, body: reqBody });
     const body = await r.text();
     cors(res);
     res.statusCode = r.status;
@@ -4556,7 +4565,7 @@ module.exports = async (req, res) => {
     return;
   }
   // AUDIT-FIX 2026-12-05: reject non-GET methods (was: POST ran the full GET logic)
-  if (req.method !== "GET") {
+  if (req.method !== "GET" && !((req.query || {}).papi === "1" || (req.query || {}).papi === 1)) {
     json(res, 405, { error: "Method not allowed" });
     return;
   }
