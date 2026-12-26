@@ -200,20 +200,24 @@ async function fetchBintvFeed() {
   if (bintvFeedInflight) return bintvFeedInflight;
   bintvFeedInflight = (async () => {
     try {
-      for (const [url, ms] of BINTV_FEED_MIRRORS) {
-        try {
-          const data = JSON.parse(await fetchText(url, ms, 2 * 1024 * 1024));
-          const matches = (data && data.matches) || [];
-          let httpsStreams = 0;
-          for (const ev of matches)
-            for (const st of (ev && ev.streams) || [])
-              if (/^https:\/\//i.test(String((st && st.stream_url) || ""))) httpsStreams++;
-          if (matches.length >= 20 && httpsStreams >= 10) {
-            bintvFeedMemo = { data, at: Date.now() };
-            return data;
-          }
-        } catch { /* next mirror */ }
-      }
+      // Mirrors race in parallel (26 Dec 2026: sequential 4s+3s+3s
+      // exceeded the 6.5s leg cap whenever the first mirror hung,
+      // killing the whole BinTV leg). First plausible payload wins.
+      const plausible = async ([url, ms]) => {
+        const data = JSON.parse(await fetchText(url, ms, 2 * 1024 * 1024));
+        const matches = (data && data.matches) || [];
+        let httpsStreams = 0;
+        for (const ev of matches)
+          for (const st of (ev && ev.streams) || [])
+            if (/^https:\/\//i.test(String((st && st.stream_url) || ""))) httpsStreams++;
+        if (matches.length < 20 || httpsStreams < 10) throw new Error("implausible feed");
+        return data;
+      };
+      try {
+        const data = await Promise.any(BINTV_FEED_MIRRORS.map(plausible));
+        bintvFeedMemo = { data, at: Date.now() };
+        return data;
+      } catch { /* all mirrors failed/implausible */ }
       // All mirrors failed/implausible: stale-if-error up to 3h.
       if (bintvFeedMemo && Date.now() - bintvFeedMemo.at < 3 * 3600 * 1000)
         return bintvFeedMemo.data;
@@ -754,12 +758,24 @@ const SPORT_CHANNELS=[
  [/nba tv/i,'basketball|nba'],[/nfl network|nfl redzone/i,'american football|nfl'],
  [/golf channel/i,'golf'],[/tennis channel/i,'tennis'],
  [/ufc fight pass/i,'mma|ufc|mixed martial'],[/wwe network/i,'wrestling|wwe']];
-function identityOk(src,home,away,sport){
+function identityOk(src,home,away,sport,upcoming){
+ // Upcoming (26 Dec 2026): a channel feed assigned to this exact
+ // fixture row by the upstream schedule IS the programme proof
+ // available before kickoff — the channel is not showing the
+ // match yet, so live programme proof cannot exist. Rejecting
+ // every generic channel (TNT/beIN/SM) left only Willow cricket
+ // upcoming (4 matches) while the feed carried 60 fixtures.
+ // Safety: finalStatus turns a past-kickoff upcoming row finished,
+ // never live, so an upcoming-only server can never play as live;
+ // the live rebuild re-prunes with the strict gate below. Pair
+ // match, sport conflict and overlapping-channel conflict
+ // (_conflict) still reject.
  if(!src||src._conflict) return false;
  if(src._eh&&src._ea&&home&&away&&
    !((namesMatch(src._eh,home)&&namesMatch(src._ea,away))||
      (namesMatch(src._eh,away)&&namesMatch(src._ea,home)))) return false;
  if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||'')) return false;
+ if(upcoming) return true;
  if(src._keepChannel) return true;
  if(!isChannelFeed(src)) return true; // event-specific collector, pair above
  const prog=String(src._programme||'');
@@ -770,8 +786,8 @@ function identityOk(src,home,away,sport){
  const sp=String(sport||src._esport||'').toLowerCase();
  return SPORT_CHANNELS.some(([re,want])=>re.test(ch)&&new RegExp(want,'i').test(sp));
 }
-function identityFilter(sources,home,away,sport){
- return sources.filter((x)=>identityOk(x,home,away,sport));
+function identityFilter(sources,home,away,sport,upcoming){
+ return sources.filter((x)=>identityOk(x,home,away,sport,upcoming));
 }
 async function dropDeadEmbedUrls(sources, home, away, sport) {
   // Verified ONLY: identity-proven AND playable-proven. No soft
@@ -3573,7 +3589,13 @@ async function collectHuribatas() {
   if (huriMemo.out && Date.now() - huriMemo.ts < EMBED_LEG_MEMO_MS) {
     return cloneEntries(huriMemo.out);
   }
-  const games = await fetchHuribatasGames();
+  let games;
+  try { games = await fetchHuribatasGames(); }
+  catch (e) {
+    if (huriMemo.out && Date.now() - huriMemo.ts < 10 * 60 * 1000)
+      return cloneEntries(huriMemo.out);
+    throw e;
+  }
   const parsed = [];
   for (const g of games) {
     if (!g || typeof g !== "object") continue;
@@ -3644,20 +3666,23 @@ async function collectDamitv() {
     return cloneEntries(damiMemo.out);
   }
   let data = null;
-  let lastErr = null;
-  const damiT0 = Date.now();
-  for (const api of DAMI_APIS) {
-    // Primary gets most of the 4s leg budget; a mirror is only
-    // worth trying after a fast failure (HTTP/DNS), never after
-    // a slow timeout that already ate the budget.
-    if (data || (lastErr && Date.now() - damiT0 > 1500)) break;
-    try {
-      data = await fetchJson(api, lastErr ? 2000 : 3500);
-    } catch (e) {
-      lastErr = e;
-    }
+  // Mirrors race in parallel (26 Dec 2026: sequential primary
+  // 3.5s timeout ate the leg budget, mirror never tried, list
+  // flipped 126 -> 37). First plausible payload wins.
+  try {
+    data = await Promise.any(DAMI_APIS.map(async (api) => {
+      const d = await fetchJson(api, 3500);
+      if (!d || !Array.isArray(d.streams) || !d.streams.length)
+        throw new Error("implausible dami payload");
+      return d;
+    }));
+  } catch (e) {
+    // Stale-if-error: a memo up to 10 min old beats dropping
+    // ~90 fixtures; serve-time revalidation drops finished rows.
+    if (damiMemo.out && Date.now() - damiMemo.ts < 10 * 60 * 1000)
+      return cloneEntries(damiMemo.out);
+    throw e;
   }
-  if (!data) throw lastErr || new Error("dami api unreachable");
   const categories = Array.isArray(data.streams) ? data.streams : [];
   const out = [];
   for (const cat of categories) {
@@ -4171,7 +4196,7 @@ function cacheSet(key, data) {
 // merged snapshot is still revalidated at serve time, so a
 // reused leg can never resurrect a finished match.
 const legLastGood = new Map();
-const LEG_MAX_AGE_MS = 600000;
+const LEG_MAX_AGE_MS = 1800000; // 30m stale-if-error; revalidation drops finished
 function legMemo(tag, result) {
   const now = Date.now();
   if (result && result.ok && Array.isArray(result.v) && result.v.length) {
@@ -4256,12 +4281,25 @@ async function bintvTrimmedList() {
     if (!byKey.has(k)) byKey.set(k,{e,srcs:[]});
     byKey.get(k).srcs.push({...e.src,_eh:e.home,_ea:e.away,_esport:e.sport||'',_eleague:e.league||''});
   }
+  // Overlapping-channel conflict, same rule as list merge.
+  const claims=new Map();
+  for(const {e,srcs} of byKey.values()) for(const src of srcs){
+    const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+    if(!key) continue; if(!claims.has(key)) claims.set(key,[]);
+    claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live'}); }
+  for(const {e,srcs} of byKey.values()) for(let i=0;i<srcs.length;i++){
+    const src=srcs[i];
+    const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+    const mine=norm(e.home)+'|'+norm(e.away);
+    if(key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<30*60))
+      &&!(titleHasTeam(norm(key),e.home)&&titleHasTeam(norm(key),e.away)))
+      srcs[i]={...src,_conflict:true}; }
   // Same verified-only prune as list/single: browser leg must
   // not re-add dead MPD / wrong-channel servers to the card.
   const matches=await Promise.all([...byKey.values()].map(async({e,srcs})=>{
     const kept=e.status==='live'
       ? await dropDeadEmbedUrls(srcs,e.home,e.away,e.sport)
-      : identityFilter(srcs,e.home,e.away,e.sport);
+      : identityFilter(srcs,e.home,e.away,e.sport,true);
     return {teamA:{name:e.home},teamB:{name:e.away},
       tournament:{name:e.league||''},category:e.sport||'',
       startTime:e.startTs?new Date(e.startTs*1000).toISOString():'',
@@ -4269,6 +4307,35 @@ async function bintvTrimmedList() {
       streams:kept.slice(0,4).map((x)=>({url:x.ref,name:x.quality||''}))};
   }));
   return { matches: matches.filter((m)=>m.streams.length) };
+}
+
+// Cross-egress self-healing (26 Dec 2026): collector legs abort
+// from Azure egress (tvapp/footybite/dami 5s) while Worker egress
+// answers, and vice versa for other legs — list flipped 4 <-> 37
+// <-> 126 depending which host/isolate built it. When a local
+// list build is degraded (<60 matches), ask the peer host (same
+// code, other egress, nofallback=1 stops recursion) and serve
+// its snapshot when it is materially larger. Peer payload is
+// already identity/verified pruned by the same code; serve-time
+// revalidation still applies. No UI/shape change.
+const PEER_LIST_HOSTS = [
+  "https://aayush-tv-minter.aayushjoshi592.workers.dev",
+  "https://minter.balenshah.tech",
+];
+async function peerListFallback(req, localCount) {
+  if (localCount >= 60) return null;
+  const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
+  for (const base of PEER_LIST_HOSTS) {
+    if (selfHost && base.includes(selfHost)) continue;
+    try {
+      const d = await fetchJson(base + "/api/sources?list=1&nofallback=1", 9000);
+      const n = d && Array.isArray(d.matches) ? d.matches.length : 0;
+      if (n >= 8 && n > localCount * 1.4)
+        return { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
+                 buildMs: d.buildMs || {}, peerFallback: true };
+    } catch { /* peer unreachable: keep local */ }
+  }
+  return null;
 }
 
 module.exports = async (req, res) => {
@@ -4424,6 +4491,10 @@ module.exports = async (req, res) => {
     json(res, 502, { error: "Aggregator failed." });
     return;
   }
+  if (listMode && !debug && !(q.nofallback === "1" || q.nofallback === 1)) {
+    const peer = await peerListFallback(req, snapshotCount(built.out)).catch(() => null);
+    if (peer) built = { ...built, out: peer };
+  }
   const kept = !debug && cacheSet(cacheKey, built.out) === false;
   const entryNow = cacheEntry(cacheKey);
   let payload = await revalidateSnapshot(kept && entryNow ? entryNow.data : built.out, listMode, entryNow ? entryNow.ts : Date.now());
@@ -4567,15 +4638,20 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     }
     // Same channel/ref claimed by 2+ live fixtures = programme
     // unproven for all of them (identity gate rejects _conflict).
+    // Conflict = same channel/ref claimed by 2+ fixtures whose
+    // windows overlap (live, or starts <30min apart). Same channel at
+    // different times is a normal schedule, not a conflict.
     const claims=new Map();
-    for(const m of matches){ if(m.status!=='live') continue;
-      m.sources.forEach((src,i)=>{ const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
-        if(!key) return; if(!claims.has(key)) claims.set(key,new Set());
-        claims.get(key).add(norm(m.home)+'|'+norm(m.away)); }); }
+    for(const m of matches){
+      m.sources.forEach((src)=>{ const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+        if(!key) return; if(!claims.has(key)) claims.set(key,[]);
+        claims.get(key).push({id:norm(m.home)+'|'+norm(m.away),startTs:m.startTs||0,live:m.status==='live'}); }); }
     for(const m of matches) m.sources=m.sources.map((src)=>{
       const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
-      return key&&claims.get(key)&&claims.get(key).size>1&&
-        !(titleHasTeam(norm(key),m.home)&&titleHasTeam(norm(key),m.away))
+      const mine=norm(m.home)+'|'+norm(m.away);
+      const clash=key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&
+        (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<30*60));
+      return clash&&!(titleHasTeam(norm(key),m.home)&&titleHasTeam(norm(key),m.away))
         ? {...src,_conflict:true}:src; });
     const outMatches = (await Promise.all(matches
       .map(async (m) => {
@@ -4621,7 +4697,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         // identity-proven servers (not yet playable to probe).
         sources = m.status === "live"
           ? await dropDeadEmbedUrls(sources.slice(0, 10), m.home, m.away, m.sport)
-          : identityFilter(sources, m.home, m.away, m.sport).slice(0, 6);
+          : identityFilter(sources, m.home, m.away, m.sport, true).slice(0, 6);
         sources = stripInternal(sources);
         delete m._rank; delete m._ids;
         delete m._nh;
@@ -4700,7 +4776,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const candSources = hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(ordered)), deadHosts)));
     let singleSources = stripInternal(prelimLive
       ? await dropDeadEmbedUrls(candSources, home, away, qSport)
-      : identityFilter(candSources, home, away, qSport).slice(0, 6));
+      : identityFilter(candSources, home, away, qSport, hits.some((e) => e.startTs && e.startTs * 1000 > Date.now())).slice(0, 6));
     const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
