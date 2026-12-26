@@ -35,7 +35,7 @@ function cacheKeyUrl(url) {
 }
 function cacheableRequest(request, url) {
   if (request.method !== "GET" || request.headers.has("range")) return false;
-  for (const k of ["video", "stream", "hls", "sub"]) if (url.searchParams.has(k)) return false;
+  for (const k of ["video", "stream", "hls", "sub", "player", "papi"]) if (url.searchParams.has(k)) return false;
   return true;
 }
 async function runCached(handler, request, url, ctx) {

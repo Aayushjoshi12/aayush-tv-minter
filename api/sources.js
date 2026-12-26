@@ -173,8 +173,38 @@ function isAdShellEmbed(url) {
     return /(^|\.)ondemand\.st$/.test(h) || /(^|\.)damitv\.st$/.test(h);
   } catch { return false; }
 }
+/* Black-picture fix (26 Dec 2026, Altekma proxy: no ADEX but
+   black). Root causes, all origin/query binding:
+   1. Player reads url/id/name/resolve from location.search.
+      Nesting the embed in ?u= hid every param -> no stream.
+      Proxy URL now carries the original query at top level
+      (phost/ppath say where it came from) + nopop=1, which
+      the shell's own popunder loader honours.
+   2. Ticket mints are referer-bound: /papi/ad-session,
+      /papi/ad-verify, /papi/hls-token, /papi/feed/resolve/*
+      are relative + no ACAO, and <manifest-host>/papi/ch-token
+      403s with a workers.dev referer/origin (200 only with
+      an ondemand.st referer; a browser cannot forge Referer).
+      A fetch shim injected before every player script routes
+      those mints same-origin to ?papi=1 below, which forwards
+      with the player referer and returns the ticket to the
+      browser; manifest/segments still load direct in-browser.
+   3. CSP frame-src 'none' also killed the player's own inner
+      embed variant; frame-src now allows only the player
+      hosts (ADEX/ad frames stay blocked), worker-src blob
+      for the segment worker. */
 function adStrippedPlayerUrl(url) {
-  return PLAYER_PROXY_BASE + "/api/sources?player=1&u=" + encodeURIComponent(String(url));
+  try {
+    const u = new URL(String(url));
+    const q = new URLSearchParams(u.search);
+    q.set("player", "1");
+    q.set("phost", u.hostname);
+    q.set("ppath", u.pathname);
+    if (!q.has("nopop")) q.set("nopop", "1");
+    return PLAYER_PROXY_BASE + "/api/sources?" + q.toString();
+  } catch {
+    return PLAYER_PROXY_BASE + "/api/sources?player=1&u=" + encodeURIComponent(String(url));
+  }
 }
 function stripPlayerAds(html, pageUrl) {
   let out = String(html || "");
@@ -182,11 +212,37 @@ function stripPlayerAds(html, pageUrl) {
   out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|popunder|popads|exoclick|propeller|adsterra|hilltopads|clickadu)[^"']*["'][^>]*>\s*<\/script>/gi, "");
   // Remove ad iframes baked into the shell.
   out = out.replace(/<iframe[^>]+src=["'][^"']*(adex|popunder|exoclick|adsterra)[^"']*["'][^>]*>[\s\S]*?<\/iframe>/gi, "");
-  const origin = (() => { try { return new URL(pageUrl).origin; } catch { return "https://ondemand.st"; } })();
-  const inject = "<base href=\"" + origin + "/\">" +
+  const page = (() => { try { return new URL(pageUrl); } catch { return new URL("https://ondemand.st/player/hls/"); } })();
+  const shim =
+    "<script>(function(){" +
+    "var PH=" + JSON.stringify(page.hostname) + ",PP=" + JSON.stringify(page.pathname) + ";" +
+    "var of=window.fetch;if(!of)return;" +
+    "window.fetch=function(input,init){" +
+    "try{" +
+    "var raw=typeof input==='string'?input:(input&&input.url)||'';" +
+    "var u=new URL(raw,location.href);" +
+    "var mint=/^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';" +
+    "if(mint){" +
+    "var t=new URL('/api/sources',location.href);" +
+    "t.searchParams.set('papi','1');" +
+    "t.searchParams.set('phost',u.hostname);" +
+    "t.searchParams.set('ppath',u.pathname);" +
+    "t.searchParams.set('pref',PH+PP);" +
+    "u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});" +
+    "return of(t.href,Object.assign({},init,{referrerPolicy:'no-referrer'}));" +
+    "}" +
+    "if(/\\.(m3u8|ts|m4s)(\\?|$)/i.test(u.href)){" +
+    "init=Object.assign({},init,{referrerPolicy:'no-referrer'});" +
+    "}" +
+    "}catch(e){}" +
+    "return of(input,init);" +
+    "};" +
+    "})();</script>";
+  const inject = "<base href=\"" + page.origin + "/\">" +
     "<style>#sbWall,.ab-wall{display:none!important}</style>" +
     "<script>window.open=function(){return null;};" +
-    "try{Object.defineProperty(window,'__atvAdStripped',{value:1});}catch(e){}</script>";
+    "try{Object.defineProperty(window,'__atvAdStripped',{value:1});}catch(e){}</script>" +
+    shim;
   if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
   else out = inject + out;
   return out;
@@ -210,12 +266,44 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     res.setHeader("Content-Security-Policy",
       "default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
       "script-src https://ondemand.st https://damitv.st 'unsafe-inline' 'unsafe-eval' blob:; " +
-      "frame-src 'none'; object-src 'none'; " +
+      "worker-src blob: https://ondemand.st https://damitv.st; child-src blob:; " +
+      "frame-src https://ondemand.st https://damitv.st; object-src 'none'; " +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://aayushlife.live");
     res.end(html);
   } catch { jsonNoStore(res, 502, { error: "Player fetch failed." }); }
+}
+/* Ticket-mint forwarder for the shim above. Allowlisted mint
+   paths only; forwards with the player referer the mint is
+   bound to and hands the ticket back to the browser. */
+async function servePlayerMint(req, res, q) {
+  const host = String(q.phost || "").toLowerCase();
+  const path = String(q.ppath || "");
+  const hostOk = /(^|\.)(ondemand\.st|damitv\.st)$/.test(host);
+  const pathOk = /^\/papi\/(ad-session|ad-verify|hls-token|ch-token)$/.test(path) ||
+    /^\/papi\/feed\/resolve\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(path) ||
+    path === "/chat/sup-ok";
+  if (!hostOk || !pathOk) { jsonNoStore(res, 400, { error: "Mint proxy is allowlisted." }); return; }
+  const pref = String(q.pref || "ondemand.st/player/hls/");
+  const refHost = pref.split("/")[0].toLowerCase();
+  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
+    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  const up = new URL("https://" + host + path);
+  for (const [k, v] of Object.entries(q || {})) {
+    if (k.startsWith("pq_")) up.searchParams.set(k.slice(3), String(v));
+  }
+  try {
+    const r = await fetch(up.href, {
+      headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin },
+    });
+    const body = await r.text();
+    cors(res);
+    res.statusCode = r.status;
+    res.setHeader("Content-Type", r.headers.get("content-type") || "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(body);
+  } catch { jsonNoStore(res, 502, { error: "Mint fetch failed." }); }
 }
 
 const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most legs -> 14 matches
@@ -4486,8 +4574,21 @@ module.exports = async (req, res) => {
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
 
+  if (q.papi === "1" || q.papi === 1) {
+    await servePlayerMint(req, res, q);
+    return;
+  }
   if (q.player === "1" || q.player === 1) {
-    await serveStrippedPlayer(req, res, q.u);
+    let rawPlayer = q.u;
+    if (!rawPlayer && q.phost && q.ppath) {
+      const up = new URL("https://" + String(q.phost) + String(q.ppath));
+      for (const [k, v] of Object.entries(q)) {
+        if (["player", "phost", "ppath", "nopop"].includes(k)) continue;
+        up.searchParams.set(k, String(v));
+      }
+      rawPlayer = up.href;
+    }
+    await serveStrippedPlayer(req, res, rawPlayer);
     return;
   }
 
