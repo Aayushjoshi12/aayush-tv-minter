@@ -229,6 +229,7 @@ function stripPlayerAds(html, pageUrl) {
     "var of=window.fetch;" +
     "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.(m3u8|ts|m4s)(\\?|$)/i.test(u.href))init=Object.assign({},init,{referrerPolicy:'no-referrer'});}catch(e){}return of(input,init);};}" +
     "try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};}catch(e){}" +
+    "try{var hb=function(){try{var v=document.querySelector('video');parent.postMessage({atv:'heartbeat',t:Date.now(),playing:!!(v&&!v.paused&&v.currentTime>0),ct:v?v.currentTime:0},'*');}catch(e){}};hb();setInterval(hb,2000);document.addEventListener('DOMContentLoaded',function(){try{var v=document.querySelector('video');if(v){v.muted=true;v.autoplay=true;v.playsInline=true;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}catch(e){}hb();});}catch(e){}" +
     "})();</script>";
   const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<base href=\"" + page.origin + "/\">" +
@@ -263,9 +264,9 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy",
       "default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
-      "script-src https://ondemand.st https://damitv.st 'unsafe-inline' 'unsafe-eval' blob:; " +
-      "worker-src blob: https://ondemand.st https://damitv.st; child-src blob:; " +
-      "frame-src https://ondemand.st https://damitv.st; object-src 'none'; " +
+      "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st 'unsafe-inline' 'unsafe-eval' blob:; " +
+      "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st; child-src blob:; " +
+      "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st; object-src 'none'; " +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://aayushlife.live");
