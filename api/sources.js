@@ -233,7 +233,12 @@ function stripPlayerAds(html, pageUrl) {
   const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<base href=\"" + page.origin + "/\">" +
     "<style>#sbWall,.ab-wall{display:none!important}</style>" +
+    // Hostname-whitelist script in shell document.write()s a
+    // black "Unauthorized Domain" page + close/stop when host
+    // is workers.dev (Blackburn black, Fulham native plays).
+    // Neutralize write/close/stop before it runs; keep server.
     "<script>window.open=function(){return null;};" +
+    "try{document.write=function(){};document.close=function(){};window.stop=function(){};}catch(e){}" +
     "try{Object.defineProperty(window,'__atvAdStripped',{value:1});}catch(e){}</script>" +
     shim;
   if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
