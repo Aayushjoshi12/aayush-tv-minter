@@ -227,9 +227,30 @@ function stripPlayerAds(html, pageUrl) {
     "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';}" +
     "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PH+PP);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
     "var of=window.fetch;" +
-    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.(m3u8|ts|m4s)(\\?|$)/i.test(u.href))init=Object.assign({},init,{referrerPolicy:'no-referrer'});}catch(e){}return of(input,init);};}" +
-    "try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};}catch(e){}" +
-    "try{var hb=function(){try{var v=document.querySelector('video');parent.postMessage({atv:'heartbeat',t:Date.now(),playing:!!(v&&!v.paused&&v.currentTime>0),ct:v?v.currentTime:0},'*');}catch(e){}};hb();setInterval(hb,2000);document.addEventListener('DOMContentLoaded',function(){try{var v=document.querySelector('video');if(v){v.muted=true;v.autoplay=true;v.playsInline=true;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}catch(e){}hb();});}catch(e){}" +
+    "function mproxyUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('mproxy','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PH+PP);return t.href;}" +
+    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.m3u8(\\?|$)/i.test(u.href)){var di=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,di).then(function(r){return r.ok?r:of(mproxyUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});});}if(/\\.(ts|m4s)(\\?|$)/i.test(u.href))init=Object.assign({},init,{referrerPolicy:'no-referrer'});}catch(e){}return of(input,init);};}" +
+    "try{var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);this.__atvManifest=/\\.m3u8(\\?|$)/i.test(u.href)?u:null;if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};XMLHttpRequest.prototype.send=function(body){var xhr=this;if(xhr.__atvManifest&&!xhr.__atvMproxy){xhr.__atvMproxy=1;xhr.addEventListener('loadend',function(){try{if(xhr.status>=400&&xhr.__atvManifest){var mu=xhr.__atvManifest;xhr.__atvManifest=null;XO.call(xhr,'GET',mproxyUrl(mu),true);XS.call(xhr);}}catch(e){}});}return XS.apply(this,arguments);};}catch(e){}" +
+    // Muted-autoplay retry (26 Dec 2026): the player often
+    // creates <video> AFTER DOMContentLoaded, behind a big-play
+    // overlay, so the old one-shot play() missed it and a tap
+    // was needed. Retry play() muted on a schedule + on DOM
+    // mutations/media events, synthetic-click the player's own
+    // play overlay only while nothing is playing, forward
+    // parent clicks (postMessage atv:'play') as unmute+play,
+    // and heartbeat real playing state to the parent watchdog.
+    // Auto retries stop after 45s so a viewer pause sticks.
+    "try{var T0=Date.now(),att=0,lastClk=0;" +
+    "function vids(){var out=[];function walk(r){try{[].forEach.call(r.querySelectorAll('video'),function(v){out.push(v)});[].forEach.call(r.querySelectorAll('*'),function(el){if(el.shadowRoot)walk(el.shadowRoot)});}catch(e){}}walk(document);return out;}" +
+    "function playing(v){return !!(v&&!v.paused&&!v.ended&&v.readyState>=2);}" +
+    "function hb(){try{var vs=vids(),v=vs.filter(playing)[0]||vs[0];parent.postMessage({atv:'heartbeat',t:Date.now(),playing:vs.some(playing),ct:v?v.currentTime:0,ready:v?v.readyState:0,paused:v?v.paused:true,videos:vs.length,attempts:att},'*');}catch(e){}}" +
+    "function clickPlay(){var now=Date.now();if(now-lastClk<1500)return;lastClk=now;var sel='.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.jw-icon-display,[aria-label=\"Play\"],[aria-label=\"play\"],button[class*=\"play\" i],[class*=\"big-play\" i],[class*=\"play-button\" i],[class*=\"playbtn\" i],.play-btn,#playBtn,#playButton';try{var els=document.querySelectorAll(sel);for(var i=0;i<els.length;i++){var el=els[i],r=el.getBoundingClientRect();if(r.width>0&&r.height>0){el.click();return;}}}catch(e){}}" +
+    "function tryPlay(unmute){att++;var vs=vids();vs.forEach(function(v){try{if(unmute){v.muted=false;v.removeAttribute('muted');}else{v.muted=true;v.defaultMuted=true;v.setAttribute('muted','');}v.autoplay=true;v.playsInline=true;v.setAttribute('autoplay','');v.setAttribute('playsinline','');v.preload='auto';if(!v.__atvHook){v.__atvHook=1;['loadedmetadata','loadeddata','canplay'].forEach(function(ev){v.addEventListener(ev,function(){if(Date.now()-T0<45000)tryPlay(false);});});}if(v.paused){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){try{v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}catch(e){}});}}catch(e){}});if(!vs.some(playing))clickPlay();try{[].forEach.call(document.querySelectorAll('iframe'),function(f){try{f.contentWindow.postMessage({atv:'play',unmute:!!unmute},'*');}catch(e){}});}catch(e){}hb();}" +
+    "window.addEventListener('message',function(e){try{if(e.data&&(e.data.atv==='play'||e.data.atv==='click'||e.data.atv==='user-gesture'))tryPlay(!!e.data.unmute);}catch(err){}});" +
+    "document.addEventListener('click',function(){try{vids().forEach(function(v){if(playing(v)){v.muted=false;v.removeAttribute('muted');}});}catch(e){}},true);" +
+    "try{var moT=null;new MutationObserver(function(){if(Date.now()-T0>45000||vids().some(playing))return;clearTimeout(moT);moT=setTimeout(function(){tryPlay(false);},300);}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}" +
+    "[0,250,750,1500,3000,5000,8000,12000,20000,30000].forEach(function(ms){setTimeout(function(){tryPlay(false);},ms);});" +
+    "document.addEventListener('DOMContentLoaded',function(){tryPlay(false);});window.addEventListener('load',function(){tryPlay(false);});" +
+    "hb();setInterval(function(){hb();if(Date.now()-T0<45000&&!vids().some(playing))tryPlay(false);},2000);}catch(e){}" +
     "})();</script>";
   const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<base href=\"" + page.origin + "/\">" +
@@ -400,6 +421,56 @@ async function servePlayerMint(req, res, q) {
     res.setHeader("Cache-Control", "no-store");
     res.end(body);
   } catch { jsonNoStore(res, 502, { error: "Mint fetch failed." }); }
+}
+
+/* Manifest proxy fallback (26 Dec 2026, prepared): direct
+   .m3u8 loads in-browser first (shim above); only if that
+   fails (403 referer/IP-bound manifest) the shim retries
+   through here. We fetch the playlist with the player
+   referer and rewrite variant/segment/key URIs absolute so
+   media still loads direct from the CDN (no segment proxy,
+   no bandwidth burn, server kept, no ads). m3u8-only,
+   https-only, no IP-literal/local hosts. */
+async function serveManifestProxy(req, res, q) {
+  let u;
+  try { u = new URL(String(q.mu || "")); } catch { jsonNoStore(res, 400, { error: "Bad manifest url." }); return; }
+  const host = u.hostname.toLowerCase();
+  if (u.protocol !== "https:" || !/\.m3u8$/i.test(u.pathname) ||
+      !host.includes(".") || /^[0-9.]+$/.test(host) || host.includes(":") ||
+      host === "localhost" || host.endsWith(".local") ||
+      /(^|\.)workers\.dev$/.test(host) || host === "minter.balenshah.tech") {
+    jsonNoStore(res, 400, { error: "Manifest proxy is allowlisted." }); return;
+  }
+  const pref = String(q.pref || "ondemand.st/player/hls/");
+  const refHost = pref.split("/")[0].toLowerCase();
+  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
+    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    let r;
+    try {
+      r = await fetch(u.href, {
+        headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin },
+        signal: ctl.signal,
+      });
+    } finally { clearTimeout(timer); }
+    if (!r.ok) { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); return; }
+    const text = await r.text();
+    if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
+    const abs = (uri) => { try { return new URL(uri, u.href).href; } catch { return uri; } };
+    const out = text.split(/\r?\n/).map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      if (t.startsWith("#")) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + abs(uri) + '"');
+      return abs(t);
+    }).join("\n");
+    cors(res);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(out);
+  } catch { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); }
 }
 
 const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most legs -> 14 matches
@@ -4761,6 +4832,10 @@ module.exports = async (req, res) => {
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
 
+  if (q.mproxy === "1" || q.mproxy === 1) {
+    await serveManifestProxy(req, res, q);
+    return;
+  }
   if (q.papi === "1" || q.papi === 1) {
     await servePlayerMint(req, res, q);
     return;
