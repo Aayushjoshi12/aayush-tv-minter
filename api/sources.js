@@ -151,7 +151,7 @@
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
-const FETCH_MS = 5000;
+const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most legs -> 14 matches
 // 60s (was 30s, 18 Dec 2026 perf audit): a rebuild costs ~3.9s
 // (12 collector legs, slowest ~3.5s) and the list client polls
 // every 45s, so a 30s TTL made almost every origin poll pay the
@@ -289,14 +289,11 @@ async function fetchLivetvWidget() {
   // ate the whole 4s leg cap before the mirror was tried; 902
   // answers in ~1s with the same widget.
   try {
-    html = await fetchText(LIVETV_WIDGET_MIRROR, 2500);
-  } catch (e) {
-    try {
-      html = await fetchText(LIVETV_WIDGET, 1200);
-    } catch (e2) {
-      html = "";
-    }
-  }
+    html = await Promise.any([
+      fetchText(LIVETV_WIDGET_MIRROR, 4500),
+      fetchText(LIVETV_WIDGET, 4500),
+    ]);
+  } catch (e) { html = ""; }
   if (html) {
     livetvMemo = { ts: now, html };
     return html;
@@ -3671,7 +3668,7 @@ async function collectDamitv() {
   // flipped 126 -> 37). First plausible payload wins.
   try {
     data = await Promise.any(DAMI_APIS.map(async (api) => {
-      const d = await fetchJson(api, 3500);
+      const d = await fetchJson(api, 6000);
       if (!d || !Array.isArray(d.streams) || !d.streams.length)
         throw new Error("implausible dami payload");
       return d;
@@ -4284,12 +4281,12 @@ async function bintvTrimmedList() {
   // Overlapping-channel conflict, same rule as list merge.
   const claims=new Map();
   for(const {e,srcs} of byKey.values()) for(const src of srcs){
-    const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+    const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
     if(!key) continue; if(!claims.has(key)) claims.set(key,[]);
     claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live'}); }
   for(const {e,srcs} of byKey.values()) for(let i=0;i<srcs.length;i++){
     const src=srcs[i];
-    const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+    const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
     const mine=norm(e.home)+'|'+norm(e.away);
     if(key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<30*60))
       &&!(titleHasTeam(norm(key),e.home)&&titleHasTeam(norm(key),e.away)))
@@ -4323,14 +4320,14 @@ const PEER_LIST_HOSTS = [
   "https://minter.balenshah.tech",
 ];
 async function peerListFallback(req, localCount) {
-  if (localCount >= 60) return null;
+  if (localCount >= 200) return null;
   const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
   for (const base of PEER_LIST_HOSTS) {
     if (selfHost && base.includes(selfHost)) continue;
     try {
       const d = await fetchJson(base + "/api/sources?list=1&nofallback=1", 9000);
       const n = d && Array.isArray(d.matches) ? d.matches.length : 0;
-      if (n >= 8 && n > localCount * 1.4)
+      if (n >= 8 && n > localCount * 1.15)
         return { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
                  buildMs: d.buildMs || {}, peerFallback: true };
     } catch { /* peer unreachable: keep local */ }
@@ -4524,7 +4521,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // slow leg stretched builds past 10s and starved rebuilds.
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
-  const LEG_TIMEOUT_MS = 6500; // balance: 4s cut slow-but-good legs -> empty/fluctuating list; legs run parallel, client cap 15s
+  const LEG_TIMEOUT_MS = 9000; // balance: 4s cut slow-but-good legs -> empty/fluctuating list; legs run parallel, client cap 15s
   const add = (tag, fn) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
@@ -4549,7 +4546,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // 48 phantom matches with no playable card and shifted server
   // numbering on the rest. Do not re-add without a proven
   // resolve+playback route.
-  add("daddy", collectDaddy);
+  // daddy leg not collected: every dlhd embed is captcha-hidden by hideAdServer, leg only burned 450KB + leg time
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
@@ -4643,11 +4640,11 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     // different times is a normal schedule, not a conflict.
     const claims=new Map();
     for(const m of matches){
-      m.sources.forEach((src)=>{ const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+      m.sources.forEach((src)=>{ const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
         if(!key) return; if(!claims.has(key)) claims.set(key,[]);
         claims.get(key).push({id:norm(m.home)+'|'+norm(m.away),startTs:m.startTs||0,live:m.status==='live'}); }); }
     for(const m of matches) m.sources=m.sources.map((src)=>{
-      const key=String(src._channel||'').toLowerCase()||String(src.ref||'').split('#')[0];
+      const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
       const mine=norm(m.home)+'|'+norm(m.away);
       const clash=key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&
         (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<30*60));
