@@ -216,29 +216,22 @@ function stripPlayerAds(html, pageUrl) {
   const shim =
     "<script>(function(){" +
     "var PH=" + JSON.stringify(page.hostname) + ",PP=" + JSON.stringify(page.pathname) + ";" +
-    "var of=window.fetch;if(!of)return;" +
-    "window.fetch=function(input,init){" +
-    "try{" +
-    "var raw=typeof input==='string'?input:(input&&input.url)||'';" +
-    "var u=new URL(raw,location.href);" +
-    "var mint=/^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';" +
-    "if(mint){" +
-    "var t=new URL('/api/sources',location.href);" +
-    "t.searchParams.set('papi','1');" +
-    "t.searchParams.set('phost',u.hostname);" +
-    "t.searchParams.set('ppath',u.pathname);" +
-    "t.searchParams.set('pref',PH+PP);" +
-    "u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});" +
-    "return of(t.href,Object.assign({},init,{referrerPolicy:'no-referrer'}));" +
-    "}" +
-    "if(/\\.(m3u8|ts|m4s)(\\?|$)/i.test(u.href)){" +
-    "init=Object.assign({},init,{referrerPolicy:'no-referrer'});" +
-    "}" +
-    "}catch(e){}" +
-    "return of(input,init);" +
-    "};" +
+    // Blackburn black (26 Dec): relative mint fetches resolve
+    // against document.baseURI (the <base> = player host), NOT
+    // location.href (workers.dev). Resolving against location
+    // sent phost=workers.dev -> mint proxy 400 -> no ticket ->
+    // black, no ads. Fulham plays because it is native tvapp.
+    // Fix: baseURI resolve + location-host maps to PH, XHR shim
+    // (hls.js uses XHR, not fetch), meta no-referrer below.
+    "var BASE=document.baseURI||location.href;" +
+    "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';}" +
+    "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PH+PP);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
+    "var of=window.fetch;" +
+    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.(m3u8|ts|m4s)(\\?|$)/i.test(u.href))init=Object.assign({},init,{referrerPolicy:'no-referrer'});}catch(e){}return of(input,init);};}" +
+    "try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};}catch(e){}" +
     "})();</script>";
-  const inject = "<base href=\"" + page.origin + "/\">" +
+  const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
+    "<base href=\"" + page.origin + "/\">" +
     "<style>#sbWall,.ab-wall{display:none!important}</style>" +
     "<script>window.open=function(){return null;};" +
     "try{Object.defineProperty(window,'__atvAdStripped',{value:1});}catch(e){}</script>" +
@@ -278,8 +271,15 @@ async function serveStrippedPlayer(req, res, rawUrl) {
    paths only; forwards with the player referer the mint is
    bound to and hands the ticket back to the browser. */
 async function servePlayerMint(req, res, q) {
-  const host = String(q.phost || "").toLowerCase();
+  let host = String(q.phost || "").toLowerCase();
   const path = String(q.ppath || "");
+  // Old shim resolved relative mints against workers.dev and
+  // sent that as phost; map any non-player host to the pref
+  // (player) host instead of 400ing the ticket mint.
+  if (!/(^|\.)(ondemand\.st|damitv\.st)$/.test(host)) {
+    const prefHost = String(q.pref || "").split("/")[0].toLowerCase();
+    if (/(^|\.)(ondemand\.st|damitv\.st)$/.test(prefHost)) host = prefHost;
+  }
   const hostOk = /(^|\.)(ondemand\.st|damitv\.st)$/.test(host);
   const pathOk = /^\/papi\/(ad-session|ad-verify|hls-token|ch-token)$/.test(path) ||
     /^\/papi\/feed\/resolve\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(path) ||
