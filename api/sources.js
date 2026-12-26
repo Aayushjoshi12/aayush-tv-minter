@@ -151,6 +151,73 @@
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
+
+/* Ad-strip player proxy (26 Dec 2026, Altekma v Fenerbahce
+   volleyball: ADEX "Verify you are human" wall). User rule:
+   do NOT remove the server, remove the ads. The dami/huri
+   embed shell (ondemand.st) loads its ad/verify stack from
+   /js/ef-loader.min.js (obfuscated; ADEX verify iframe +
+   popunder loader inline) and refuses sandboxed iframes
+   (ab-wall), so sandbox/shield alone cannot strip it and
+   the inner .m3u8 403s outside the player (token-bound).
+   Fix keeping the server: serve the SAME player page from
+   here with the ad loader script removed, popunder stubbed,
+   sandbox wall hidden, and a CSP that blocks ad frames and
+   third-party ad scripts (frame-src none kills the ADEX
+   verify iframe; script-src only the player's own hosts).
+   Stream/media/connect stay open so playback is unchanged. */
+const PLAYER_PROXY_BASE = "https://aayush-tv-minter.aayushjoshi592.workers.dev";
+function isAdShellEmbed(url) {
+  try {
+    const h = new URL(String(url || "")).hostname.toLowerCase();
+    return /(^|\.)ondemand\.st$/.test(h) || /(^|\.)damitv\.st$/.test(h);
+  } catch { return false; }
+}
+function adStrippedPlayerUrl(url) {
+  return PLAYER_PROXY_BASE + "/api/sources?player=1&u=" + encodeURIComponent(String(url));
+}
+function stripPlayerAds(html, pageUrl) {
+  let out = String(html || "");
+  // Remove ad/verify loader scripts (ef-loader = ADEX stack).
+  out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|popunder|popads|exoclick|propeller|adsterra|hilltopads|clickadu)[^"']*["'][^>]*>\s*<\/script>/gi, "");
+  // Remove ad iframes baked into the shell.
+  out = out.replace(/<iframe[^>]+src=["'][^"']*(adex|popunder|exoclick|adsterra)[^"']*["'][^>]*>[\s\S]*?<\/iframe>/gi, "");
+  const origin = (() => { try { return new URL(pageUrl).origin; } catch { return "https://ondemand.st"; } })();
+  const inject = "<base href=\"" + origin + "/\">" +
+    "<style>#sbWall,.ab-wall{display:none!important}</style>" +
+    "<script>window.open=function(){return null;};" +
+    "try{Object.defineProperty(window,'__atvAdStripped',{value:1});}catch(e){}</script>";
+  if (/<head[^>]*>/i.test(out)) out = out.replace(/<head[^>]*>/i, (m) => m + inject);
+  else out = inject + out;
+  return out;
+}
+async function serveStrippedPlayer(req, res, rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || "")); } catch { jsonNoStore(res, 400, { error: "Bad player url." }); return; }
+  if (u.protocol !== "https:" || !isAdShellEmbed(u.href)) {
+    jsonNoStore(res, 400, { error: "Player proxy is allowlisted." }); return;
+  }
+  try {
+    const r = await fetch(u.href, {
+      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
+    });
+    if (!r.ok) { jsonNoStore(res, 502, { error: "Player fetch failed." }); return; }
+    const html = stripPlayerAds(await r.text(), u.href);
+    cors(res);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy",
+      "default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
+      "script-src https://ondemand.st https://damitv.st 'unsafe-inline' 'unsafe-eval' blob:; " +
+      "frame-src 'none'; object-src 'none'; " +
+      "connect-src https: wss:; media-src https: blob: data:; " +
+      "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
+      "frame-ancestors https://balenshah.tech https://aayushlife.live");
+    res.end(html);
+  } catch { jsonNoStore(res, 502, { error: "Player fetch failed." }); }
+}
+
 const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most legs -> 14 matches
 // 60s (was 30s, 18 Dec 2026 perf audit): a rebuild costs ~3.9s
 // (12 collector legs, slowest ~3.5s) and the list client polls
@@ -2424,12 +2491,13 @@ async function resolveSource(kind, ref, iframeUrl) {
     }
     case "huri":
     case "dami":
-      // Embed-only, deliberately unprobed: huri URLs carry DRM
-      // keys in the query (never fetched/logged server-side) and
-      // dami embeds 403 direct fetches while still framing.
-      return ref && String(ref).startsWith("http")
-        ? { kind: "iframe", url: String(ref) }
-        : null;
+      // Keep the server, strip its ads: ondemand/damitv shells
+      // play through the ad-stripped player proxy above (ADEX
+      // verify/popunder removed, CSP blocks ad frames). Other
+      // huri/dami refs keep the direct embed route.
+      if (!ref || !String(ref).startsWith("http")) return null;
+      return { kind: "iframe",
+        url: isAdShellEmbed(ref) ? adStrippedPlayerUrl(ref) : String(ref) };
     case "fly":
     case "iframe":
       if (ref && String(ref).startsWith("http") && (await probeEmbedUrl(String(ref)))) return null;
@@ -4417,6 +4485,11 @@ module.exports = async (req, res) => {
   const listMode = q.list === "1" || q.list === 1;
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
+
+  if (q.player === "1" || q.player === 1) {
+    await serveStrippedPlayer(req, res, q.u);
+    return;
+  }
 
   // Click-time resolver: mint a directly playable link for one
   // source. Not cached, and deliberately outside the list/single
