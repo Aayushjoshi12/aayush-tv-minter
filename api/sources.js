@@ -777,7 +777,7 @@ function identityOk(src,home,away,sport,upcoming){
  if(!isChannelFeed(src)) return true; // event-specific collector, pair above
  const prog=String(src._programme||'');
  if(prog&&titleHasTeam(norm(prog),home)&&titleHasTeam(norm(prog),away)) return true;
- const ch=String(src._channel||(src.kind==='cdnlivetv'?String(src.ref||'').split('||')[0]:''));
+ const ch=String(channelNameOf(src)||(src.kind==='cdnlivetv'?String(src.ref||'').split('||')[0]:''));
  const label=ch+' '+String(src.ref||'').replace(/[-_/]+/g,' ');
  if(titleHasTeam(norm(label),home)&&titleHasTeam(norm(label),away)) return true;
  const sp=String(sport||src._esport||'').toLowerCase();
@@ -843,7 +843,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // Nothing verified (probe timeouts/upstream blip): keep best
   // 3 identity-proven soft servers instead of an empty/black
   // card. Dead (ADEX/verify/refused) never falls back.
-  return scored.filter((x)=>x.v==='soft').sort(byRank).slice(0,3).map((x)=>x.s);
+  return scored.filter((x)=>x.v==='soft'&&!isChannelFeed(x.s)).sort(byRank).slice(0,3).map((x)=>x.s); // unverified channel = wrong-match risk, honest empty
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -3832,8 +3832,17 @@ function isDaddy(src) {
 // embeds (YouTube etc.), and the motorsport Sky F1 channel
 // exception (schedule-proven, _keepChannel). Honest smaller
 // live count over wrong match.
+function channelNameOf(src){
+  if(src&&src._channel) return String(src._channel);
+  try{return new URL(String((src&&src.ref)||"")).searchParams.get("name")||"";}catch(e){return "";}
+}
 function isChannelFeed(src) {
   if (!src || src._keepChannel) return false;
+  // dami embeds are channel-mapped in advance (name=Willow Cricket
+  // etc.), not event streams: Sydney Sixers Server 1 played the
+  // wrong cricket because dami bypassed the channel gate entirely.
+  if (src.kind === "dami") return true;
+  if (src.kind === "huri" && channelNameOf(src)) return true;
   if (["livetv", "cdnlivetv", "zico", "bintv", "fly"].includes(src.kind)) return true;
   if (src.kind === "ppv" || src.kind === "taifood") {
     const slug = String(src.ref || "").replace(/^https?:\/\/[^/]+\/embed\//, "");
@@ -4281,14 +4290,14 @@ async function bintvTrimmedList() {
   // Overlapping-channel conflict, same rule as list merge.
   const claims=new Map();
   for(const {e,srcs} of byKey.values()) for(const src of srcs){
-    const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
+    const key=channelNameOf(src)?channelNameOf(src).toLowerCase():String(src.ref||'').split('#')[0];
     if(!key) continue; if(!claims.has(key)) claims.set(key,[]);
-    claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live'}); }
+    claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''}); }
   for(const {e,srcs} of byKey.values()) for(let i=0;i<srcs.length;i++){
     const src=srcs[i];
-    const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
+    const key=channelNameOf(src)?channelNameOf(src).toLowerCase():String(src.ref||'').split('#')[0];
     const mine=norm(e.home)+'|'+norm(e.away);
-    if(key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<30*60))
+    if(key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(e.sport||''))?4*3600:30*60)))
       &&!(titleHasTeam(norm(key),e.home)&&titleHasTeam(norm(key),e.away)))
       srcs[i]={...src,_conflict:true}; }
   // Same verified-only prune as list/single: browser leg must
@@ -4640,14 +4649,14 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     // different times is a normal schedule, not a conflict.
     const claims=new Map();
     for(const m of matches){
-      m.sources.forEach((src)=>{ const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
+      m.sources.forEach((src)=>{ const key=channelNameOf(src)?channelNameOf(src).toLowerCase():String(src.ref||'').split('#')[0];
         if(!key) return; if(!claims.has(key)) claims.set(key,[]);
-        claims.get(key).push({id:norm(m.home)+'|'+norm(m.away),startTs:m.startTs||0,live:m.status==='live'}); }); }
+        claims.get(key).push({id:norm(m.home)+'|'+norm(m.away),startTs:m.startTs||0,live:m.status==='live',sport:m.sport||''}); }); }
     for(const m of matches) m.sources=m.sources.map((src)=>{
-      const key=(['bintv','cdnlivetv','livetv'].includes(src.kind)&&src._channel)?String(src._channel).toLowerCase():String(src.ref||'').split('#')[0];
+      const key=channelNameOf(src)?channelNameOf(src).toLowerCase():String(src.ref||'').split('#')[0];
       const mine=norm(m.home)+'|'+norm(m.away);
       const clash=key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&
-        (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<30*60));
+        (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(m.sport||''))?4*3600:30*60)));
       return clash&&!(titleHasTeam(norm(key),m.home)&&titleHasTeam(norm(key),m.away))
         ? {...src,_conflict:true}:src; });
     const outMatches = (await Promise.all(matches
@@ -4762,6 +4771,18 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         hits.push({ src: qCh, startTs: null, status: "" });
       }
     }
+    // Single/player path: same overlapping-channel conflict as
+    // list (was missing — list pruned wrong channel, player
+    // re-added it as Server 1). Claims from ALL entries.
+    const _claims=new Map();
+    for(const e of all){const key=channelNameOf(e.src)?channelNameOf(e.src).toLowerCase():String(e.src.ref||'').split('#')[0];
+      if(!key)continue;if(!_claims.has(key))_claims.set(key,[]);
+      _claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''});}
+    for(const e of hits){const key=channelNameOf(e.src)?channelNameOf(e.src).toLowerCase():String(e.src.ref||'').split('#')[0];
+      const mine=norm(e.home||home)+'|'+norm(e.away||away);
+      if(key&&(_claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(e.sport||''))?4*3600:30*60)))
+        &&!(titleHasTeam(norm(key),home)&&titleHasTeam(norm(key),away)))
+        e.src={...e.src,_conflict:true};}
     const ordered = hits
       .map((e) => ({ src: {...e.src,_eh:e.home||home,_ea:e.away||away,_esport:e.sport||'',_eleague:e.league||''}, r: rankKey(e.src) }))
       .sort((a, b) => a.r - b.r)
