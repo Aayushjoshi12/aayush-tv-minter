@@ -2709,7 +2709,7 @@ async function resolveSource(kind, ref, iframeUrl) {
    0.6-1.3s of pure RTT; native mints chain fetches).
    Concurrent identical resolves share ONE mint; the result
    is then reused briefly — deterministic embed/transform
-   kinds 60s, minted native kinds 12s (inside token life;
+   kinds 60s, minted native kinds 5s (inside token life;
    the player re-resolves on refresh), failures 3s so a
    burst does not stampede but recovery is fast. Downstream
    stays no-store; papi/player tickets are not this path.
@@ -2719,8 +2719,8 @@ const resolveInflight = new Map(); // key -> Promise<val>
 function resolveTtlMs(kind, val) {
   if (!val) return 3000;
   if (["huri", "dami", "hls", "dash"].includes(kind)) return 60000;
-  if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 12s below
-  return 12000;
+  if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
+  return 5000;
 }
 async function resolveSourceCached(kind, ref, iframeUrl) {
   const key = kind + "|" + String(ref || "") + "|" + String(iframeUrl || "");
@@ -4514,6 +4514,7 @@ const CACHE_MAX_KEYS = 50;
 const SNAPSHOT_STALE_MS = 120000;
 const SNAPSHOT_MAX_MS = 600000;
 const buildsInFlight = new Map();
+const degradedRetryAt = new Map(); // key -> ts; serve last-good, no rebuild stampede
 function cacheEntry(key) {
   return cache.get(key) || null;
 }
@@ -4873,6 +4874,14 @@ module.exports = async (req, res) => {
   // filtered) up to 10 min.
   if (!debug) {
     const entry = cacheEntry(cacheKey);
+    // Degraded-build backoff: last rebuild was dropped by the
+    // last-good guard; serve revalidated last-good for 15s
+    // instead of paying a full rebuild on every poll.
+    if (entry && Date.now() - entry.ts < SNAPSHOT_MAX_MS &&
+        Date.now() < (degradedRetryAt.get(cacheKey) || 0)) {
+      json(res, 200, paginate(await revalidateSnapshot(entry.data, listMode, entry.ts), q));
+      return;
+    }
     if (entry && Date.now() - entry.ts < CACHE_TTL_MS) {
       const _p = paginate(await revalidateSnapshot(entry.data, listMode, entry.ts), q); res.setHeader("Server-Timing", "total;dur=" + (Date.now() - _reqT0) + ", cache;desc=hit"); console.log(JSON.stringify({ t: "sources", mode: listMode ? "list" : "single", cache: "hit", ms: Date.now() - _reqT0, count: _p.matches ? _p.matches.length : 0, total: _p.total || 0 })); json(res, 200, _p);
       return;
@@ -4916,6 +4925,8 @@ module.exports = async (req, res) => {
     if (peer) built = { ...built, out: peer };
   }
   const kept = !debug && cacheSet(cacheKey, built.out) === false;
+  if (kept) degradedRetryAt.set(cacheKey, Date.now() + 15000);
+  else if (!debug) degradedRetryAt.delete(cacheKey);
   const entryNow = cacheEntry(cacheKey);
   let payload = await revalidateSnapshot(kept && entryNow ? entryNow.data : built.out, listMode, entryNow ? entryNow.ts : Date.now());
   if (kept) payload = { ...payload, stale: true, degradedBuildDropped: true };

@@ -35,7 +35,10 @@ function cacheKeyUrl(url) {
 }
 function cacheableRequest(request, url) {
   if (request.method !== "GET" || request.headers.has("range")) return false;
-  for (const k of ["video", "stream", "hls", "sub", "player", "papi"]) if (url.searchParams.has(k)) return false;
+  // resolve/debug bypass cache AND dedupe here (signed mints,
+  // debug token never in a key); sources handler dedupes
+  // identical resolves server-side with a 5s minted TTL.
+  for (const k of ["video", "stream", "hls", "sub", "player", "papi", "resolve", "debug", "debug_token"]) if (url.searchParams.has(k)) return false;
   return true;
 }
 async function runCached(handler, request, url, ctx) {
@@ -45,6 +48,9 @@ async function runCached(handler, request, url, ctx) {
   const hit = await cache.match(key).catch(() => null);
   if (hit) {
     const h = new Headers(hit.headers);
+    // Stored copy carries internal max-age for Cache API TTL;
+    // browsers must see the handler's original policy.
+    h.set("cache-control", "public, max-age=0, s-maxage=10, stale-while-revalidate=20");
     h.set("x-atv-cache", "hit");
     return new Response(hit.body, { status: hit.status, headers: h });
   }
@@ -57,7 +63,16 @@ async function runCached(handler, request, url, ctx) {
     const cc = resp.headers.get("cache-control") || "";
     const m = cc.match(/s-maxage=(\d+)/);
     const ttl = m ? Math.min(Number(m[1]), 3600) : 0;
-    if (resp.status === 200 && ttl >= 2 && !/no-store|private/.test(cc)) {
+    let storeOk = resp.status === 200 && ttl >= 2 && !/no-store|private/.test(cc);
+    if (storeOk && url.pathname === "/api/sources") {
+      // Never edge-store empty list/bintv/single payloads.
+      try {
+        const d = await resp.clone().json();
+        if ((Array.isArray(d.matches) && !d.matches.length) ||
+            (Array.isArray(d.sources) && !d.sources.length)) storeOk = false;
+      } catch {}
+    }
+    if (storeOk) {
       const stored = resp.clone();
       const h = new Headers(stored.headers);
       h.set("cache-control", `public, max-age=${ttl}`);
@@ -66,7 +81,7 @@ async function runCached(handler, request, url, ctx) {
     return resp;
   })();
   INFLIGHT.set(key, work);
-  try { return await work; } finally { INFLIGHT.delete(key); }
+  try { return await work; } finally { if (INFLIGHT.get(key) === work) INFLIGHT.delete(key); }
 }
 
 // Static indexes live in public/ on GitHub; serve via raw with the
