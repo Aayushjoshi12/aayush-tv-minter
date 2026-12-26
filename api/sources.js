@@ -246,6 +246,90 @@ function stripPlayerAds(html, pageUrl) {
   else out = inject + out;
   return out;
 }
+/* Player HTML template cache (26 Dec 2026, parallel speed):
+   the shell was fetched + regex-stripped (~233KB) on EVERY
+   tap/retry. Match identity lives in location.search (the
+   shell reads url/id/name/resolve at runtime) and tickets
+   are minted per-viewer via papi below (never cached), so
+   the stripped shell is cacheable — but only once proven:
+   exact-URL entries serve for 60s; a host+path template is
+   served across matches ONLY after two different query
+   strings produced byte-identical stripped HTML (learned
+   equivalence, rechecked on every fill; a differing fill
+   disables cross-match serving for 10 min). Ad/verify walls
+   are never cached, downstream stays no-store, CSP is set
+   fresh per serve, and a stale shell (<=10 min) beats a
+   502 when upstream hangs/fails. Servers kept, ads stripped
+   once at fill time so they cannot reappear per serve. */
+const playerExactCache = new Map(); // exactUrl -> {ts, html}
+const playerTemplate = new Map(); // host+path -> {ts, html, query, verified, unsafeUntil}
+const playerInflight = new Map(); // exactUrl -> Promise<html>
+const PLAYER_CACHE_MS = 60000;
+const PLAYER_STALE_MS = 600000;
+function playerCacheable(html) {
+  return html.length > 1000 &&
+    !/<script[^>]+src=["'][^"']*ef-loader/i.test(html) &&
+    !/verify you are human/i.test(html);
+}
+async function fetchStrippedPlayer(u) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch(u.href, {
+      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
+      signal: ctl.signal,
+    });
+    if (!r.ok) return null;
+    return stripPlayerAds(await r.text(), u.href);
+  } finally { clearTimeout(timer); }
+}
+async function strippedPlayerHtml(u) {
+  const exactKey = u.href;
+  const tplKey = u.hostname.toLowerCase() + u.pathname;
+  const now = Date.now();
+  const exact = playerExactCache.get(exactKey);
+  if (exact && now - exact.ts < PLAYER_CACHE_MS) return exact.html;
+  const tpl = playerTemplate.get(tplKey);
+  if (tpl && tpl.verified && now - tpl.ts < PLAYER_CACHE_MS &&
+      !(tpl.unsafeUntil && now < tpl.unsafeUntil)) return tpl.html;
+  if (playerInflight.has(exactKey)) return playerInflight.get(exactKey);
+  const work = (async () => {
+    let html = null;
+    try { html = await fetchStrippedPlayer(u); } catch { html = null; }
+    if (html == null) {
+      // Stale-if-error: same exact URL first, then a verified
+      // template; never a cross-match guess.
+      if (exact && Date.now() - exact.ts < PLAYER_STALE_MS) return exact.html;
+      const t2 = playerTemplate.get(tplKey);
+      if (t2 && t2.verified && Date.now() - t2.ts < PLAYER_STALE_MS) return t2.html;
+      return null;
+    }
+    if (playerCacheable(html)) {
+      if (playerExactCache.size >= 100 && !playerExactCache.has(exactKey))
+        playerExactCache.delete(playerExactCache.keys().next().value);
+      playerExactCache.set(exactKey, { ts: Date.now(), html });
+      const prev = playerTemplate.get(tplKey);
+      if (!prev || prev.html === html) {
+        playerTemplate.set(tplKey, {
+          ts: Date.now(), html, query: u.search,
+          // Verified only when a DIFFERENT query produced the
+          // identical stripped shell.
+          verified: !!(prev && (prev.verified || prev.query !== u.search)),
+          unsafeUntil: 0,
+        });
+      } else {
+        // Shell varies per match: exact-URL cache only.
+        playerTemplate.set(tplKey, {
+          ts: Date.now(), html, query: u.search,
+          verified: false, unsafeUntil: Date.now() + PLAYER_STALE_MS,
+        });
+      }
+    }
+    return html;
+  })();
+  playerInflight.set(exactKey, work);
+  try { return await work; } finally { playerInflight.delete(exactKey); }
+}
 async function serveStrippedPlayer(req, res, rawUrl) {
   let u;
   try { u = new URL(String(rawUrl || "")); } catch { jsonNoStore(res, 400, { error: "Bad player url." }); return; }
@@ -253,11 +337,8 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     jsonNoStore(res, 400, { error: "Player proxy is allowlisted." }); return;
   }
   try {
-    const r = await fetch(u.href, {
-      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
-    });
-    if (!r.ok) { jsonNoStore(res, 502, { error: "Player fetch failed." }); return; }
-    const html = stripPlayerAds(await r.text(), u.href);
+    const html = await strippedPlayerHtml(u);
+    if (html == null) { jsonNoStore(res, 502, { error: "Player fetch failed." }); return; }
     cors(res);
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -1018,7 +1099,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
       const resolved=await Promise.race([
-        resolveSource(s.kind,s.ref,s.iframe).catch(()=>null),
+        resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
         new Promise((res)=>setTimeout(()=>res(null),4000))]);
       const u=resolved&&String(resolved.url||'');
       if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) r=await probeManifestPlayable(u,extras);
@@ -1205,7 +1286,8 @@ function json(res, status, obj) {
   res.end(body);
 }
 
-// Resolved links are signed and time-limited: never cached.
+// Resolved links are signed/time-limited: no-store downstream
+// (brief server-side dedupe only, see resolveSourceCached).
 function jsonNoStore(res, status, obj) {
   cors(res);
   res.setHeader("Cache-Control", "no-store");
@@ -2619,6 +2701,49 @@ async function resolveSource(kind, ref, iframeUrl) {
     default:
       return null;
   }
+}
+
+/* Resolve dedupe + short cache (26 Dec 2026, parallel speed):
+   a tap race + retry + list-probe could mint the same source
+   several times at once (dami transform alone measured
+   0.6-1.3s of pure RTT; native mints chain fetches).
+   Concurrent identical resolves share ONE mint; the result
+   is then reused briefly — deterministic embed/transform
+   kinds 60s, minted native kinds 12s (inside token life;
+   the player re-resolves on refresh), failures 3s so a
+   burst does not stampede but recovery is fast. Downstream
+   stays no-store; papi/player tickets are not this path.
+   Servers kept, ad-strip routing unchanged. */
+const resolveCache = new Map(); // key -> {ts, ttl, val}
+const resolveInflight = new Map(); // key -> Promise<val>
+function resolveTtlMs(kind, val) {
+  if (!val) return 3000;
+  if (["huri", "dami", "hls", "dash"].includes(kind)) return 60000;
+  if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 12s below
+  return 12000;
+}
+async function resolveSourceCached(kind, ref, iframeUrl) {
+  const key = kind + "|" + String(ref || "") + "|" + String(iframeUrl || "");
+  const hit = resolveCache.get(key);
+  if (hit && Date.now() - hit.ts < hit.ttl)
+    return hit.val ? JSON.parse(JSON.stringify(hit.val)) : null;
+  if (resolveInflight.has(key)) {
+    const shared = await resolveInflight.get(key).catch(() => null);
+    return shared ? JSON.parse(JSON.stringify(shared)) : null;
+  }
+  const work = (async () => {
+    let val = null;
+    try { val = await resolveSource(kind, ref, iframeUrl); } catch { val = null; }
+    if (resolveCache.size >= 500 && !resolveCache.has(key))
+      resolveCache.delete(resolveCache.keys().next().value);
+    resolveCache.set(key, { ts: Date.now(), ttl: resolveTtlMs(kind, val), val });
+    return val;
+  })();
+  resolveInflight.set(key, work);
+  try {
+    const val = await work;
+    return val ? JSON.parse(JSON.stringify(val)) : null;
+  } finally { resolveInflight.delete(key); }
 }
 
 // --- upstream collectors -------------------------------------------
@@ -4532,6 +4657,38 @@ async function bintvTrimmedList() {
   }));
   return { matches: matches.filter((m)=>m.streams.length) };
 }
+/* List cache (26 Dec 2026, parallel speed): ?bintv=1 had NO
+   cache/dedupe — every browser-leg poll re-collected and
+   re-pruned, and the 6s handler race abandoned (not shared)
+   the work. 30s fresh + in-flight dedupe + last-good
+   stale-if-error/empty (<=10 min); shape/count unchanged. */
+let bintvTrimMemo = { ts: 0, payload: null };
+let bintvTrimInflight = null;
+async function bintvTrimmedListCached() {
+  const now = Date.now();
+  if (bintvTrimMemo.payload && now - bintvTrimMemo.ts < 30000)
+    return bintvTrimMemo.payload;
+  if (bintvTrimInflight) return bintvTrimInflight;
+  bintvTrimInflight = (async () => {
+    try {
+      const payload = await bintvTrimmedList();
+      const n = payload && Array.isArray(payload.matches) ? payload.matches.length : 0;
+      const prev = bintvTrimMemo.payload;
+      const pn = prev && Array.isArray(prev.matches) ? prev.matches.length : 0;
+      if (n > 0 && !(pn > 0 && n < pn * 0.6 && Date.now() - bintvTrimMemo.ts < 600000)) {
+        bintvTrimMemo = { ts: Date.now(), payload };
+        return payload;
+      }
+      if (prev && Date.now() - bintvTrimMemo.ts < 600000) return prev;
+      return payload;
+    } catch (e) {
+      if (bintvTrimMemo.payload && Date.now() - bintvTrimMemo.ts < 600000)
+        return bintvTrimMemo.payload;
+      throw e;
+    } finally { bintvTrimInflight = null; }
+  })();
+  return bintvTrimInflight;
+}
 
 // Cross-egress self-healing (26 Dec 2026): collector legs abort
 // from Azure egress (tvapp/footybite/dami 5s) while Worker egress
@@ -4546,19 +4703,33 @@ const PEER_LIST_HOSTS = [
   "https://aayush-tv-minter.aayushjoshi592.workers.dev",
   "https://minter.balenshah.tech",
 ];
+let peerListMemo = { ts: 0, payload: null };
 async function peerListFallback(req, localCount) {
   if (localCount >= 200) return null;
+  // List cache: a healthy local list (>=60) only re-asks the
+  // peer every 5 min (the serial peer fetch taxed every 60s
+  // rebuild); a cached larger peer payload reuses for 60s.
+  // A degraded local list (<60) always asks immediately.
+  const peerAge = Date.now() - peerListMemo.ts;
+  if (peerListMemo.payload && peerAge < 60000 &&
+      snapshotCount(peerListMemo.payload) > localCount * 1.15)
+    return peerListMemo.payload;
+  if (localCount >= 60 && peerAge < 300000) return null;
   const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
   for (const base of PEER_LIST_HOSTS) {
     if (selfHost && base.includes(selfHost)) continue;
     try {
       const d = await fetchJson(base + "/api/sources?list=1&nofallback=1", 9000);
       const n = d && Array.isArray(d.matches) ? d.matches.length : 0;
-      if (n >= 8 && n > localCount * 1.15)
-        return { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
+      if (n >= 8 && n > localCount * 1.15) {
+        const payload = { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
                  buildMs: d.buildMs || {}, peerFallback: true };
+        peerListMemo = { ts: Date.now(), payload };
+        return payload;
+      }
     } catch { /* peer unreachable: keep local */ }
   }
+  peerListMemo = { ts: Date.now(), payload: null };
   return null;
 }
 
@@ -4608,8 +4779,9 @@ module.exports = async (req, res) => {
   }
 
   // Click-time resolver: mint a directly playable link for one
-  // source. Not cached, and deliberately outside the list/single
-  // cache below — every call mints fresh.
+  // source. Outside the list/single cache below; identical
+  // concurrent resolves dedupe and reuse briefly server-side
+  // (resolveSourceCached), downstream stays no-store.
   if (q.resolve === "1" || q.resolve === 1) {
     const kind = String(q.kind || "").toLowerCase();
     const rawRef = String(q.ref || "");
@@ -4643,10 +4815,10 @@ module.exports = async (req, res) => {
       // for 20-30s (observed 22 Dec 2026) — fail fast instead.
       const r = kind === "bintv"
         ? await Promise.race([
-            resolveSource(kind, ref, iframeUrl),
+            resolveSourceCached(kind, ref, iframeUrl),
             new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
           ])
-        : await resolveSource(kind, ref, iframeUrl);
+        : await resolveSourceCached(kind, ref, iframeUrl);
       if (!r) {
         jsonNoStore(res, 502, { error: "Could not resolve this source." });
         return;
@@ -4661,7 +4833,7 @@ module.exports = async (req, res) => {
   if (q.bintv === "1" || q.bintv === 1) {
     try {
       const payload = await Promise.race([
-        bintvTrimmedList(),
+        bintvTrimmedListCached(),
         new Promise((r) => setTimeout(() => r({ matches: [] }), 6000)),
       ]);
       json(res, 200, payload);
@@ -4709,14 +4881,20 @@ module.exports = async (req, res) => {
   let built;
   try {
     if (!debug && buildsInFlight.has(cacheKey)) {
-      await buildsInFlight.get(cacheKey).catch(() => {});
+      // Serve the shared build's result (or the kept last-good
+      // snapshot) instead of every waiter starting its own
+      // rebuild when cacheSet dropped a degraded build.
+      const shared = await buildsInFlight.get(cacheKey).catch(() => null);
       const entry2 = cacheEntry(cacheKey);
-      if (entry2 && Date.now() - entry2.ts < CACHE_TTL_MS) {
+      if (entry2 && (Date.now() - entry2.ts < CACHE_TTL_MS || shared)) {
         json(res, 200, paginate(await revalidateSnapshot(entry2.data, listMode, entry2.ts), q));
         return;
       }
+      if (shared && shared.out) built = shared;
     }
-    if (debug) {
+    if (built) {
+      // shared build above; fall through to peer/serve path
+    } else if (debug) {
       built = await buildOut(listMode, home, away, debug, cacheKey, qExtra);
     } else {
       const bp = buildOut(listMode, home, away, false, cacheKey, qExtra)
