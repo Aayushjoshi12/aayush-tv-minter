@@ -241,7 +241,7 @@ function stripPlayerAds(html, pageUrl) {
     // Auto retries stop after 45s so a viewer pause sticks.
     "try{var T0=Date.now(),att=0,lastClk=0;" +
     "function vids(){var out=[];function walk(r){try{[].forEach.call(r.querySelectorAll('video'),function(v){out.push(v)});[].forEach.call(r.querySelectorAll('*'),function(el){if(el.shadowRoot)walk(el.shadowRoot)});}catch(e){}}walk(document);return out;}" +
-    "function playing(v){return !!(v&&!v.paused&&!v.ended&&v.readyState>=2);}" +
+    "function playing(v){return !!(v&&!v.paused&&!v.ended&&v.readyState>=2&&v.currentTime>0);}" +
     "function hb(){try{var vs=vids(),v=vs.filter(playing)[0]||vs[0];parent.postMessage({atv:'heartbeat',t:Date.now(),playing:vs.some(playing),ct:v?v.currentTime:0,ready:v?v.readyState:0,paused:v?v.paused:true,videos:vs.length,attempts:att},'*');}catch(e){}}" +
     "function clickPlay(){var now=Date.now();if(now-lastClk<1500)return;lastClk=now;var sel='.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.jw-icon-display,[aria-label=\"Play\"],[aria-label=\"play\"],button[class*=\"play\" i],[class*=\"big-play\" i],[class*=\"play-button\" i],[class*=\"playbtn\" i],.play-btn,#playBtn,#playButton';try{var els=document.querySelectorAll(sel);for(var i=0;i<els.length;i++){var el=els[i],r=el.getBoundingClientRect();if(r.width>0&&r.height>0){el.click();return;}}}catch(e){}}" +
     "function tryPlay(unmute){att++;var vs=vids();vs.forEach(function(v){try{if(unmute){v.muted=false;v.removeAttribute('muted');}else{v.muted=true;v.defaultMuted=true;v.setAttribute('muted','');}v.autoplay=true;v.playsInline=true;v.setAttribute('autoplay','');v.setAttribute('playsinline','');v.preload='auto';if(!v.__atvHook){v.__atvHook=1;['loadedmetadata','loadeddata','canplay'].forEach(function(ev){v.addEventListener(ev,function(){if(Date.now()-T0<45000)tryPlay(false);});});}if(v.paused){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){try{v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}catch(e){}});}}catch(e){}});if(!vs.some(playing))clickPlay();try{[].forEach.call(document.querySelectorAll('iframe'),function(f){try{f.contentWindow.postMessage({atv:'play',unmute:!!unmute},'*');}catch(e){}});}catch(e){}hb();}" +
@@ -254,7 +254,7 @@ function stripPlayerAds(html, pageUrl) {
     "})();</script>";
   const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<base href=\"" + page.origin + "/\">" +
-    "<style>#sbWall,.ab-wall{display:none!important}</style>" +
+    "<style>#sbWall,.ab-wall{display:none!important}iframe{transform:none!important}</style>" +
     // Hostname-whitelist script in shell document.write()s a
     // black "Unauthorized Domain" page + close/stop when host
     // is workers.dev (Blackburn black, Fulham native plays).
@@ -371,7 +371,7 @@ async function serveStrippedPlayer(req, res, rawUrl) {
       "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st; object-src 'none'; " +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
-      "frame-ancestors https://balenshah.tech https://aayushlife.live");
+      "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
     res.end(html);
   } catch { jsonNoStore(res, 502, { error: "Player fetch failed." }); }
 }
