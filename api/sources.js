@@ -1336,11 +1336,39 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   }));
   const byRank=(a,b)=>(b.native-a.native)||(a.ms-b.ms)||(a.i-b.i);
   const good=scored.filter((x)=>x.v==='good').sort(byRank);
-  if (good.length) return good.slice(0,6).map((x)=>x.s);
+  // Soft = identity-proven but playback unproven server-side
+  // (probe timeout / shell loads, stream may still black in
+  // browser). Keep them as fallback servers BEHIND verified
+  // ones instead of dropping to a single Server 1: 27 Dec
+  // Virtus Entella HD probed good, played black, and every
+  // SD/other-kind fallback had been pruned, so auto race and
+  // manual taps had nowhere to fail over to. Race is parallel
+  // earliest-picture, so a soft fallback only wins by playing.
+  // Dead (ADEX/verify/refused/wrong identity) never falls back;
+  // unverified generic channel = wrong-match risk, excluded
+  // except dami/huri whose event-row identity already passed.
+  // Prefer a different kind/quality first so the fallback is
+  // not a near-duplicate of the black server.
+  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri')).sort(byRank);
+  if (good.length) {
+    const out=good.slice(0,6);
+    if (out.length<6) {
+      const kinds=new Set(out.map((x)=>x.s.kind+'|'+(x.s.quality||'')));
+      const diverse=soft.filter((x)=>!kinds.has(x.s.kind+'|'+(x.s.quality||'')));
+      const rest=soft.filter((x)=>kinds.has(x.s.kind+'|'+(x.s.quality||'')));
+      for (const x of [...diverse,...rest]) {
+        if (out.length>=6) break;
+        out.push(x);
+      }
+    }
+    // Restore rank order (Server numbering = rank, verified
+    // first within same rank slot is preserved by stable sort
+    // on original index for equal rankKey).
+    return out.sort((a,b)=>(rankKey(a.s)-rankKey(b.s))||((a.v==='good'?0:1)-(b.v==='good'?0:1))||(a.i-b.i)).map((x)=>x.s);
+  }
   // Nothing verified (probe timeouts/upstream blip): keep best
-  // 3 identity-proven soft servers instead of an empty/black
-  // card. Dead (ADEX/verify/refused) never falls back.
-  return scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri')).sort(byRank).slice(0,3).map((x)=>x.s); // unverified generic channel = wrong-match risk; dami/huri identity already passed
+  // identity-proven soft servers instead of an empty/black card.
+  return soft.slice(0,6).map((x)=>x.s);
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -5356,8 +5384,24 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         // Same prune as player, no fail-open deadline: card
         // count/buttons = pruned verified only. Upcoming keeps
         // identity-proven servers (not yet playable to probe).
+        // Probe set: first 6 by rank + first server of each
+        // other kind/quality (cap 12) so near-duplicate HD
+        // rows cannot crowd the SD/other-kind fallback out of
+        // the probe set (single black Server 1, 27 Dec Virtus).
+        const probeSet = (() => {
+          const head = sources.slice(0, 6);
+          const seen = new Set(head.map((s) => s.kind + "|" + (s.quality || "")));
+          const extra = [];
+          for (const s of sources.slice(6)) {
+            const k = s.kind + "|" + (s.quality || "");
+            if (seen.has(k)) continue;
+            seen.add(k); extra.push(s);
+            if (head.length + extra.length >= 12) break;
+          }
+          return [...head, ...extra];
+        })();
         sources = m.status === "live"
-          ? await dropDeadEmbedUrls(sources.slice(0, 10), m.home, m.away, m.sport)
+          ? await dropDeadEmbedUrls(probeSet, m.home, m.away, m.sport)
           : identityFilter(sources, m.home, m.away, m.sport, true).slice(0, 6);
         sources = stripInternal(sources);
         delete m._rank; delete m._ids;
