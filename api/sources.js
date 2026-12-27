@@ -1365,6 +1365,17 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       const u=resolved&&String(resolved.url||'');
       if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) r=await probeManifestPlayable(u,extras);
       else if(u&&/^https?:\/\//i.test(u)) r=await probeEmbedPlayable(u,home,away);
+      // Programme-proven CDNLiveTV (S4U proof + CDN event row,
+      // _programme names both teams): a mint failure here is
+      // egress-dependent (Worker mint 502s, Azure mint answers,
+      // 27 Dec India v Sri Lanka) — unknown, not dead. Keep as
+      // soft; dropCappedCdnlivetvOnly still removes a proven
+      // provider-capped only-source channel, and click-time
+      // resolve peer-falls-back to the other egress.
+      else if(s.kind==='cdnlivetv'&&s._programme&&
+        titleHasTeam(norm(s._programme),home)&&
+        titleHasTeam(norm(s._programme),away))
+        r={v:'soft',ms:9999};
     }
     const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
     return { s, i, ...r, native };
@@ -1388,7 +1399,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // except dami/huri whose event-row identity already passed.
   // Prefer a different kind/quality first so the fallback is
   // not a near-duplicate of the black server.
-  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri')).sort(byRank);
+  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||
+    (x.s.kind==='cdnlivetv'&&x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away)))).sort(byRank);
   if (good.length) {
     const out=good.slice(0,6);
     if (out.length<6) {
@@ -3894,20 +3906,58 @@ async function s4uProof() {
   };
   try {
     const [watchable, events] = await Promise.all([
-      getJson(S4U_API + "/events/watchable", 6000, 256 * 1024),
-      getJson(S4U_API + "/events?date=today", 8000, 2 * 1024 * 1024),
+      getJson(S4U_API + "/events/watchable", 6000, 512 * 1024),
+      getJson(S4U_API + "/events?date=today", 8000, 4 * 1024 * 1024),
     ]);
-    const watchIds = new Set(((watchable && watchable.data) || [])
+    const watchMap = new Map(((watchable && watchable.data) || [])
       .filter((w) => w && w.id && w.streams > 0)
-      .map((w) => String(w.id)));
-    const cand = ((events && events.data) || []).filter((ev) =>
-      ev && watchIds.has(String(ev.id || "")) && ev.name && splitVs(String(ev.name))).slice(0, 80);
-    const rows = (await Promise.all(cand.map(async (ev) => {
+      .map((w) => [String(w.id), w]));
+    // Candidate order matters (27 Dec India v Sri Lanka: no
+    // server): events?date=today is start-ascending and carries
+    // yesterday/finished rows first, so slice(0,80) spent the
+    // whole proof budget on finished matches and the live
+    // India fixture never got a proof row. Live first, then
+    // starting soon, finished never.
+    const nowMs = Date.now();
+    const cand = ((events && events.data) || []).filter((ev) => {
+      if (!ev || !watchMap.has(String(ev.id || "")) || !ev.name ||
+          !splitVs(String(ev.name))) return false;
+      const state = String((ev.status && ev.status.state) || "").toLowerCase();
+      if (state === "finished" || state === "post") return false;
+      const startMs = Date.parse(String(ev.start || ""));
+      if (state !== "live" && Number.isFinite(startMs) &&
+          (startMs < nowMs - 6 * 3600 * 1000 ||
+           startMs > nowMs + 4 * 3600 * 1000)) return false;
+      return true;
+    }).sort((a, b) => {
+      const rank = (ev) =>
+        String((ev.status && ev.status.state) || "").toLowerCase() === "live" ? 0 : 1;
+      const cricket = (ev) => /cricket/i.test(String(ev.sport || "")) ? 0 : 1;
+      const dist = (ev) => {
+        const t = Date.parse(String(ev.start || ""));
+        return Number.isFinite(t) ? Math.abs(t - nowMs) : 9e15;
+      };
+      return (rank(a) - rank(b)) || (cricket(a) - cricket(b)) ||
+        (dist(a) - dist(b));
+    }).slice(0, 60);
+    const rows = (await Promise.all(cand.map(async (ev, idx) => {
       const teams = splitVs(String(ev.name));
-      const watch = await getJson(
+      // Full watch-group labels only for the top candidates
+      // (live cricket first — India v Sri Lanka's TNT Sports 2
+      // label exists only in watch groups, not watchable best);
+      // the rest keep watchable best/top labels. Keeps the leg
+      // inside its 9s deadline on a cold isolate.
+      const watch = idx < 25 ? await getJson(
         S4U_API + "/events/" + encodeURIComponent(String(ev.id)) + "/watch",
-        6000, 512 * 1024).catch(() => null);
+        4000, 512 * 1024).catch(() => null) : null;
       const labels = new Set();
+      // Watchable best/top labels are proof even if the watch
+      // fetch itself times out under the leg deadline.
+      const w0 = watchMap.get(String(ev.id)) || {};
+      for (const v of [w0.top, ...Object.values(w0.best || {})]) {
+        const label = String(v || "").trim();
+        if (label && !/star|hotstar/i.test(label)) labels.add(label);
+      }
       for (const g of (watch && watch.data && watch.data.groups) || []) {
         const label = String(g.label || "").trim();
         // User said not Star Sports; PPV slot labels have no
@@ -5208,12 +5258,30 @@ module.exports = async (req, res) => {
       // legacy embed refs fetch with a 3s cap. Hard 5s ceiling
       // so a hung validation/DNS probe can never stall a tap
       // for 20-30s (observed 22 Dec 2026) — fail fast instead.
-      const r = kind === "bintv"
+      let r = kind === "bintv"
         ? await Promise.race([
             resolveSourceCached(kind, ref, iframeUrl),
             new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
           ])
         : await resolveSourceCached(kind, ref, iframeUrl);
+      // CDNLiveTV mint is egress-dependent (Worker 502, Azure
+      // answers — 27 Dec India v Sri Lanka): ask the peer host
+      // (same code, other egress) before failing the tap.
+      // nopeer=1 stops recursion; minted URL is short-lived and
+      // replays from any IP, so a peer mint plays here.
+      if (!r && kind === "cdnlivetv" &&
+          !(q.nopeer === "1" || q.nopeer === 1)) {
+        const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
+        for (const base of PEER_LIST_HOSTS) {
+          if (selfHost && base.includes(selfHost)) continue;
+          try {
+            const d = await fetchJson(base +
+              "/api/sources?resolve=1&nopeer=1&kind=cdnlivetv&ref=" +
+              encodeURIComponent(ref), 6000);
+            if (d && d.url) { r = d; break; }
+          } catch { /* peer unreachable: fail honestly below */ }
+        }
+      }
       if (!r) {
         jsonNoStore(res, 502, { error: "Could not resolve this source." });
         return;
