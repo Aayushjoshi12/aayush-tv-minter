@@ -1377,24 +1377,27 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if(s.kind==='tvapp'||s.kind==='footybite'){
       const api=s.kind==='tvapp'?TVAPP_API:FB_API;
       const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
-      return {s,i,...r,native:true};
+      return {s,i,...r,native:true,tier:r.v==='good'?0:2};
     }
     if(s.kind==='huri'||s.kind==='dami'){
       let inner=null; try{inner=new URL(String(s.ref)).searchParams.get('url');}catch(e){}
       if(inner&&/\.(m3u8|mpd)(\?|$)/i.test(inner)){
         const r=await probeManifestPlayable(inner,null);
-        if(r.v==='good') return {s,i,...r,native:false};
+        if(r.v==='good') return {s,i,...r,native:false,tier:0};
       }
       const r=await probeEmbedPlayable(String(s.ref),home,away);
-      return {s,i,...r,native:false};
+      // Shell-good only: player page loads, stream/mint/segment
+      // unproven (27 Dec Santa Clara dami Server 1 black).
+      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
     }
     const ref = String(s.ref || "").split("#")[0];
     let extras = null;
     const bm = String(s.ref || "").match(/#btv=([A-Za-z0-9_-]+)/);
     if (bm) { try { extras = JSON.parse(Buffer.from(bm[1], "base64url").toString("utf8")); } catch {} }
     let r = { v: "dead", ms: 9999 };
-    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) r = await probeManifestPlayable(ref, extras);
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv'].includes(s.kind)) r = await probeEmbedPlayable(ref, home, away);
+    let tier = 2;
+    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:2; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?1:2; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -1402,8 +1405,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
         new Promise((res)=>setTimeout(()=>res(null),4000))]);
       const u=resolved&&String(resolved.url||'');
-      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) r=await probeManifestPlayable(u,extras);
-      else if(u&&/^https?:\/\//i.test(u)) r=await probeEmbedPlayable(u,home,away);
+      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:2; }
+      else if(u&&/^https?:\/\//i.test(u)) { r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?1:2; }
       // Programme-proven CDNLiveTV (S4U proof + CDN event row,
       // _programme names both teams): a mint failure here is
       // egress-dependent (Worker mint 502s, Azure mint answers,
@@ -1417,13 +1420,19 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         r={v:'soft',ms:9999};
     }
     const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
-    return { s, i, ...r, native };
+    return { s, i, ...r, native, tier };
     })();
     const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv"].includes(s.kind);
     return Promise.race([probe,
-      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess}),5000))]);
+      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:2}),5000))]);
   }));
-  const byRank=(a,b)=>(b.native-a.native)||(a.ms-b.ms)||(a.i-b.i);
+  // Tiered order (27 Dec black Server 1): manifest+segment
+  // proven > embed-shell proven > soft; then native, kind
+  // rank, slow-good demoted, probe ms. Static rank alone put
+  // shell-black embeds ahead of proven direct servers.
+  const byRank=(a,b)=>((a.tier??2)-(b.tier??2))||(b.native-a.native)||
+    (rankKey(a.s)-rankKey(b.s))||(((a.ms>2500)?1:0)-((b.ms>2500)?1:0))||
+    (a.ms-b.ms)||(a.i-b.i);
   const good=scored.filter((x)=>x.v==='good').sort(byRank);
   // Soft = identity-proven but playback unproven server-side
   // (probe timeout / shell loads, stream may still black in
@@ -1456,7 +1465,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     // of a proven player just because its kind ranks higher
     // (27 Dec homepage Server 1). Soft fallbacks still race in
     // parallel behind the verified servers.
-    return out.sort((a,b)=>((a.v==='good'?0:1)-(b.v==='good'?0:1))||(rankKey(a.s)-rankKey(b.s))||(a.i-b.i)).map((x)=>x.s);
+    return out.sort(byRank).map((x)=>x.s);
   }
   // Nothing verified (probe timeouts/upstream blip): keep best
   // identity-proven soft servers instead of an empty/black card.
@@ -5221,7 +5230,7 @@ async function peerListPayload(req) {
 // within 3h when both known; sources union by kind|ref, live
 // status wins. Peer rows already passed the same identity /
 // verified pruning on the other egress.
-function mergePeerList(local, peer) {
+async function mergePeerList(local, peer) {
   if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
     return local;
   const matches = (Array.isArray(local.matches) ? local.matches : [])
@@ -5229,22 +5238,47 @@ function mergePeerList(local, peer) {
   const pairKey = (m) => [norm(expandAliases(m.home)), norm(expandAliases(m.away))]
     .sort().join("|") + "|" + norm(m.sport || "");
   let added = 0;
+  const touched = new Set();
   for (const pm of peer.matches) {
     if (!pm || !pm.home || !pm.away) continue;
     const key = pairKey(pm);
     const hit = matches.find((m) => pairKey(m) === key &&
       (!m.startTs || !pm.startTs ||
        Math.abs(m.startTs - pm.startTs) < 3 * 3600));
-    if (!hit) { matches.push({ ...pm, sources: [...(pm.sources || [])] }); added++; continue; }
+    if (!hit) {
+      const nm = { ...pm, sources: (pm.sources || []).map((x) => ({ ...x, _keepChannel: 1,
+        ...(x.kind === "cdnlivetv" ? { _programme: pm.home + " vs " + pm.away } : {}) })) };
+      matches.push(nm); added++;
+      if (nm.status === "live") touched.add(nm);
+      continue;
+    }
     const seen = new Set(hit.sources.map((s) => s.kind + "|" + s.ref));
     for (const s of pm.sources || [])
-      if (!seen.has(s.kind + "|" + s.ref)) { hit.sources.push(s); seen.add(s.kind + "|" + s.ref); }
+      if (!seen.has(s.kind + "|" + s.ref)) {
+        // Peer identity already proven on other egress; local
+        // re-probe below checks playability on THIS egress.
+        hit.sources.push({ ...s, _keepChannel: 1,
+          ...(s.kind === "cdnlivetv" ? { _programme: hit.home + " vs " + hit.away } : {}) });
+        seen.add(s.kind + "|" + s.ref);
+        if (hit.status === "live" || pm.status === "live") touched.add(hit);
+      }
     if (pm.status === "live" && hit.status !== "live") {
       hit.status = "live";
       if (pm.startTs) hit.startTs = pm.startTs;
+      touched.add(hit); // upcoming unprobed -> live: probe now
     }
     if (!hit.league && pm.league) hit.league = pm.league;
   }
+  // Re-probe peer-touched live matches locally (27 Dec: peer
+  // sources bypassed probing/ranking, black local Server 1
+  // stayed first, peer dead-on-this-egress served as good).
+  const liveTouched = [...touched].filter((m) => m.status === "live" && m.sources.length).slice(0, 40);
+  await Promise.all(liveTouched.map(async (m) => {
+    try {
+      const probed = await dropDeadEmbedUrls(m.sources, m.home, m.away, m.sport);
+      if (probed.length) m.sources = stripInternal(probed);
+    } catch { m.sources = stripInternal(m.sources); }
+  }));
   return { ...local, matches, peerMerged: added };
 }
 // Single-match peer fill: local build found no server for this
@@ -5482,14 +5516,24 @@ module.exports = async (req, res) => {
   if (!debug && !(q.nofallback === "1" || q.nofallback === 1)) {
     if (listMode) {
       const peer = await peerListPayload(req).catch(() => null);
-      if (peer) built = { ...built, out: mergePeerList(built.out, peer) };
+      if (peer) built = { ...built, out: await mergePeerList(built.out, peer) };
     } else if (!built.out.sources || !built.out.sources.length) {
       const peer = await peerSingleFill(req, home, away, qExtra).catch(() => null);
-      if (peer) built = { ...built, out: { ...built.out,
-        sources: peer.sources,
+      if (peer) {
+        // Re-probe peer sources on this egress before serving.
+        let peerSources = peer.sources;
+        try {
+          const tagged = peerSources.map((x) => ({ ...x, _keepChannel: 1,
+            ...(x.kind === "cdnlivetv" ? { _programme: home + " vs " + away } : {}) }));
+          const probed = await dropDeadEmbedUrls(tagged, home, away, qExtra.sport || peer.sport || "");
+          if (probed.length) peerSources = stripInternal(probed);
+        } catch {}
+        built = { ...built, out: { ...built.out,
+        sources: peerSources,
         status: peer.status || built.out.status,
         startTs: peer.startTs || built.out.startTs,
         peerFallback: true } };
+      }
     }
   }
   const kept = !debug && cacheSet(cacheKey, built.out) === false;
