@@ -227,9 +227,12 @@ function stripPlayerAds(html, pageUrl) {
     "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';}" +
     "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PH+PP);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
     "var of=window.fetch;" +
+    "var ST={manOk:0,manFail:0,segOk:0,segFail:0,last:0};" +
     "function mproxyUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('mproxy','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PH+PP);return t.href;}" +
-    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.m3u8(\\?|$)/i.test(u.href)){var di=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,di).then(function(r){return r.ok?r:of(mproxyUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});});}if(/\\.(ts|m4s)(\\?|$)/i.test(u.href))init=Object.assign({},init,{referrerPolicy:'no-referrer'});}catch(e){}return of(input,init);};}" +
-    "try{var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);this.__atvManifest=/\\.m3u8(\\?|$)/i.test(u.href)?u:null;if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};XMLHttpRequest.prototype.send=function(body){var xhr=this;if(xhr.__atvManifest&&!xhr.__atvMproxy){xhr.__atvMproxy=1;xhr.addEventListener('loadend',function(){try{if(xhr.status>=400&&xhr.__atvManifest){var mu=xhr.__atvManifest;xhr.__atvManifest=null;XO.call(xhr,'GET',mproxyUrl(mu),true);XS.call(xhr);}}catch(e){}});}return XS.apply(this,arguments);};}catch(e){}" +
+    "function hlsUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('hls','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PH+PP);return t.href;}" +
+    "function isSeg(u){return /\\.(ts|m4s|key|mp4|aac)(\\?|$)/i.test(u.href);}" +
+    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.m3u8(\\?|$)/i.test(u.href)){var di=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,di).then(function(r){ST.last=r.status;if(r.ok){ST.manOk++;return r;}ST.manFail++;return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){ST.manFail++;return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});});}if(isSeg(u)){var si=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,si).then(function(r){ST.last=r.status;if(r.ok){ST.segOk++;return r;}ST.segFail++;return of(hlsUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){ST.segFail++;return of(hlsUrl(u),{referrerPolicy:'no-referrer'});});}}catch(e){}return of(input,init);};}" +
+    "try{var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);this.__atvManifest=/\\.m3u8(\\?|$)/i.test(u.href)?u:null;this.__atvSeg=isSeg(u)?u:null;if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};XMLHttpRequest.prototype.send=function(body){var xhr=this;if((xhr.__atvManifest||xhr.__atvSeg)&&!xhr.__atvMproxy){xhr.__atvMproxy=1;xhr.addEventListener('loadend',function(){try{ST.last=xhr.status;if(xhr.__atvManifest){if(xhr.status>=400){ST.manFail++;var mu=xhr.__atvManifest;xhr.__atvManifest=null;XO.call(xhr,'GET',mproxyUrl(mu),true);XS.call(xhr);}else ST.manOk++;}else if(xhr.__atvSeg){if(xhr.status>=400){ST.segFail++;var su=xhr.__atvSeg;xhr.__atvSeg=null;XO.call(xhr,'GET',hlsUrl(su),true);XS.call(xhr);}else ST.segOk++;}}catch(e){}});}return XS.apply(this,arguments);};}catch(e){}" +
     // Muted-autoplay retry (26 Dec 2026): the player often
     // creates <video> AFTER DOMContentLoaded, behind a big-play
     // overlay, so the old one-shot play() missed it and a tap
@@ -242,7 +245,7 @@ function stripPlayerAds(html, pageUrl) {
     "try{var T0=Date.now(),att=0,lastClk=0;" +
     "function vids(){var out=[];function walk(r){try{[].forEach.call(r.querySelectorAll('video'),function(v){out.push(v)});[].forEach.call(r.querySelectorAll('*'),function(el){if(el.shadowRoot)walk(el.shadowRoot)});}catch(e){}}walk(document);return out;}" +
     "function playing(v){return !!(v&&!v.paused&&!v.ended&&v.readyState>=2&&v.currentTime>0);}" +
-    "function hb(){try{var vs=vids(),v=vs.filter(playing)[0]||vs[0];parent.postMessage({atv:'heartbeat',t:Date.now(),playing:vs.some(playing),ct:v?v.currentTime:0,ready:v?v.readyState:0,paused:v?v.paused:true,videos:vs.length,attempts:att},'*');}catch(e){}}" +
+    "function hb(){try{var vs=vids(),v=vs.filter(playing)[0]||vs[0];parent.postMessage({atv:'heartbeat',t:Date.now(),playing:vs.some(playing),ct:v?v.currentTime:0,ready:v?v.readyState:0,paused:v?v.paused:true,videos:vs.length,attempts:att,vw:v?v.videoWidth:0,vh:v?v.videoHeight:0,stats:ST},'*');}catch(e){}}" +
     "function clickPlay(){var now=Date.now();if(now-lastClk<1500)return;lastClk=now;var sel='.vjs-big-play-button,.plyr__control--overlaid,.jw-display-icon-container,.jw-icon-display,[aria-label=\"Play\"],[aria-label=\"play\"],button[class*=\"play\" i],[class*=\"big-play\" i],[class*=\"play-button\" i],[class*=\"playbtn\" i],.play-btn,#playBtn,#playButton';try{var els=document.querySelectorAll(sel);for(var i=0;i<els.length;i++){var el=els[i],r=el.getBoundingClientRect();if(r.width>0&&r.height>0){el.click();return;}}}catch(e){}}" +
     "function tryPlay(unmute){att++;var vs=vids();vs.forEach(function(v){try{if(unmute){v.muted=false;v.removeAttribute('muted');}else{v.muted=true;v.defaultMuted=true;v.setAttribute('muted','');}v.autoplay=true;v.playsInline=true;v.setAttribute('autoplay','');v.setAttribute('playsinline','');v.preload='auto';if(!v.__atvHook){v.__atvHook=1;['loadedmetadata','loadeddata','canplay'].forEach(function(ev){v.addEventListener(ev,function(){if(Date.now()-T0<45000)tryPlay(false);});});}if(v.paused){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){try{v.muted=true;var p2=v.play();if(p2&&p2.catch)p2.catch(function(){});}catch(e){}});}}catch(e){}});if(!vs.some(playing))clickPlay();try{[].forEach.call(document.querySelectorAll('iframe'),function(f){try{f.contentWindow.postMessage({atv:'play',unmute:!!unmute},'*');}catch(e){}});}catch(e){}hb();}" +
     "window.addEventListener('message',function(e){try{if(e.data&&(e.data.atv==='play'||e.data.atv==='click'||e.data.atv==='user-gesture'))tryPlay(!!e.data.unmute);}catch(err){}});" +
@@ -458,7 +461,14 @@ async function serveManifestProxy(req, res, q) {
     if (!r.ok) { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); return; }
     const text = await r.text();
     if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
-    const abs = (uri) => { try { return new URL(uri, u.href).href; } catch { return uri; } };
+    const abs = (uri) => { try { const a = new URL(uri, u.href).href;
+      // Segment/key/variant URIs go through ?hls=1 (same egress
+      // that minted the ticket): direct segment loads from the
+      // browser IP 403 on IP/referer-bound tickets = black
+      // picture even when the manifest proxied fine (27 Dec).
+      return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
+        encodeURIComponent(pref) + "&mu=" + encodeURIComponent(a);
+    } catch { return uri; } };
     const out = text.split(/\r?\n/).map((line) => {
       const t = line.trim();
       if (!t) return line;
@@ -471,6 +481,77 @@ async function serveManifestProxy(req, res, q) {
     res.setHeader("Cache-Control", "no-store");
     res.end(out);
   } catch { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); }
+}
+
+
+/* HLS segment/key proxy fallback (27 Dec 2026 auto-black):
+   shim tries direct first; on 403/fail, manifest segments,
+   keys and variants load through here — same egress as the
+   papi mint, player Referer forged. Keep server, no ads. */
+function hlsUrlOk(u) {
+  const host = u.hostname.toLowerCase();
+  return u.protocol === "https:" &&
+    /\.(m3u8|ts|m4s|key|mp4|aac)$/i.test(u.pathname) &&
+    host.includes(".") && !/^[0-9.]+$/.test(host) && !host.includes(":") &&
+    host !== "localhost" && !host.endsWith(".local") && !host.endsWith(".internal") &&
+    !/(^|\.)workers\.dev$/.test(host) && host !== "minter.balenshah.tech";
+}
+async function serveHlsProxy(req, res, q) {
+  let u;
+  try { u = new URL(String(q.mu || "")); } catch { jsonNoStore(res, 400, { error: "Bad hls url." }); return; }
+  if (!hlsUrlOk(u)) { jsonNoStore(res, 400, { error: "HLS proxy is allowlisted." }); return; }
+  const pref = String(q.pref || "ondemand.st/player/hls/");
+  const refHost = pref.split("/")[0].toLowerCase();
+  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
+    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  const range = req.headers && (req.headers.range || req.headers.Range);
+  try {
+    let cur = u, r = null;
+    for (let hop = 0; hop < 4; hop++) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 8000);
+      try {
+        r = await fetch(cur.href, {
+          headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin,
+                     ...(range ? { Range: String(range) } : {}) },
+          redirect: "manual", signal: ctl.signal,
+        });
+      } finally { clearTimeout(timer); }
+      if (r.status >= 300 && r.status < 400 && r.headers.get("location")) {
+        cur = new URL(r.headers.get("location"), cur.href);
+        if (!hlsUrlOk(cur)) { jsonNoStore(res, 400, { error: "HLS redirect blocked." }); return; }
+        continue;
+      }
+      break;
+    }
+    if (!r || !r.ok && r.status !== 206) { jsonNoStore(res, 502, { error: "HLS fetch failed." }); return; }
+    cors(res);
+    res.statusCode = r.status;
+    res.setHeader("Cache-Control", "no-store");
+    for (const h of ["content-range", "accept-ranges", "content-length"])
+      if (r.headers.get(h)) res.setHeader(h, r.headers.get(h));
+    if (/\.m3u8$/i.test(cur.pathname)) {
+      const text = await r.text();
+      if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
+      const abs = (uri) => { try {
+        return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
+          encodeURIComponent(pref) + "&mu=" +
+          encodeURIComponent(new URL(uri, cur.href).href);
+      } catch { return uri; } };
+      const out = text.split(/\r?\n/).map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith("#")) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + abs(uri) + '"');
+        return abs(t);
+      }).join("\n");
+      res.removeHeader && res.removeHeader("content-length");
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.end(out);
+      return;
+    }
+    res.setHeader("Content-Type", r.headers.get("content-type") || "video/mp2t");
+    res.end(Buffer.from(await r.arrayBuffer()));
+  } catch { jsonNoStore(res, 502, { error: "HLS fetch failed." }); }
 }
 
 const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most legs -> 14 matches
@@ -4821,7 +4902,7 @@ module.exports = async (req, res) => {
   // Legit use: ?list=1 polls every 15s (4/min) and a resolve race
   // fires a handful of ?resolve=1 calls per tap; 180/min/IP with
   // a 60 burst is comfortably above that, even behind shared NAT.
-  if (rateLimited(req, 180, 60)) {
+  if (!((req.query||{}).hls==="1"||(req.query||{}).mproxy==="1") && rateLimited(req, 180, 60)) {
     res.setHeader("Retry-After", "60");
     jsonNoStore(res, 429, { error: "Too many requests" });
     return;
@@ -4832,6 +4913,10 @@ module.exports = async (req, res) => {
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
 
+  if (q.hls === "1" || q.hls === 1) {
+    await serveHlsProxy(req, res, q);
+    return;
+  }
   if (q.mproxy === "1" || q.mproxy === 1) {
     await serveManifestProxy(req, res, q);
     return;

@@ -38,7 +38,7 @@ function cacheableRequest(request, url) {
   // resolve/debug bypass cache AND dedupe here (signed mints,
   // debug token never in a key); sources handler dedupes
   // identical resolves server-side with a 5s minted TTL.
-  for (const k of ["video", "stream", "hls", "sub", "player", "papi", "mproxy", "resolve", "debug", "debug_token"]) if (url.searchParams.has(k)) return false;
+  for (const k of ["video", "stream", "hls", "sub", "player", "papi", "mproxy", "hls", "resolve", "debug", "debug_token"]) if (url.searchParams.has(k)) return false;
   return true;
 }
 async function runCached(handler, request, url, ctx) {
