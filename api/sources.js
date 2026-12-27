@@ -3870,6 +3870,68 @@ async function collectLivetv() {
   return out;
 }
 
+// Sports4U cricket programme proof (27 Dec 2026): S4U lists
+// India vs Sri Lanka watchable with 8 groups (TNT Sports 2,
+// MAX/SOCCER PPV, A Sports...; Star excluded per user) and
+// South Africa vs England on Sky Sports Cricket, but its own
+// /watch/<ref>/live.m3u8 manifest is anti-scrape gated from
+// datacentre IPs (403, homepage 403 too) — the s4u leg stays
+// disabled. CDNLiveTV has the same fixture LIVE yet maps
+// channels:[] and its TNT Sports 2 / Sky Sports Cricket /
+// Willow channels are online and mint native HLS on Azure.
+// Cross-wire: use S4U watchable+watch group labels ONLY as
+// programme proof for CDNLiveTV channels that exist in its
+// channel list. No S4U stream URL is listed or played.
+let s4uCricketProofMemo = { ts: 0, rows: [] };
+async function s4uCricketProof() {
+  if (Date.now() - s4uCricketProofMemo.ts < 5 * 60 * 1000)
+    return s4uCricketProofMemo.rows;
+  const getJson = async (url, ms, cap) => {
+    const r = await fetchGuarded(url,
+      { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } }, ms, cap);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return JSON.parse(await r.text());
+  };
+  try {
+    const [watchable, events] = await Promise.all([
+      getJson(S4U_API + "/events/watchable", 6000, 256 * 1024),
+      getJson(S4U_API + "/events?date=today", 8000, 2 * 1024 * 1024),
+    ]);
+    const watchIds = new Set(((watchable && watchable.data) || [])
+      .filter((w) => w && w.id && w.streams > 0 && /:cricket:/.test(String(w.id)))
+      .map((w) => String(w.id)));
+    const rows = [];
+    for (const ev of (events && events.data) || []) {
+      if (!ev || ev.sport !== "cricket" || !watchIds.has(String(ev.id || ""))) continue;
+      const teams = ev.name ? splitVs(String(ev.name)) : null;
+      if (!teams) continue;
+      const watch = await getJson(
+        S4U_API + "/events/" + encodeURIComponent(String(ev.id)) + "/watch",
+        6000, 512 * 1024).catch(() => null);
+      const labels = new Set();
+      for (const g of (watch && watch.data && watch.data.groups) || []) {
+        const label = String(g.label || "").trim();
+        // User said not Star Sports; PPV slot labels have no
+        // CDNLiveTV channel equivalent and drop out on match.
+        if (label && !/star|hotstar/i.test(label)) labels.add(label);
+      }
+      if (labels.size) rows.push({ home: teams.home, away: teams.away, labels: [...labels] });
+    }
+    s4uCricketProofMemo = { ts: Date.now(), rows };
+    return rows;
+  } catch { return s4uCricketProofMemo.rows; }
+}
+function cdnChannelForLabel(label, channelNames) {
+  const strip = (x) => norm(x).replace(/(fhd|hd)?(uk|us|au)?$/, "");
+  const want = strip(label);
+  if (!want) return "";
+  for (const name of channelNames) {
+    const got = strip(name);
+    if (got === want) return name;
+  }
+  return "";
+}
+
 async function collectCdnlivetv() {
   // Events endpoint only — it is the one match -> channel
   // mapping that exists. The channels endpoint lists 24/7
@@ -3882,7 +3944,14 @@ async function collectCdnlivetv() {
   // football matches, and that is the honest outcome.
   // Event times are "YYYY-MM-DD HH:MM", read as UTC (an NFL
   // 01:15 start is the Sunday 20:15 US game).
-  const data = await fetchJson(CDNLIVE_EVENTS);
+  const [data, proofRows, channelData] = await Promise.all([
+    fetchJson(CDNLIVE_EVENTS),
+    s4uCricketProof().catch(() => []),
+    fetchJson(CDNLIVE_CHANNELS).catch(() => null),
+  ]);
+  const channelNames = ((channelData && channelData.channels) || [])
+    .filter((c) => c && String(c.status || "").toLowerCase() === "online")
+    .map((c) => String(c.name || "").trim()).filter(Boolean);
   const out = [];
   const roots = [];
   if (data && typeof data === "object") {
@@ -3898,7 +3967,20 @@ async function collectCdnlivetv() {
         const home = String(ev.homeTeam || "").trim();
         const away = String(ev.awayTeam || "").trim();
         if (!home || !away) continue;
-        const channels = Array.isArray(ev.channels) ? ev.channels : [];
+        let channels = Array.isArray(ev.channels) ? ev.channels : [];
+        let programme = "";
+        if (!channels.length && /cricket/i.test(cat)) {
+          const proof = proofRows.find((r) =>
+            (namesMatch(r.home, home) && namesMatch(r.away, away)) ||
+            (namesMatch(r.home, away) && namesMatch(r.away, home)));
+          if (proof) {
+            programme = home + " vs " + away;
+            channels = proof.labels
+              .map((label) => cdnChannelForLabel(label, channelNames))
+              .filter(Boolean)
+              .map((channel_name) => ({ channel_name, channel_code: "" }));
+          }
+        }
         if (!channels.length) continue;
         const sp = String(ev.start || "").split(" ");
         const ep = String(ev.end || "").split(" ");
@@ -3935,6 +4017,7 @@ async function collectCdnlivetv() {
               kind: "cdnlivetv",
               ref: cname + "||" + ccode,
               quality: "720p", _channel: cname,
+              ...(programme ? { _programme: programme } : {}),
               ...(starCricketProofFields(cname, home, away, cat + " " + (ev.tournament || ""), startTs, endsAt) || {}),
               // No iframe fallback: the player page plays the
               // same (possibly provider-capped) playlist behind
@@ -5545,7 +5628,13 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     let singleSources = stripInternal(prelimLive
       ? await dropDeadEmbedUrls(candSources, home, away, qSport)
       : identityFilter(candSources, home, away, qSport, hits.some((e) => e.startTs && e.startTs * 1000 > Date.now())).slice(0, 6));
-    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
+    // Kickoff: caller-supplied start (list handoff) wins; else
+    // median of collector starts. Math.min let one leg's 1h-early
+    // start (27 Dec Virtus: single 14:00Z vs list 15:00Z) flip a
+    // live match to finished with 0 sources in the player.
+    const singleStartTs = qStart || (startTsList.length
+      ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
+      : null);
     out = {
       home,
       away,
