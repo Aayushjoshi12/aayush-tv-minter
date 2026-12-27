@@ -3870,7 +3870,7 @@ async function collectLivetv() {
   return out;
 }
 
-// Sports4U cricket programme proof (27 Dec 2026): S4U lists
+// Sports4U all-sports programme proof (27 Dec 2026): S4U lists
 // India vs Sri Lanka watchable with 8 groups (TNT Sports 2,
 // MAX/SOCCER PPV, A Sports...; Star excluded per user) and
 // South Africa vs England on Sky Sports Cricket, but its own
@@ -3882,10 +3882,10 @@ async function collectLivetv() {
 // Cross-wire: use S4U watchable+watch group labels ONLY as
 // programme proof for CDNLiveTV channels that exist in its
 // channel list. No S4U stream URL is listed or played.
-let s4uCricketProofMemo = { ts: 0, rows: [] };
-async function s4uCricketProof() {
-  if (Date.now() - s4uCricketProofMemo.ts < 5 * 60 * 1000)
-    return s4uCricketProofMemo.rows;
+let s4uProofMemo = { ts: 0, rows: [] };
+async function s4uProof() {
+  if (Date.now() - s4uProofMemo.ts < 5 * 60 * 1000)
+    return s4uProofMemo.rows;
   const getJson = async (url, ms, cap) => {
     const r = await fetchGuarded(url,
       { headers: { "User-Agent": UA, Referer: S4U_ORIGIN + "/" } }, ms, cap);
@@ -3898,13 +3898,12 @@ async function s4uCricketProof() {
       getJson(S4U_API + "/events?date=today", 8000, 2 * 1024 * 1024),
     ]);
     const watchIds = new Set(((watchable && watchable.data) || [])
-      .filter((w) => w && w.id && w.streams > 0 && /:cricket:/.test(String(w.id)))
+      .filter((w) => w && w.id && w.streams > 0)
       .map((w) => String(w.id)));
-    const rows = [];
-    for (const ev of (events && events.data) || []) {
-      if (!ev || ev.sport !== "cricket" || !watchIds.has(String(ev.id || ""))) continue;
-      const teams = ev.name ? splitVs(String(ev.name)) : null;
-      if (!teams) continue;
+    const cand = ((events && events.data) || []).filter((ev) =>
+      ev && watchIds.has(String(ev.id || "")) && ev.name && splitVs(String(ev.name))).slice(0, 80);
+    const rows = (await Promise.all(cand.map(async (ev) => {
+      const teams = splitVs(String(ev.name));
       const watch = await getJson(
         S4U_API + "/events/" + encodeURIComponent(String(ev.id)) + "/watch",
         6000, 512 * 1024).catch(() => null);
@@ -3915,11 +3914,11 @@ async function s4uCricketProof() {
         // CDNLiveTV channel equivalent and drop out on match.
         if (label && !/star|hotstar/i.test(label)) labels.add(label);
       }
-      if (labels.size) rows.push({ home: teams.home, away: teams.away, labels: [...labels] });
-    }
-    s4uCricketProofMemo = { ts: Date.now(), rows };
+      return labels.size ? { home: teams.home, away: teams.away, sport: String(ev.sport || ""), labels: [...labels] } : null;
+    }))).filter(Boolean);
+    s4uProofMemo = { ts: Date.now(), rows };
     return rows;
-  } catch { return s4uCricketProofMemo.rows; }
+  } catch { return s4uProofMemo.rows; }
 }
 function cdnChannelForLabel(label, channelNames) {
   const strip = (x) => norm(x).replace(/(fhd|hd)?(uk|us|au)?$/, "");
@@ -3946,12 +3945,13 @@ async function collectCdnlivetv() {
   // 01:15 start is the Sunday 20:15 US game).
   const [data, proofRows, channelData] = await Promise.all([
     fetchJson(CDNLIVE_EVENTS),
-    s4uCricketProof().catch(() => []),
+    s4uProof().catch(() => []),
     fetchJson(CDNLIVE_CHANNELS).catch(() => null),
   ]);
   const channelNames = ((channelData && channelData.channels) || [])
     .filter((c) => c && String(c.status || "").toLowerCase() === "online")
     .map((c) => String(c.name || "").trim()).filter(Boolean);
+  const onlineSet = new Set(channelNames.map((n) => norm(n)));
   const out = [];
   const roots = [];
   if (data && typeof data === "object") {
@@ -3969,7 +3969,7 @@ async function collectCdnlivetv() {
         if (!home || !away) continue;
         let channels = Array.isArray(ev.channels) ? ev.channels : [];
         let programme = "";
-        if (!channels.length && /cricket/i.test(cat)) {
+        if (!channels.length) {
           const proof = proofRows.find((r) =>
             (namesMatch(r.home, home) && namesMatch(r.away, away)) ||
             (namesMatch(r.home, away) && namesMatch(r.away, home)));
@@ -3981,6 +3981,8 @@ async function collectCdnlivetv() {
               .map((channel_name) => ({ channel_name, channel_code: "" }));
           }
         }
+        if (onlineSet.size) channels = channels.filter((ch) =>
+          onlineSet.has(norm(String((ch && ch.channel_name) || ""))));
         if (!channels.length) continue;
         const sp = String(ev.start || "").split(" ");
         const ep = String(ev.end || "").split(" ");
