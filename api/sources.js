@@ -224,15 +224,56 @@ function stripPlayerAds(html, pageUrl) {
     // Fix: baseURI resolve + location-host maps to PH, XHR shim
     // (hls.js uses XHR, not fetch), meta no-referrer below.
     "var BASE=document.baseURI||location.href;" +
+    // Audit 27 Dec: PREF is the FULL original embed referer
+    // (host+path+query minus our proxy params), not host+path
+    // only — ticket mints may bind to the full referer.
+    "var PQ=new URLSearchParams(location.search);['player','phost','ppath','nopop'].forEach(function(k){PQ.delete(k)});var PREF=PH+PP+(PQ.toString()?'?'+PQ.toString():'');" +
     "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';}" +
-    "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PH+PP);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
+    "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PREF);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
     "var of=window.fetch;" +
     "var ST={manOk:0,manFail:0,segOk:0,segFail:0,last:0};" +
-    "function mproxyUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('mproxy','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PH+PP);return t.href;}" +
-    "function hlsUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('hls','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PH+PP);return t.href;}" +
-    "function isSeg(u){return /\\.(ts|m4s|key|mp4|aac)(\\?|$)/i.test(u.href);}" +
-    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));if(/\\.m3u8(\\?|$)/i.test(u.href)){var di=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,di).then(function(r){ST.last=r.status;if(r.ok){ST.manOk++;return r;}ST.manFail++;return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){ST.manFail++;return of(mproxyUrl(u),{referrerPolicy:'no-referrer'});});}if(isSeg(u)){var si=Object.assign({},init,{referrerPolicy:'no-referrer'});return of(u.href,si).then(function(r){ST.last=r.status;if(r.ok){ST.segOk++;return r;}ST.segFail++;return of(hlsUrl(u),{referrerPolicy:'no-referrer'});}).catch(function(){ST.segFail++;return of(hlsUrl(u),{referrerPolicy:'no-referrer'});});}}catch(e){}return of(input,init);};}" +
-    "try{var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,url){try{var u=new URL(String(url),BASE);this.__atvManifest=/\\.m3u8(\\?|$)/i.test(u.href)?u:null;this.__atvSeg=isSeg(u)?u:null;if(isMint(u))url=mintUrl(u);}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};XMLHttpRequest.prototype.send=function(body){var xhr=this;if((xhr.__atvManifest||xhr.__atvSeg)&&!xhr.__atvMproxy){xhr.__atvMproxy=1;xhr.addEventListener('loadend',function(){try{ST.last=xhr.status;if(xhr.__atvManifest){if(xhr.status>=400){ST.manFail++;var mu=xhr.__atvManifest;xhr.__atvManifest=null;XO.call(xhr,'GET',mproxyUrl(mu),true);XS.call(xhr);}else ST.manOk++;}else if(xhr.__atvSeg){if(xhr.status>=400){ST.segFail++;var su=xhr.__atvSeg;xhr.__atvSeg=null;XO.call(xhr,'GET',hlsUrl(su),true);XS.call(xhr);}else ST.segOk++;}}catch(e){}});}return XS.apply(this,arguments);};}catch(e){}" +
+    "function mproxyUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('mproxy','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PREF);return t.href;}" +
+    "function hlsUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('hls','1');t.searchParams.set('mu',u.href);t.searchParams.set('pref',PREF);return t.href;}" +
+    // Audit 27 Dec: BAD remembers direct URLs that failed
+    // (status 0/CORS, >=400, or soft-dead 200) so a fresh
+    // loader retry goes straight to the proxy instead of
+    // looping direct->fail. isOwn excludes our own
+    // ?mproxy/?hls URLs (their mu= ends in .m3u8/.ts, so
+    // they matched isMan/isSeg and would wrap proxy-in-proxy
+    // -> 400); manifest->mproxy segment/key->hls stays intact.
+    "var BAD={};" +
+    "function isOwn(u){return u.hostname===location.hostname&&u.pathname==='/api/sources';}" +
+    "function isMan(u){return !isOwn(u)&&/\\.m3u8(\\?|$)/i.test(u.href);}" +
+    "function isSeg(u){return !isOwn(u)&&/\\.(ts|m4s|key|mp4|aac)(\\?|$)/i.test(u.href);}" +
+    "function proxyFor(u){return isMan(u)?mproxyUrl(u):hlsUrl(u);}" +
+    "function manOkText(t){return /(^|\\n)\\s*#EXTM3U/.test(String(t||'').slice(0,4096));}" +
+    "function manOkXhr(x){try{var rt=x.responseType;if(rt===''||rt==='text')return manOkText(x.responseText);if(rt==='arraybuffer'&&x.response){var b=new Uint8Array(x.response.slice(0,4096)),s='';for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return manOkText(s);}return true;}catch(e){return true;}}" +
+    "function segOkXhr(x,u){try{if(/text\\/html/i.test(x.getResponseHeader('content-type')||''))return false;var rt=x.responseType;if(rt==='arraybuffer'){if(!x.response||!x.response.byteLength)return false;if(/\\.ts(\\?|$)/i.test(u.href)&&x.response.byteLength>=188&&new Uint8Array(x.response)[0]!==71)return false;return true;}if(rt===''||rt==='text'){var t=x.responseText||'';return t.length>0&&(/\\.key(\\?|$)/i.test(u.href)||!/^\\s*</.test(t));}if(rt==='blob')return !!(x.response&&x.response.size>0);return true;}catch(e){return true;}}" +
+    "if(of){window.fetch=function(input,init){try{var raw=typeof input==='string'?input:(input&&input.url)||'';var u=new URL(raw,BASE);if(isMint(u)&&!isOwn(u))return of(mintUrl(u),Object.assign({},init,{referrerPolicy:'no-referrer'}));var man=isMan(u),seg=!man&&isSeg(u);if(man||seg){var px=proxyFor(u);var fb=function(){BAD[u.href]=1;if(man)ST.manFail++;else ST.segFail++;return of(px,{referrerPolicy:'no-referrer',headers:init&&init.headers});};if(BAD[u.href])return of(px,{referrerPolicy:'no-referrer',headers:init&&init.headers});return of(u.href,Object.assign({},init,{referrerPolicy:'no-referrer'})).then(function(r){ST.last=r.status;if(!r.ok)return fb();if(man)return r.clone().text().then(function(t){if(manOkText(t)){ST.manOk++;return r;}return fb();}).catch(function(){return r;});var ct='',cl='';try{ct=r.headers.get('content-type')||'';cl=r.headers.get('content-length')||'';}catch(e){}if(/text\\/html/i.test(ct)||cl==='0')return fb();ST.segOk++;return r;}).catch(function(e){if(init&&init.signal&&init.signal.aborted)throw e;return fb();});}}catch(e){}return of(input,init);};}" +
+    // Audit 27 Dec XHR fallback: the old shim only fell back
+    // on status>=400 and REOPENED the same XHR after loadend
+    // (loader had already seen the failure; status 0/CORS and
+    // soft-dead 200 HTML never fell back = black). Now
+    // terminal events are gated until loadend decides:
+    // success replays them untouched; failure (0, >=400,
+    // non-playlist manifest, html/empty/bad-sync segment or
+    // key) loads the proxy on a FRESH XHR and delivers its
+    // status/body to the original handlers, or replays the
+    // original failure if the proxy also fails. A player
+    // abort never resurrects. BAD[] sends loader retries
+    // straight to the proxy (no direct-fail loop).
+    "try{var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send,XA=XMLHttpRequest.prototype.addEventListener,XR=XMLHttpRequest.prototype.removeEventListener,XH=XMLHttpRequest.prototype.setRequestHeader,XAB=XMLHttpRequest.prototype.abort;" +
+    "function gateEv(x,t){return x.__atvGate&&(t==='load'||t==='loadend'||t==='error'||t==='timeout'||t==='abort'||(t==='readystatechange'&&x.readyState>=4));}" +
+    "XMLHttpRequest.prototype.addEventListener=function(t,fn,o){if(typeof fn!=='function')return XA.apply(this,arguments);var x=this;var w=function(e){if(gateEv(x,t)){(x.__atvQ=x.__atvQ||[]).push({fn:fn,e:e});return;}return fn.call(x,e);};(x.__atvL=x.__atvL||[]).push({t:t,fn:fn,w:w});return XA.call(x,t,w,o);};" +
+    "XMLHttpRequest.prototype.removeEventListener=function(t,fn,o){var L=this.__atvL||[];for(var i=0;i<L.length;i++){if(L[i].t===t&&L[i].fn===fn){var w=L[i].w;L.splice(i,1);return XR.call(this,t,w,o);}}return XR.apply(this,arguments);};" +
+    "XMLHttpRequest.prototype.setRequestHeader=function(k,v){try{(this.__atvH=this.__atvH||{})[k]=v;}catch(e){}return XH.apply(this,arguments);};" +
+    "XMLHttpRequest.prototype.abort=function(){this.__atvAbort=1;try{if(this.__atvFx)this.__atvFx.abort();}catch(e){}return XAB.apply(this,arguments);};" +
+    "function restoreP(x){var P=x.__atvP||{},W=x.__atvW||{};Object.keys(P).forEach(function(p){try{if(x[p]===W[p])x[p]=P[p];}catch(e){}});}" +
+    "function release(x){x.__atvGate=0;restoreP(x);var q=x.__atvQ||[];x.__atvQ=[];q.forEach(function(it){try{it.fn.call(x,it.e);}catch(e){}});}" +
+    "function deliver(x,fx){try{Object.defineProperty(x,'status',{value:fx.status,configurable:true});Object.defineProperty(x,'statusText',{value:fx.statusText,configurable:true});Object.defineProperty(x,'readyState',{value:4,configurable:true});Object.defineProperty(x,'response',{value:fx.response,configurable:true});Object.defineProperty(x,'responseURL',{value:fx.responseURL,configurable:true});if(x.responseType===''||x.responseType==='text')Object.defineProperty(x,'responseText',{value:fx.responseText,configurable:true});Object.defineProperty(x,'getResponseHeader',{value:function(k){return fx.getResponseHeader(k);},configurable:true});Object.defineProperty(x,'getAllResponseHeaders',{value:function(){return fx.getAllResponseHeaders();},configurable:true});}catch(e){}x.__atvGate=0;x.__atvQ=[];restoreP(x);['readystatechange','load','loadend'].forEach(function(t){var ev;try{ev=new Event(t);}catch(e){ev={type:t,target:x};}var p=x.__atvP&&x.__atvP['on'+t];if(typeof p==='function')try{p.call(x,ev);}catch(e){}(x.__atvL||[]).slice().forEach(function(l){if(l.t===t)try{l.fn.call(x,ev);}catch(e){}});});}" +
+    "function decide(x){if(x.__atvDecided)return;x.__atvDecided=1;var u=x.__atvU;if(!u||x.__atvAbort){release(x);return;}ST.last=x.status;var ok=x.status>=200&&x.status<300;if(ok)ok=x.__atvMan?manOkXhr(x):segOkXhr(x,u);if(ok){if(x.__atvMan)ST.manOk++;else ST.segOk++;release(x);return;}BAD[u.href]=1;if(x.__atvMan)ST.manFail++;else ST.segFail++;var fx=new XMLHttpRequest(),fin=0;x.__atvFx=fx;function fxFail(){if(fin)return;fin=1;release(x);}try{XO.call(fx,'GET',proxyFor(u),true);try{fx.responseType=x.responseType;}catch(e){}try{fx.withCredentials=x.withCredentials;}catch(e){}try{fx.timeout=x.timeout>0?x.timeout:20000;}catch(e){}Object.keys(x.__atvH||{}).forEach(function(k){try{XH.call(fx,k,x.__atvH[k]);}catch(e){}});fx.onload=function(){if(fin)return;if(x.__atvAbort){fxFail();return;}var fok=fx.status>=200&&fx.status<300;if(fok)fok=x.__atvMan?manOkXhr(fx):segOkXhr(fx,u);if(!fok){fxFail();return;}fin=1;deliver(x,fx);};fx.onerror=fx.ontimeout=fx.onabort=fxFail;XS.call(fx);}catch(e){fxFail();}}" +
+    "XMLHttpRequest.prototype.open=function(m,url){this.__atvQ=[];this.__atvGate=0;this.__atvAbort=0;this.__atvDecided=0;this.__atvFx=null;this.__atvH={};this.__atvU=null;this.__atvMan=0;try{var u=new URL(String(url),BASE);if(isMint(u)&&!isOwn(u))url=mintUrl(u);else if(isMan(u)||isSeg(u)){if(BAD[u.href])url=proxyFor(u);else{this.__atvU=u;this.__atvMan=isMan(u)?1:0;}}}catch(e){}return XO.apply(this,[m,url].concat([].slice.call(arguments,2)));};" +
+    "XMLHttpRequest.prototype.send=function(body){var x=this;if(x.__atvU){x.__atvGate=1;x.__atvQ=x.__atvQ||[];x.__atvP={};x.__atvW={};['onreadystatechange','onload','onloadend','onerror','ontimeout','onabort'].forEach(function(p){var fn=x[p];x.__atvP[p]=fn;if(typeof fn==='function'){var w=function(e){if(gateEv(x,p.slice(2))){x.__atvQ.push({fn:fn,e:e});return;}return fn.call(x,e);};x.__atvW[p]=w;x[p]=w;}});XA.call(x,'loadend',function(){try{decide(x);}catch(e){release(x);}});}return XS.apply(this,arguments);};}catch(e){}" +
     // Muted-autoplay retry (26 Dec 2026): the player often
     // creates <video> AFTER DOMContentLoaded, behind a big-play
     // overlay, so the old one-shot play() missed it and a tap
@@ -378,28 +419,56 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     res.end(html);
   } catch { jsonNoStore(res, 502, { error: "Player fetch failed." }); }
 }
+function isPlayerHost(host) {
+  return /(^|\.)(ondemand\.st|damitv\.st)$/.test(host);
+}
+/* Safe public hostname for the ch-token manifest host:
+   strict DNS labels with a dot, https is forced by the
+   caller, no IP literal (numeric TLD), no local/internal,
+   never our own proxy/minter hosts. */
+function safePublicHost(host) {
+  return host.length <= 253 &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host) &&
+    !/\.[0-9]+$/.test(host) &&
+    !host.endsWith(".local") && !host.endsWith(".internal") &&
+    !/(^|\.)workers\.dev$/.test(host) && host !== "minter.balenshah.tech";
+}
+/* Full player referer from pref (host+path+query, audit
+   27 Dec); anything not on a player host falls back to the
+   bare player page. Control chars/space stripped (header
+   safety), length capped. */
+function playerReferer(prefRaw) {
+  const pref = String(prefRaw || "ondemand.st/player/hls/")
+    .replace(/[\r\n\s]+/g, "").slice(0, 2048);
+  const refHost = pref.split("/")[0].toLowerCase();
+  return isPlayerHost(refHost)
+    ? "https://" + pref.replace(/^\/+/, "")
+    : "https://ondemand.st/player/hls/";
+}
 /* Ticket-mint forwarder for the shim above. Allowlisted mint
    paths only; forwards with the player referer the mint is
    bound to and hands the ticket back to the browser. */
 async function servePlayerMint(req, res, q) {
   let host = String(q.phost || "").toLowerCase();
   const path = String(q.ppath || "");
-  // Old shim resolved relative mints against workers.dev and
-  // sent that as phost; map any non-player host to the pref
-  // (player) host instead of 400ing the ticket mint.
-  if (!/(^|\.)(ondemand\.st|damitv\.st)$/.test(host)) {
-    const prefHost = String(q.pref || "").split("/")[0].toLowerCase();
-    if (/(^|\.)(ondemand\.st|damitv\.st)$/.test(prefHost)) host = prefHost;
-  }
-  const hostOk = /(^|\.)(ondemand\.st|damitv\.st)$/.test(host);
   const pathOk = /^\/papi\/(ad-session|ad-verify|hls-token|ch-token)$/.test(path) ||
     /^\/papi\/feed\/resolve\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(path) ||
     path === "/chat/sup-ok";
+  // ch-token is minted on the MANIFEST host, not the player
+  // host (audit 27 Dec): preserve a safe phost for it instead
+  // of rewriting to the player host, which 403s/no ticket.
+  // Every other mint stays player-host only; the old shim's
+  // workers.dev phost (relative mint resolved against
+  // location) still maps to the pref (player) host.
+  const isChToken = path === "/papi/ch-token";
+  if (!isPlayerHost(host) && !(isChToken && safePublicHost(host))) {
+    const prefHost = String(q.pref || "").split("/")[0].toLowerCase();
+    if (isPlayerHost(prefHost)) host = prefHost;
+  }
+  const hostOk = isPlayerHost(host) || (isChToken && safePublicHost(host));
   if (!hostOk || !pathOk) { jsonNoStore(res, 400, { error: "Mint proxy is allowlisted." }); return; }
   const pref = String(q.pref || "ondemand.st/player/hls/");
-  const refHost = pref.split("/")[0].toLowerCase();
-  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
-    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  const referer = playerReferer(pref);
   const up = new URL("https://" + host + path);
   for (const [k, v] of Object.entries(q || {})) {
     if (k.startsWith("pq_")) up.searchParams.set(k.slice(3), String(v));
@@ -416,8 +485,13 @@ async function servePlayerMint(req, res, q) {
       else if (ct.includes("application/x-www-form-urlencoded")) { reqBody = new URLSearchParams(req.body).toString(); headers["Content-Type"] = ct; }
       else { reqBody = JSON.stringify(req.body); headers["Content-Type"] = ct || "application/json"; }
     }
-    const r = await fetch(up.href, { method, headers, body: reqBody });
-    const body = await r.text();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    let r, body;
+    try {
+      r = await fetch(up.href, { method, headers, body: reqBody, signal: ctl.signal });
+      body = await r.text();
+    } finally { clearTimeout(timer); }
     cors(res);
     res.statusCode = r.status;
     res.setHeader("Content-Type", r.headers.get("content-type") || "application/json; charset=utf-8");
@@ -440,14 +514,12 @@ async function serveManifestProxy(req, res, q) {
   const host = u.hostname.toLowerCase();
   if (u.protocol !== "https:" || !/\.m3u8$/i.test(u.pathname) ||
       !host.includes(".") || /^[0-9.]+$/.test(host) || host.includes(":") ||
-      host === "localhost" || host.endsWith(".local") ||
+      host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") ||
       /(^|\.)workers\.dev$/.test(host) || host === "minter.balenshah.tech") {
     jsonNoStore(res, 400, { error: "Manifest proxy is allowlisted." }); return;
   }
   const pref = String(q.pref || "ondemand.st/player/hls/");
-  const refHost = pref.split("/")[0].toLowerCase();
-  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
-    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  const referer = playerReferer(pref);
   try {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 6000);
@@ -501,9 +573,7 @@ async function serveHlsProxy(req, res, q) {
   try { u = new URL(String(q.mu || "")); } catch { jsonNoStore(res, 400, { error: "Bad hls url." }); return; }
   if (!hlsUrlOk(u)) { jsonNoStore(res, 400, { error: "HLS proxy is allowlisted." }); return; }
   const pref = String(q.pref || "ondemand.st/player/hls/");
-  const refHost = pref.split("/")[0].toLowerCase();
-  const referer = /(^|\.)(ondemand\.st|damitv\.st)$/.test(refHost)
-    ? "https://" + pref.replace(/^\/+/, "") : "https://ondemand.st/player/hls/";
+  const referer = playerReferer(pref);
   const range = req.headers && (req.headers.range || req.headers.Range);
   try {
     let cur = u, r = null;
