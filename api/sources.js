@@ -1239,6 +1239,31 @@ const SPORT_CHANNELS=[
  [/athletics|track and field/i,'athletics'],[/cycling|eurosport cycling/i,'cycling'],
  [/boxing/i,'boxing|fight'],[/esports|twitch/i,'esports|counter-strike|dota|valorant'],
  [/sky sports football|sky sport calcio|dazn ligue|movistar laliga|spfl feed/i,'football|soccer']];
+// Cricket Star programme proof (27 Dec 2026, India v Sri Lanka
+// ask): Star Sports is a generic 24/7 channel, so the channel
+// name alone never proves a cricket fixture. It maps to a match
+// ONLY when an upstream EVENT row (BinTV/CDNLiveTV/Zico) assigns
+// that exact Star channel to this exact fixture: cricket
+// category, two distinct real teams, a start time, and a proof
+// expiry (event end, else format cap). Collectors tag that as
+// _programmeProof='star-cricket-event' + _programme='A vs B' +
+// _proofUntil; identityOk re-checks every part, and the
+// overlapping-claim gate still rejects the same Star channel
+// claimed by two overlapping fixtures. No proof = no mapping,
+// however playable the channel is.
+const STAR_CRICKET_CHANNEL_RE=/^star sports(?: select)?(?: [123])?(?: (?:hindi|tamil|telugu|kannada|malayalam|bengali|marathi))?(?: (?:hd|fhd|uhd))?$/i;
+function starCricketProofFields(channel,home,away,sportText,startTs,endsAt){
+ const ch=String(channel||'').trim().replace(/\s+/g,' ');
+ if(!STAR_CRICKET_CHANNEL_RE.test(ch)) return null;
+ if(!home||!away||norm(home)===norm(away)) return null;
+ if(!/cricket|t20|twenty20|one[- ]day|\bodi\b|test international/i.test(String(sportText||''))) return null;
+ if(!startTs||typeof startTs!=='number') return null;
+ const hint=String(sportText||'');
+ const cap=/\btest\b/i.test(hint)?9*3600:/t20|twenty20/i.test(hint)?4.5*3600:6*3600;
+ const until=(endsAt&&endsAt>startTs)?endsAt:startTs+cap;
+ if(until*1000<Date.now()-30*60*1000) return null; // stale row
+ return {_programme:home+' vs '+away,_programmeProof:'star-cricket-event',_proofStart:startTs,_proofUntil:until};
+}
 function identityOk(src,home,away,sport,upcoming){
  // Upcoming (26 Dec 2026): a channel feed assigned to this exact
  // fixture row by the upstream schedule IS the programme proof
@@ -1260,7 +1285,21 @@ function identityOk(src,home,away,sport,upcoming){
  if(src._keepChannel) return true;
  if(!isChannelFeed(src)) return true; // event-specific collector, pair above
  const prog=String(src._programme||'');
- if(prog&&titleHasTeam(norm(prog),home)&&titleHasTeam(norm(prog),away)) return true;
+ if(prog&&titleHasTeam(norm(prog),home)&&titleHasTeam(norm(prog),away)){
+   // Star cricket: programme title alone is not enough — the
+   // tagged event-row proof, exact Star channel, cricket sport
+   // and an unexpired proof window must all still hold.
+   const ch0=String(channelNameOf(src)||'').trim().replace(/\s+/g,' ');
+   if(STAR_CRICKET_CHANNEL_RE.test(ch0)){
+     const nowS=Math.floor(Date.now()/1000);
+     return src._programmeProof==='star-cricket-event'&&
+       /cricket/i.test(String(sport||src._esport||''))&&
+       norm(home)!==norm(away)&&
+       typeof src._proofUntil==='number'&&nowS<=src._proofUntil+30*60&&
+       (typeof src._proofStart!=='number'||nowS>=src._proofStart-45*60);
+   }
+   return true;
+ }
  const ch=String(channelNameOf(src)||(src.kind==='cdnlivetv'?String(src.ref||'').split('||')[0]:''));
  const label=ch+' '+String(src.ref||'').replace(/[-_/]+/g,' ');
  if(titleHasTeam(norm(label),home)&&titleHasTeam(norm(label),away)) return true;
@@ -3616,6 +3655,8 @@ async function collectBintv() {
       }
       const ch = String(s.channel_name || "");
       const quality = /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "";
+      const starProof = starCricketProofFields(ch, teams.home, teams.away,
+        (ev.Category || "") + " " + (info.eventName || ""), startTs, null);
       out.push({
         home: teams.home,
         away: teams.away,
@@ -3627,7 +3668,7 @@ async function collectBintv() {
         sport: ev.Category || "",
         startTs,
         status,
-        src: { kind: "bintv", ref, quality, _channel: ch },
+        src: { kind: "bintv", ref, quality, _channel: ch, ...(starProof || {}) },
       });
       emitted++;
     }
@@ -3872,7 +3913,10 @@ async function collectCdnlivetv() {
         // becomes a Server — 16 parallel feeds of the same
         // match flood the Server list. The first 3 in the
         // event's own order are the main broadcasts.
-        for (const ch of channels.slice(0, 3)) {
+        const orderedChannels = [...channels].sort((a, b) =>
+          (starCricketProofFields(b && b.channel_name, home, away, cat + " " + (ev.tournament || ""), startTs, endsAt) ? 1 : 0) -
+          (starCricketProofFields(a && a.channel_name, home, away, cat + " " + (ev.tournament || ""), startTs, endsAt) ? 1 : 0));
+        for (const ch of orderedChannels.slice(0, 3)) {
           if (!ch || typeof ch !== "object") continue;
           const cname = String(ch.channel_name || "").trim();
           if (!cname) continue;
@@ -3891,6 +3935,7 @@ async function collectCdnlivetv() {
               kind: "cdnlivetv",
               ref: cname + "||" + ccode,
               quality: "720p", _channel: cname,
+              ...(starCricketProofFields(cname, home, away, cat + " " + (ev.tournament || ""), startTs, endsAt) || {}),
               // No iframe fallback: the player page plays the
               // same (possibly provider-capped) playlist behind
               // unsandboxed ad scripts (18 Dec 2026).
@@ -4007,7 +4052,12 @@ async function collectZicotv() {
       // feeds: programme can roll to another match. Rank below
       // match-specific embeds (10), above ad-overlay dembed (12).
       const channelSlug = /exmxbxe\.cfd\/embed\/|dlhd\.st\/stream\/stream-\d+|streamic\.st\/|xyzstreams\.st\/embed\?|lovecdn\.ru\//.test(url);
-      kept.push({ url, q, nm, rank: channelSlug ? 11 : undefined });
+      const starProof = (!(s.source === "own" && s.channel_id != null &&
+          (ownChannelUse.get(s.channel_id)||0) > 1))
+        ? starCricketProofFields(nm.replace(/^\[[^\]]+\]\s*/, ""), home, away,
+            (e.sport_category || "") + " " + (e.league || ""), startTs, null)
+        : null;
+      kept.push({ url, q, nm, rank: channelSlug ? 11 : undefined, starProof });
     }
     const rankQ = (q) =>
       q === "UHD" ? 0 : q === "FHD" ? 1 : q === "HD" ? 2 : 3;
@@ -4027,8 +4077,8 @@ async function collectZicotv() {
         startTs,
         status,
         src: zm
-          ? { kind: "zico", ref: zm[1], quality: k.q, iframe: k.url, _channel: k.nm }
-          : { kind: "iframe", ref: k.url, quality: k.q, _channel: k.nm, ...(k.rank ? { _rankOverride: k.rank } : {}) },
+          ? { kind: "zico", ref: zm[1], quality: k.q, iframe: k.url, _channel: k.nm, ...(k.starProof || {}) }
+          : { kind: "iframe", ref: k.url, quality: k.q, _channel: k.nm, ...(k.starProof || {}), ...(k.rank ? { _rankOverride: k.rank } : {}) },
       });
     }
   }
@@ -4417,7 +4467,8 @@ function channelNameOf(src){
 // ref claimed twice still conflicts.
 function conflictKey(src){
   const ch=channelNameOf(src);
-  if(ch&&(['bintv','cdnlivetv','livetv'].includes(src.kind)||
+  if(ch&&(STAR_CRICKET_CHANNEL_RE.test(ch.trim().replace(/\s+/g,' '))||
+     ['bintv','cdnlivetv','livetv'].includes(src.kind)||
      SPORT_CHANNELS.some(([re])=>re.test(ch))))
     return 'chan:'+ch.toLowerCase();
   return String((src&&src.ref)||'').split('#')[0];
@@ -5494,13 +5545,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     let singleSources = stripInternal(prelimLive
       ? await dropDeadEmbedUrls(candSources, home, away, qSport)
       : identityFilter(candSources, home, away, qSport, hits.some((e) => e.startTs && e.startTs * 1000 > Date.now())).slice(0, 6));
-    // Kickoff: caller-supplied start (list handoff) wins; else
-    // median of collector starts. Math.min let one leg's 1h-early
-    // start (27 Dec Virtus: single 14:00Z vs list 15:00Z) flip a
-    // live match to finished with 0 sources in the player.
-    const singleStartTs = qStart || (startTsList.length
-      ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
-      : null);
+    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
     out = {
       home,
       away,
