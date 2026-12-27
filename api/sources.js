@@ -166,7 +166,11 @@ const UA =
    third-party ad scripts (frame-src none kills the ADEX
    verify iframe; script-src only the player's own hosts).
    Stream/media/connect stay open so playback is unchanged. */
-const PLAYER_PROXY_BASE = "https://aayush-tv-minter.aayushjoshi592.workers.dev";
+// Pin ad-shell chain to Azure stable egress (27 Dec black
+// Server 1 proven): ch-token is IP-bound; Cloudflare Workers
+// egress rotates between mint and manifest proxy -> 502 ->
+// black. Azure VM IP stable: mint+mproxy same host = 200 3/3.
+const PLAYER_PROXY_BASE = "https://minter.balenshah.tech";
 function isAdShellEmbed(url) {
   try {
     const h = new URL(String(url || "")).hostname.toLowerCase();
@@ -534,10 +538,10 @@ async function serveManifestProxy(req, res, q) {
     const text = await r.text();
     if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
     const abs = (uri) => { try { const a = new URL(uri, u.href).href;
-      // Segment/key/variant URIs go through ?hls=1 (same egress
-      // that minted the ticket): direct segment loads from the
-      // browser IP 403 on IP/referer-bound tickets = black
-      // picture even when the manifest proxied fine (27 Dec).
+      // GIF-wrapped .image segments: direct no-referrer = 200,
+      // proxied = 400 allowlist (27 Dec). Leave media segments
+      // direct; proxy only variant manifests and keys.
+      if (/\.(image|gif|jpg|jpeg|png|webp)(\?|$)/i.test(a)) return a;
       return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
         encodeURIComponent(pref) + "&mu=" + encodeURIComponent(a);
     } catch { return uri; } };
@@ -604,9 +608,10 @@ async function serveHlsProxy(req, res, q) {
       const text = await r.text();
       if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
       const abs = (uri) => { try {
+        const a = new URL(uri, cur.href).href;
+        if (/\.(image|gif|jpg|jpeg|png|webp)(\?|$)/i.test(a)) return a;
         return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
-          encodeURIComponent(pref) + "&mu=" +
-          encodeURIComponent(new URL(uri, cur.href).href);
+          encodeURIComponent(pref) + "&mu=" + encodeURIComponent(a);
       } catch { return uri; } };
       const out = text.split(/\r?\n/).map((line) => {
         const t = line.trim();
