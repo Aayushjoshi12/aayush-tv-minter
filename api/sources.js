@@ -5494,7 +5494,13 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     let singleSources = stripInternal(prelimLive
       ? await dropDeadEmbedUrls(candSources, home, away, qSport)
       : identityFilter(candSources, home, away, qSport, hits.some((e) => e.startTs && e.startTs * 1000 > Date.now())).slice(0, 6));
-    const singleStartTs = startTsList.length ? Math.min(...startTsList) : null;
+    // Kickoff: caller-supplied start (list handoff) wins; else
+    // median of collector starts. Math.min let one leg's 1h-early
+    // start (27 Dec Virtus: single 14:00Z vs list 15:00Z) flip a
+    // live match to finished with 0 sources in the player.
+    const singleStartTs = qStart || (startTsList.length
+      ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
+      : null);
     out = {
       home,
       away,
