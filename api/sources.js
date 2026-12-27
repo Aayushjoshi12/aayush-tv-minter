@@ -5141,24 +5141,21 @@ const PEER_LIST_HOSTS = [
   "https://minter.balenshah.tech",
 ];
 let peerListMemo = { ts: 0, payload: null };
-async function peerListFallback(req, localCount) {
-  if (localCount >= 200) return null;
-  // List cache: a healthy local list (>=60) only re-asks the
-  // peer every 5 min (the serial peer fetch taxed every 60s
-  // rebuild); a cached larger peer payload reuses for 60s.
-  // A degraded local list (<60) always asks immediately.
+async function peerListPayload(req) {
+  // Peer payload memoised 60s (the list snapshot itself caches
+  // 60s, so this is ~1 peer fetch/min/host); a failed fetch
+  // backs off 30s. nofallback=1 stops recursion.
   const peerAge = Date.now() - peerListMemo.ts;
-  if (peerListMemo.payload && peerAge < 60000 &&
-      snapshotCount(peerListMemo.payload) > localCount * 1.15)
+  if (peerListMemo.payload && peerAge < 60000)
     return peerListMemo.payload;
-  if (localCount >= 60 && peerAge < 300000) return null;
+  if (!peerListMemo.payload && peerListMemo.ts && peerAge < 30000)
+    return null;
   const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
   for (const base of PEER_LIST_HOSTS) {
     if (selfHost && base.includes(selfHost)) continue;
     try {
       const d = await fetchJson(base + "/api/sources?list=1&nofallback=1", 9000);
-      const n = d && Array.isArray(d.matches) ? d.matches.length : 0;
-      if (n >= 8 && n > localCount * 1.15) {
+      if (d && Array.isArray(d.matches) && d.matches.length >= 8) {
         const payload = { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
                  buildMs: d.buildMs || {}, peerFallback: true };
         peerListMemo = { ts: Date.now(), payload };
@@ -5167,6 +5164,61 @@ async function peerListFallback(req, localCount) {
     } catch { /* peer unreachable: keep local */ }
   }
   peerListMemo = { ts: Date.now(), payload: null };
+  return null;
+}
+// Union-merge the peer list into the local one (27 Dec 2026
+// India v Sri Lanka: Azure list had the fixture with 4 huri
+// servers, Worker list had no India card at all, and the old
+// whole-list swap only fired when the peer was >15% larger —
+// 78 vs 66 barely passed and the 5-min memo suppressed it, so
+// Live Streams search showed the scoreboard with no Watch).
+// Same fixture = same team pair (either order) + sport, start
+// within 3h when both known; sources union by kind|ref, live
+// status wins. Peer rows already passed the same identity /
+// verified pruning on the other egress.
+function mergePeerList(local, peer) {
+  if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
+    return local;
+  const matches = (Array.isArray(local.matches) ? local.matches : [])
+    .map((m) => ({ ...m, sources: [...(m.sources || [])] }));
+  const pairKey = (m) => [norm(expandAliases(m.home)), norm(expandAliases(m.away))]
+    .sort().join("|") + "|" + norm(m.sport || "");
+  let added = 0;
+  for (const pm of peer.matches) {
+    if (!pm || !pm.home || !pm.away) continue;
+    const key = pairKey(pm);
+    const hit = matches.find((m) => pairKey(m) === key &&
+      (!m.startTs || !pm.startTs ||
+       Math.abs(m.startTs - pm.startTs) < 3 * 3600));
+    if (!hit) { matches.push({ ...pm, sources: [...(pm.sources || [])] }); added++; continue; }
+    const seen = new Set(hit.sources.map((s) => s.kind + "|" + s.ref));
+    for (const s of pm.sources || [])
+      if (!seen.has(s.kind + "|" + s.ref)) { hit.sources.push(s); seen.add(s.kind + "|" + s.ref); }
+    if (pm.status === "live" && hit.status !== "live") {
+      hit.status = "live";
+      if (pm.startTs) hit.startTs = pm.startTs;
+    }
+    if (!hit.league && pm.league) hit.league = pm.league;
+  }
+  return { ...local, matches, peerMerged: added };
+}
+// Single-match peer fill: local build found no server for this
+// fixture (egress-dependent legs) but the peer host may have
+// it — ask before answering sources:[] / finished.
+async function peerSingleFill(req, home, away, qExtra) {
+  const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
+  const qs = "home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away) +
+    "&nofallback=1" +
+    (qExtra.sport ? "&sport=" + encodeURIComponent(qExtra.sport) : "") +
+    (qExtra.league ? "&league=" + encodeURIComponent(qExtra.league) : "") +
+    (qExtra.startTs ? "&startTs=" + qExtra.startTs : "");
+  for (const base of PEER_LIST_HOSTS) {
+    if (selfHost && base.includes(selfHost)) continue;
+    try {
+      const d = await fetchJson(base + "/api/sources?" + qs, 9000);
+      if (d && Array.isArray(d.sources) && d.sources.length) return d;
+    } catch { /* peer unreachable: fail honestly below */ }
+  }
   return null;
 }
 
@@ -5382,9 +5434,18 @@ module.exports = async (req, res) => {
     json(res, 502, { error: "Aggregator failed." });
     return;
   }
-  if (listMode && !debug && !(q.nofallback === "1" || q.nofallback === 1)) {
-    const peer = await peerListFallback(req, snapshotCount(built.out)).catch(() => null);
-    if (peer) built = { ...built, out: peer };
+  if (!debug && !(q.nofallback === "1" || q.nofallback === 1)) {
+    if (listMode) {
+      const peer = await peerListPayload(req).catch(() => null);
+      if (peer) built = { ...built, out: mergePeerList(built.out, peer) };
+    } else if (!built.out.sources || !built.out.sources.length) {
+      const peer = await peerSingleFill(req, home, away, qExtra).catch(() => null);
+      if (peer) built = { ...built, out: { ...built.out,
+        sources: peer.sources,
+        status: peer.status || built.out.status,
+        startTs: peer.startTs || built.out.startTs,
+        peerFallback: true } };
+    }
   }
   const kept = !debug && cacheSet(cacheKey, built.out) === false;
   if (kept) degradedRetryAt.set(cacheKey, Date.now() + 15000);
