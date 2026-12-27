@@ -918,12 +918,50 @@ async function probeOneHost(host) {
     clearTimeout(t);
   }
 }
+/* Homepage-embed gate (27 Dec 2026, India v Sri Lanka Server 1
+   opened an aggregator homepage/listing with ads instead of a
+   player): arbitrary embed refs (ppv/huri/dami/iframe/fly) whose
+   URL is just a site root/home page can never be a match player,
+   however the upstream labelled them. Reject that shape at
+   collection, identity, validate and click-time resolve, and
+   treat a probe that lands on it (redirect to root/home) as
+   dead. A root URL carrying a player-identifying query
+   (?id=/?channel=/?url=...) or an SPA player route (#/watch/..)
+   is NOT a landing page and keeps racing; native hls/dash and
+   direct kinds (tvapp/bintv/cdnlivetv/zico/...) are untouched. */
+function isLandingEmbedUrl(value) {
+  const raw = String(value || "").trim();
+  if (!/^https?:\/\//i.test(raw)) return false;
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  let path;
+  try { path = decodeURIComponent(u.pathname || "/"); }
+  catch { path = u.pathname || "/"; }
+  path = path.toLowerCase().replace(/\/+\//g, "/").replace(/\/\.\//g, "/");
+  if (path.length > 1) path = path.replace(/\/+$/, "");
+  if (!["", "/", "/index", "/index.html", "/index.htm", "/index.php",
+        "/home", "/home.html", "/home.htm", "/home.php",
+        "/homepage", "/homepage.html"].includes(path)) return false;
+  for (const k of u.searchParams.keys()) {
+    if (/^(id|c|ch|channel|stream|url|embed|match|event|video|vid|v|file|src|player|key|code|name|slug|watch|s)$/i.test(k))
+      return false; // root player addressed by query, not a listing
+  }
+  const hash = (u.hash || "").replace(/^#\/?/, "").replace(/\/+$/, "").toLowerCase();
+  if (hash.includes("/") && !["home", "index", "index.html"].includes(hash))
+    return false; // SPA route below the root, probe judges it
+  return true;
+}
+function isLandingEmbedSource(kind, ref) {
+  return ["ppv", "huri", "dami", "iframe", "fly"].includes(kind) &&
+    isLandingEmbedUrl(ref);
+}
 // Per-URL embed probe (single-match + resolve): the exact embed
 // page the viewer would get. Dead = 404/410, refusal text
 // ("Not allowed to stream. Contact admin."), parked lander.
 // Timeout/other errors fail open (datacentre blocks != browser).
 const embedUrlHealth = new Map();
 async function probeEmbedUrl(url) {
+  if (isLandingEmbedUrl(url)) return true; // homepage, not a player
   if (isDeadDembedUrl(url)) return true; // proven dead client-side, exact URL
   if (/^https?:\/\/(sportio\.cc|bestembeds\.buzz)\//i.test(url)) return true; // proven parked/blocked
   const hit = embedUrlHealth.get(url);
@@ -1179,10 +1217,10 @@ async function probeEmbedPlayable(url, home, away) {
   try {
     const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
     const body = (await r.text().catch(() => "")).slice(0, 300000);
-    const finalPath = (() => { try { return new URL(r.url).pathname; } catch { return ""; } })();
-    const reqPath = (() => { try { return new URL(url).pathname; } catch { return ""; } })();
-    // Homepage redirect: asked for a player page, landed on "/".
-    if ((finalPath === "/" || finalPath === "") && reqPath && reqPath !== "/") return { v: "dead", ms: Date.now() - t0 };
+    // Landed on a homepage/listing (root/home/index), whether we
+    // asked for it directly or were redirected there: not a
+    // player, dead. Timeout/403 below stay soft as before.
+    if (isLandingEmbedUrl(r.url)) return { v: "dead", ms: Date.now() - t0 };
     if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /adex|captcha|turnstile|verify|unlock|sandbox|not[-_ ]?allowed/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
     const scriptUrls=[...body.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m=>{try{return new URL(m[1],r.url).href;}catch(e){return null;}}).filter(Boolean).slice(0,4);
     for(const su of scriptUrls){
@@ -1276,6 +1314,7 @@ function identityOk(src,home,away,sport,upcoming){
  // the live rebuild re-prunes with the strict gate below. Pair
  // match, sport conflict and overlapping-channel conflict
  // (_conflict) still reject.
+ if(src&&isLandingEmbedSource(src.kind,src.ref)) return false;
  if(!src||src._conflict) return false;
  if(src._eh&&src._ea&&home&&away&&
    !((namesMatch(src._eh,home)&&namesMatch(src._ea,away))||
@@ -1412,10 +1451,12 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         out.push(x);
       }
     }
-    // Restore rank order (Server numbering = rank, verified
-    // first within same rank slot is preserved by stable sort
-    // on original index for equal rankKey).
-    return out.sort((a,b)=>(rankKey(a.s)-rankKey(b.s))||((a.v==='good'?0:1)-(b.v==='good'?0:1))||(a.i-b.i)).map((x)=>x.s);
+    // Verified-good servers first (then rank): a soft,
+    // playback-unproven embed must never sit as Server 1 ahead
+    // of a proven player just because its kind ranks higher
+    // (27 Dec homepage Server 1). Soft fallbacks still race in
+    // parallel behind the verified servers.
+    return out.sort((a,b)=>((a.v==='good'?0:1)-(b.v==='good'?0:1))||(rankKey(a.s)-rankKey(b.s))||(a.i-b.i)).map((x)=>x.s);
   }
   // Nothing verified (probe timeouts/upstream blip): keep best
   // identity-proven soft servers instead of an empty/black card.
@@ -2201,14 +2242,15 @@ function validateResolveInput(kind, ref, iframeUrl) {
     }
     case "fly": {
       const u = parsePublicUrl(ref, true);
-      return u && hostIs(u, "flyembed.sbs") ? { ref, iframeUrl: "" } : null;
+      return u && hostIs(u, "flyembed.sbs") && !isLandingEmbedUrl(ref)
+        ? { ref, iframeUrl: "" } : null;
     }
     case "ppv":
     case "huri":
     case "dami":
     case "iframe": {
       const u = parsePublicUrl(ref, true);
-      return u ? { ref, iframeUrl: "" } : null;
+      return u && !isLandingEmbedUrl(ref) ? { ref, iframeUrl: "" } : null;
     }
     case "hls":
     case "dash": {
@@ -2960,6 +3002,7 @@ async function resolveSource(kind, ref, iframeUrl) {
     case "taifood":
       return resolveTaifood(ref);
     case "ppv": {
+      if (isLandingEmbedUrl(ref)) return null; // homepage, fail over
       // A ppv entry whose ref is the taifood partner player is
       // NOT embed-only: resolveTaifood mints a native HLS for
       // the same match (the list builder already adds it as a
@@ -2981,11 +3024,12 @@ async function resolveSource(kind, ref, iframeUrl) {
       // play through the ad-stripped player proxy above (ADEX
       // verify/popunder removed, CSP blocks ad frames). Other
       // huri/dami refs keep the direct embed route.
-      if (!ref || !String(ref).startsWith("http")) return null;
+      if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
       return { kind: "iframe",
         url: isAdShellEmbed(ref) ? adStrippedPlayerUrl(ref) : String(ref) };
     case "fly":
     case "iframe":
+      if (isLandingEmbedUrl(ref)) return null; // homepage, fail over
       if (ref && String(ref).startsWith("http") && (await probeEmbedUrl(String(ref)))) return null;
       // No direct link is exposed for these (see header notes) —
       // the embed is the only route. kind "iframe" ref IS the full
@@ -3491,6 +3535,7 @@ async function collectPpv() {
   for (const g of groups) {
     for (const s of g.streams || []) {
       if (!s || s.always_live || !s.iframe) continue;
+      if (isLandingEmbedUrl(s.iframe)) continue; // homepage, not a player
       const teams = splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs "));
       if (!teams) continue;
       const startsAt = typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null;
@@ -4154,7 +4199,7 @@ async function collectZicotv() {
     for (const s of Array.isArray(e.sources) ? e.sources : []) {
       if (!s || s.type !== "iframe") continue;
       const url = String(s.url || "").trim();
-      if (!url.startsWith("http")) continue;
+      if (!url.startsWith("http") || isLandingEmbedUrl(url)) continue;
       const hm = url.match(/^https?:\/\/([^/:?#]+)/);
       const host = hm ? hm[1].toLowerCase() : "";
       if (!host) continue;
@@ -4321,7 +4366,7 @@ function huriLinks(game) {
   for (const zone of Array.isArray(game.zones) ? game.zones : []) {
     for (const link of (zone && Array.isArray(zone.links)) ? zone.links : []) {
       const url = String((link && link.url) || "").trim();
-      if (!url || seen.has(url) || !parsePublicUrl(url, true)) continue;
+      if (!url || seen.has(url) || !parsePublicUrl(url, true) || isLandingEmbedUrl(url)) continue;
       seen.add(url);
       links.push({
         url,
@@ -4463,7 +4508,7 @@ async function collectDamitv() {
         : st === "live" ? "live" : null;
       if (!status) continue; // past the live window or >24h out
       const rawSources = (Array.isArray(s.sources) ? s.sources : [])
-        .filter((x) => x && parsePublicUrl(String(x.embed || "").trim(), true))
+        .filter((x) => x && parsePublicUrl(String(x.embed || "").trim(), true) && !isLandingEmbedUrl(String(x.embed || "").trim()))
         .map((x, i) => ({
           url: String(x.embed).trim(),
           // Channel names in the feed are never surfaced; only
@@ -4481,7 +4526,7 @@ async function collectDamitv() {
         sources.push(src);
         if (sources.length >= 4) break;
       }
-      if (!sources.length && parsePublicUrl(String(s.embed || "").trim(), true)) {
+      if (!sources.length && parsePublicUrl(String(s.embed || "").trim(), true) && !isLandingEmbedUrl(String(s.embed || "").trim())) {
         sources.push({ url: String(s.embed).trim(), quality: "" });
       }
       for (const src of sources) {
