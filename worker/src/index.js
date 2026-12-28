@@ -10,6 +10,7 @@ import resolveMovie from "../../api/resolve-movie.js";
 import resolve from "../../api/resolve.js";
 import sources from "../../api/sources.js";
 import stream from "../../api/stream.js";
+import { createEdgeCache, policyFor, staticPolicy } from "./cache.js";
 
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
@@ -17,71 +18,31 @@ const HANDLERS = {
 };
 const unwrap = (h) => (typeof h === "function" ? h : h && h.default);
 
-// CPU trim (25 Dec 2026): handlers already declare s-maxage, but
-// workers.dev has no CDN cache in front, so every request re-ran
-// the heavy work (serial global search ~3-6s, live list ~5-6s,
-// latest ~2s, repeat identical). Honor s-maxage via Cache API +
-// in-flight dedupe per isolate. Signed/streaming responses are
-// never cached: no-store/private, Range, and video/stream/hls/sub
-// query routes bypass entirely. Browser-facing headers unchanged.
-const INFLIGHT = new Map();
-function cacheKeyUrl(url) {
-  const u = new URL(url);
-  const params = [...u.searchParams.entries()]
-    .filter(([k]) => k !== "v" && k !== "_")
-    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : 1));
-  u.search = new URLSearchParams(params).toString();
-  return u.toString();
-}
-function cacheableRequest(request, url) {
-  if (request.method !== "GET" || request.headers.has("range")) return false;
-  // resolve/debug bypass cache AND dedupe here (signed mints,
-  // debug token never in a key); sources handler dedupes
-  // identical resolves server-side with a 5s minted TTL.
-  for (const k of ["video", "stream", "hls", "sub", "player", "papi", "mproxy", "hls", "resolve", "debug", "debug_token"]) if (url.searchParams.has(k)) return false;
-  return true;
+// CPU trim (25 Dec 2026, extended): workers.dev has no CDN cache
+// in front, so repeat polls re-ran heavy handlers. cache.js is
+// an ALLOWLIST edge cache (safe catalogue/list/search GETs only)
+// with fresh + stale-while-revalidate + stale-if-error serving,
+// single-flight background refresh and in-flight dedupe. Every
+// signed/player/hls/mproxy/papi/resolve/video/stream/sub route
+// is absent from the allowlist and bypasses cache AND dedupe,
+// even if its handler sends s-maxage. Live list 90s fresh,
+// single match 12s, scoreboard 5s; empty/degraded payloads and
+// oversize bodies are never stored. No UI/shape change.
+let edgeCache = null;
+function edge() {
+  if (!edgeCache) edgeCache = createEdgeCache({ cache: caches.default });
+  return edgeCache;
 }
 async function runCached(handler, request, url, ctx) {
-  if (!cacheableRequest(request, url)) return runHandler(handler, request, url, ctx);
-  const key = cacheKeyUrl(url);
-  const cache = caches.default;
-  const hit = await cache.match(key).catch(() => null);
-  if (hit) {
-    const h = new Headers(hit.headers);
-    // Stored copy carries internal max-age for Cache API TTL;
-    // browsers must see the handler's original policy.
-    h.set("cache-control", "public, max-age=0, s-maxage=10, stale-while-revalidate=20");
-    h.set("x-atv-cache", "hit");
-    return new Response(hit.body, { status: hit.status, headers: h });
-  }
-  if (INFLIGHT.has(key)) {
-    const shared = await INFLIGHT.get(key).catch(() => null);
-    if (shared) return shared.clone();
-  }
-  const work = (async () => {
-    const resp = await runHandler(handler, request, url, ctx);
-    const cc = resp.headers.get("cache-control") || "";
-    const m = cc.match(/s-maxage=(\d+)/);
-    const ttl = m ? Math.min(Number(m[1]), 3600) : 0;
-    let storeOk = resp.status === 200 && ttl >= 2 && !/no-store|private/.test(cc);
-    if (storeOk && url.pathname === "/api/sources") {
-      // Never edge-store empty list/bintv/single payloads.
-      try {
-        const d = await resp.clone().json();
-        if ((Array.isArray(d.matches) && !d.matches.length) ||
-            (Array.isArray(d.sources) && !d.sources.length)) storeOk = false;
-      } catch {}
-    }
-    if (storeOk) {
-      const stored = resp.clone();
-      const h = new Headers(stored.headers);
-      h.set("cache-control", `public, max-age=${ttl}`);
-      ctx.waitUntil(cache.put(key, new Response(stored.body, { status: 200, headers: h })).catch(() => {}));
-    }
-    return resp;
-  })();
-  INFLIGHT.set(key, work);
-  try { return await work; } finally { if (INFLIGHT.get(key) === work) INFLIGHT.delete(key); }
+  const policy = policyFor(url);
+  if (!policy) return runHandler(handler, request, url, ctx);
+  const served = await edge().serve({
+    request, url, ctx, policy,
+    produce: () => runHandler(handler, request, url, ctx),
+  });
+  // serve() returns null only for ineligible requests
+  // (Range/Cookie/Authorization/non-GET/overlong URL).
+  return served || runHandler(handler, request, url, ctx);
 }
 
 // Static indexes live in public/ on GitHub; serve via raw with the
@@ -183,24 +144,51 @@ async function runHandler(handler, request, url, ctx) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (STATIC[url.pathname]) {
-      const cache = caches.default;
-      const hit = await cache.match(request);
-      if (hit) return hit;
-      const up = await fetch(RAW + url.pathname);
-      const resp = new Response(up.body, { status: up.status, headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": STATIC[url.pathname],
+    // Cheap early returns: no handler run for preflight, favicon,
+    // unsupported methods or health HEAD. Preflight answers are
+    // cacheable by the browser for a day (all handlers are
+    // Access-Control-Allow-Origin: * already).
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: {
         "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "*",
+        "access-control-max-age": "86400",
       }});
-      if (up.ok) ctx.waitUntil(cache.put(request, resp.clone()));
-      return resp;
+    }
+    if (url.pathname === "/favicon.ico") {
+      return new Response(null, { status: 204, headers: {
+        "cache-control": "public, max-age=86400",
+      }});
+    }
+    if (!["GET", "HEAD", "POST"].includes(request.method)) {
+      return Response.json({ error: "method not allowed" },
+        { status: 405, headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } });
+    }
+    if (STATIC[url.pathname]) {
+      // Same SWR/dedupe layer as the API: normalised key (query
+      // cache-busters no longer split the entry), one raw fetch
+      // per refresh window per colo, stale served while the
+      // background refresh runs.
+      const produce = async () => {
+        const up = await fetch(RAW + url.pathname);
+        return new Response(up.body, { status: up.status, headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": STATIC[url.pathname],
+          "access-control-allow-origin": "*",
+        }});
+      };
+      const served = await edge().serve({
+        request, url, ctx, policy: staticPolicy(url.pathname), produce,
+      });
+      return served || produce();
     }
     const m = url.pathname.match(/^\/api\/([a-z-]+)\/?$/);
     if (m && HANDLERS[m[1]]) return runCached(unwrap(HANDLERS[m[1]]), request, url, ctx);
     if (url.pathname === "/" || url.pathname === "/health")
       return Response.json({ ok: true, service: "aayush-tv-minter", host: "cloudflare-workers" },
         { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } });
-    return Response.json({ error: "not found" }, { status: 404, headers: { "access-control-allow-origin": "*" } });
+    return Response.json({ error: "not found" },
+      { status: 404, headers: { "access-control-allow-origin": "*", "cache-control": "public, max-age=60" } });
   },
 };

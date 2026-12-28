@@ -3598,12 +3598,21 @@ export default async function handler(req, res) {
       }
       const ids = [...new Set(String(q.posters).split(",").map((s) => s.trim()).filter((s) => /^tt\d{7,9}$/.test(s)))].slice(0, 40);
       const posters = {};
-      await Promise.all(ids.map(async (id) => {
-        const rows = await sug(id);
-        const hit = rows.find((x) => x.id === id) || rows[0];
-        const u = imgOf(hit);
-        if (u) posters[id] = u;
-      }));
+      // Cap fan-out: 40 parallel suggestion fetches in one
+      // request burns subrequests/CPU; 10 at a time is as fast
+      // in practice and the edge cache holds the batch for 1h.
+      let posterIdx = 0;
+      await Promise.all(Array.from(
+        { length: Math.min(10, ids.length) },
+        async () => {
+          while (posterIdx < ids.length) {
+            const id = ids[posterIdx++];
+            const rows = await sug(id);
+            const hit = rows.find((x) => x.id === id) || rows[0];
+            const u = imgOf(hit);
+            if (u) posters[id] = u;
+          }
+        }));
       return res.status(200).json({ ok: true, posters });
     } catch { return res.status(200).json({ ok: false, posters: {} }); }
   }

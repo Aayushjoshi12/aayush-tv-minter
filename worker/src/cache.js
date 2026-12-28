@@ -1,0 +1,353 @@
+// Edge cache for the Cloudflare Worker (CPU trim, Dec 2026).
+//
+// Why: workers.dev has no CDN cache in front, and the previous
+// layer only honoured handler s-maxage (Live list = 10s,
+// scoreboard = 2s) with no stale serving, so every expiry paid a
+// full heavy rebuild inline and repeat polls re-ran handlers.
+//
+// Design:
+//  - ALLOWLIST only. A route is cacheable only if it is named in
+//    policyFor() below. Signed/player/hls/mproxy/papi/resolve/
+//    manifest/subtitle/video/stream/download routes are absent,
+//    so they bypass cache AND dedupe even if a handler mistakenly
+//    sends s-maxage (e.g. a playlist relay or channel resolver).
+//  - Fresh + stale-while-revalidate + stale-if-error windows are
+//    stored in internal headers; the physical Cache API entry
+//    lives for fresh+swr+sie. A stale hit is served immediately
+//    and ONE background refresh (single-flight per isolate) runs
+//    via ctx.waitUntil. Refresh failures back off 30s so an
+//    upstream outage cannot turn every poll into a rebuild.
+//  - In-flight dedupe: concurrent misses for one key share one
+//    handler run; the body is materialised once and each waiter
+//    gets its own Response over the shared bytes.
+//  - Keys are normalised (param order, cache-busters, defaults,
+//    search/team casing, poster-list order) and host-independent
+//    (synthetic host), so workers.dev + custom domain + peer
+//    fetches share one entry per colo instead of rebuilding each.
+//  - Store guards: GET only, no Range/Authorization/Cookie,
+//    200 only, JSON only, no Set-Cookie, no no-store/private
+//    (except named catalogue/search overrides whose payloads
+//    carry no signed URLs), payload size cap, and empty/degraded
+//    payloads are never stored (cheap head/tail scan, no
+//    JSON.parse of a large list on the miss path).
+//
+// Browser-facing headers: max-age=0 (browsers revalidate, the
+// Worker answers from edge), s-maxage/SWR mirror the policy.
+// No UI or payload-shape change; x-atv-cache marks hit/stale.
+
+const NEVER_PARAMS = new Set([
+  // signed / player / proxy / resolve family (task list + kin)
+  "player", "hls", "mproxy", "papi", "resolve", "video", "stream",
+  "sub", "manifest", "pl", "ch", "chresolve", "servers", "check_url",
+  "mu", "pref", "phost", "ppath", "u", "url", "iframe", "ref", "kind",
+  "token", "sig", "signature", "signed", "key", "auth", "expires",
+  "debug", "debug_token", "nopeer",
+  // stream.js signed/wrapper family
+  "id_stream", "ytlive", "ddmint", "ddnative", "ddredeem", "ddts",
+  "ddtest", "ddwrap", "pmnative", "pmwrap", "vrwrap", "variant",
+  // resolve-movie playback/download family
+  "play", "watch", "astra", "nexus", "holly", "embed", "embedcheck",
+  "loklok", "lokplay", "dl", "dlall", "green", "file", "debugdl",
+  "info", "detail", "series", "season", "ep",
+]);
+const BUSTERS = new Set(["v", "_", "cb", "cachebust", "nocache", "rand", "random"]);
+const SEARCH_PARAMS = new Set(["q", "search", "aq", "hollysearch", "posterq"]);
+const TEAM_PARAMS = new Set(["home", "away", "sport", "league"]);
+const LIST_PARAMS = new Set(["posters"]); // comma list, order-free
+
+const MB = 1024 * 1024;
+function pol(fresh, swr, extra = {}) {
+  return {
+    fresh, swr, sie: extra.sie ?? swr,
+    maxBytes: extra.maxBytes ?? 2 * MB,
+    overrideNoStore: !!extra.overrideNoStore,
+    emptyAll: extra.emptyAll || null,   // reject if ALL patterns match
+    require: extra.require || null,     // reject unless pattern matches
+    degradeShorten: !!extra.degradeShorten,
+  };
+}
+const RX = {
+  matchesEmpty: /"matches"\s*:\s*\[\s*\]/,
+  sourcesEmpty: /"sources"\s*:\s*\[\s*\]/,
+  episodesEmpty: /"episodes"\s*:\s*\[\s*\]/,
+  showsEmpty: /"shows"\s*:\s*\[\s*\]/,
+  itemsEmpty: /"items"\s*:\s*\[\s*\]/,
+  gamesEmpty: /"games"\s*:\s*\[\s*\]/,
+  uefaEmpty: /"uefa"\s*:\s*\[\s*\]/,
+  postersEmpty: /"posters"\s*:\s*\{\s*\}/,
+  playableTrue: /"playable"\s*:\s*true/,
+  staleTrue: /"(?:stale|degradedBuildDropped)"\s*:\s*true/,
+};
+
+// Returns a policy for allowlisted safe GETs, else null (bypass).
+export function policyFor(url) {
+  const p = url.searchParams;
+  for (const k of p.keys()) {
+    if (NEVER_PARAMS.has(k) || k.startsWith("pq_")) {
+      // entertainment ?check=1&url=<episode page> is the one
+      // allowlisted route that carries a (non-signed) page URL;
+      // it is handled below and stores only playable:true.
+      if (!(url.pathname === "/api/entertainment" && k === "url" && p.has("check"))) return null;
+    }
+  }
+  const has = (k) => p.has(k) && p.get(k) !== "" && p.get(k) !== "0";
+  switch (url.pathname) {
+    case "/api/sources": {
+      if (has("list")) {
+        // Live list: 90s fresh (task allows 60-120s), then SWR.
+        // Peer nofallback builds are a separate, shorter entry.
+        return has("nofallback")
+          ? pol(45, 60, { emptyAll: [RX.matchesEmpty], degradeShorten: true })
+          : pol(90, 90, { emptyAll: [RX.matchesEmpty], degradeShorten: true });
+      }
+      if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
+      if (p.get("home") && p.get("away")) {
+        // Single match stays fresh: 12s + short SWR, empty never stored.
+        return pol(12, 18, { sie: 30, emptyAll: [RX.sourcesEmpty], degradeShorten: true });
+      }
+      return null;
+    }
+    case "/api/onexbet": {
+      const mode = p.get("mode") || "";
+      if (mode === "search") {
+        return (p.get("q") || "").trim().length >= 2
+          ? pol(20, 60, { emptyAll: [RX.gamesEmpty] }) : null;
+      }
+      if (mode === "" || mode === "featured" || mode === "scoreboard") {
+        // Scoreboard polls ~1s/viewer; 5s fresh + background
+        // refresh keeps scores near-live without a handler run
+        // per poll. Empty board never stored.
+        return pol(5, 10, { sie: 15, emptyAll: [RX.gamesEmpty, RX.uefaEmpty] });
+      }
+      return null; // raw/debug/unknown bypass
+    }
+    case "/api/entertainment": {
+      if (has("search")) {
+        return (p.get("search") || "").trim().length >= 2
+          ? pol(300, 600, { emptyAll: [RX.episodesEmpty, RX.showsEmpty] }) : null;
+      }
+      if (has("latest")) return pol(180, 300, { emptyAll: [RX.episodesEmpty] });
+      if (has("show")) return pol(300, 600, { emptyAll: [RX.episodesEmpty] });
+      if (has("posters")) return pol(3600, 86400, { sie: 86400, emptyAll: [RX.postersEmpty] });
+      if (has("check")) return pol(600, 300, { require: RX.playableTrue });
+      return null; // episode resolve / servers / proxies bypass
+    }
+    case "/api/latent":
+      return has("list") ? pol(600, 1200, { emptyAll: [RX.episodesEmpty] }) : null;
+    case "/api/resolve":
+      return has("health") ? pol(60, 180) : null;
+    case "/api/resolve-movie": {
+      if (has("catalog") || has("home") || has("hero") || has("trending")) {
+        return pol(3600, 3600, { sie: 7200, maxBytes: 2 * MB });
+      }
+      // Catalogue search / poster lookups: payloads are titles +
+      // public poster URLs, no signed links. Handler sends
+      // no-store by default; override only for these named routes,
+      // and never store an empty result.
+      if (has("q") || has("aq") || has("hollysearch")) {
+        const q = p.get("q") || p.get("aq") || p.get("hollysearch") || "";
+        return q.trim().length >= 2
+          ? pol(300, 600, { overrideNoStore: true, emptyAll: [RX.itemsEmpty] }) : null;
+      }
+      if (has("posters") || has("posterq")) {
+        return pol(3600, 21600, { overrideNoStore: true, emptyAll: [RX.postersEmpty] });
+      }
+      return null;
+    }
+    default:
+      return null; // stream, npltest, unknown handlers bypass
+  }
+}
+
+export function staticPolicy(pathname) {
+  if (pathname === "/driveseed-index.json") return pol(3600, 21600, { maxBytes: 8 * MB });
+  if (pathname === "/modlist-index.json" || pathname === "/modpro-archive-index.json" ||
+      pathname === "/modlist-new.json") {
+    return pol(21600, 86400, { sie: 86400, maxBytes: 8 * MB });
+  }
+  return null;
+}
+
+export function normalizeCacheKey(url) {
+  const params = [];
+  for (const [k, raw] of url.searchParams.entries()) {
+    if (BUSTERS.has(k)) continue;
+    let v = raw;
+    if (SEARCH_PARAMS.has(k) || TEAM_PARAMS.has(k)) v = v.trim().toLowerCase().replace(/\s+/g, " ");
+    if (LIST_PARAMS.has(k)) v = [...new Set(v.split(",").map((s) => s.trim()).filter(Boolean))].sort().join(",");
+    if ((k === "offset" || k === "limit") && (v === "0" || v === "")) continue;
+    if (k === "page" && (v === "1" || v === "")) continue;
+    if ((k === "nofallback" || k === "debug") && v === "0") continue;
+    params.push([k, v]);
+  }
+  params.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const qs = new URLSearchParams(params).toString();
+  return "https://cache.atv" + path + (qs ? "?" + qs : "");
+}
+
+function requestEligible(request, url) {
+  if (request.method !== "GET") return false;
+  if (url.href.length > 4096) return false;
+  const h = request.headers;
+  return !(h.has("range") || h.has("authorization") || h.has("cookie"));
+}
+
+function headTailText(bytes) {
+  const dec = new TextDecoder();
+  if (bytes.byteLength <= 256 * 1024) return dec.decode(bytes);
+  const head = dec.decode(bytes.subarray(0, 8192));
+  const tail = dec.decode(bytes.subarray(bytes.byteLength - 8192));
+  return head + "\n" + tail;
+}
+
+// Decide store + effective fresh window from a materialised body.
+export function storeDecision(resp, policy, bytes) {
+  if (resp.status !== 200) return null;
+  if (bytes.byteLength === 0 || bytes.byteLength > policy.maxBytes) return null;
+  const h = resp.headers;
+  if (h.has("set-cookie")) return null;
+  const cc = (h.get("cache-control") || "").toLowerCase();
+  if (!policy.overrideNoStore && /(?:no-store|private)/.test(cc)) return null;
+  const vary = (h.get("vary") || "").toLowerCase();
+  if (vary === "*" || /(?:cookie|authorization|range)/.test(vary)) return null;
+  const ct = (h.get("content-type") || "").toLowerCase();
+  if (!ct.includes("application/json")) return null;
+  const text = headTailText(bytes);
+  if (policy.emptyAll && policy.emptyAll.every((rx) => rx.test(text))) return null;
+  if (policy.require && !policy.require.test(text)) return null;
+  let fresh = policy.fresh;
+  // A stale/degraded snapshot must not be pinned for the full
+  // window; keep it only long enough to ride out the rebuild.
+  if (policy.degradeShorten && RX.staleTrue.test(text)) fresh = Math.min(fresh, 15);
+  return { fresh };
+}
+
+const INFLIGHT_MAX = 200;
+const REFRESH_BACKOFF_MS = 30000;
+
+export function createEdgeCache({ cache, now = Date.now } = {}) {
+  const inflight = new Map();      // key -> Promise<materialised|null>
+  const refreshFailAt = new Map(); // key -> ts of last failed refresh
+
+  function browserHeaders(stored, policy, mark, ageSec) {
+    const h = new Headers(stored.headers);
+    h.delete("x-atv-stored-at");
+    h.delete("x-atv-fresh");
+    h.set("cache-control",
+      `public, max-age=0, s-maxage=${policy.fresh}, stale-while-revalidate=${policy.swr}`);
+    h.set("x-atv-cache", mark);
+    if (ageSec != null) h.set("age", String(Math.max(0, Math.floor(ageSec))));
+    return h;
+  }
+
+  // Run produce() once per key, materialise, maybe store.
+  // Resolves {status, headers, bytes, stored} or null on throw.
+  function runOnce(key, policy, produce, ctx) {
+    if (inflight.has(key)) return inflight.get(key);
+    if (inflight.size >= INFLIGHT_MAX) {
+      // Bound memory under a key-spray: run uncached, unshared.
+      return (async () => {
+        const resp = await produce();
+        return { status: resp.status, headers: new Headers(resp.headers),
+                 bytes: new Uint8Array(await resp.arrayBuffer()), stored: false, direct: resp };
+      })().catch((error) => ({ error }));
+    }
+    const work = (async () => {
+      const resp = await produce();
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const decision = storeDecision(resp, policy, bytes);
+      let stored = false;
+      if (decision && cache) {
+        const h = new Headers(resp.headers);
+        const total = decision.fresh + policy.swr + policy.sie;
+        h.set("cache-control", `public, max-age=${total}`);
+        h.set("x-atv-stored-at", String(Math.floor(now() / 1000)));
+        h.set("x-atv-fresh", String(decision.fresh));
+        h.delete("set-cookie");
+        const put = cache.put(key, new Response(bytes, { status: 200, headers: h }))
+          .then(() => { stored = true; }).catch(() => {});
+        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
+      }
+      return { status: resp.status, headers: new Headers(resp.headers), bytes, stored };
+    })().catch((error) => ({ error }));
+    inflight.set(key, work);
+    work.finally(() => { if (inflight.get(key) === work) inflight.delete(key); });
+    return work;
+  }
+
+  function materialisedResponse(mat, policy, mark) {
+    const h = new Headers(mat.headers);
+    // Only stored responses get the policy cache headers; an
+    // unstoreable (empty/degraded/error/no-store) response keeps
+    // the handler's own headers exactly.
+    if (mat.stored) h.set("cache-control",
+      `public, max-age=0, s-maxage=${policy.fresh}, stale-while-revalidate=${policy.swr}`);
+    h.set("x-atv-cache", mark);
+    return new Response(mat.bytes, { status: mat.status, headers: h });
+  }
+
+  function refreshInBackground(key, policy, produce, ctx) {
+    if (inflight.has(key)) return;
+    const lastFail = refreshFailAt.get(key) || 0;
+    if (now() - lastFail < REFRESH_BACKOFF_MS) return;
+    const p = runOnce(key, policy, produce, ctx).then((mat) => {
+      if (!mat || mat.error || !mat.stored) refreshFailAt.set(key, now());
+      else refreshFailAt.delete(key);
+    });
+    if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+  }
+
+  // Returns a Response, or null when the caller should produce
+  // directly (not cacheable / not eligible).
+  async function serve({ request, url, ctx, produce, policy }) {
+    policy = policy || policyFor(url);
+    if (!policy || !cache || !requestEligible(request, url)) return null;
+    const key = normalizeCacheKey(url);
+
+    const hit = await cache.match(key).catch(() => null);
+    if (hit) {
+      const storedAt = Number(hit.headers.get("x-atv-stored-at") || 0);
+      const fresh = Number(hit.headers.get("x-atv-fresh") || policy.fresh);
+      const age = storedAt ? now() / 1000 - storedAt : Infinity;
+      const etag = hit.headers.get("etag");
+      const inm = request.headers.get("if-none-match");
+      if (etag && inm && inm === etag && age < fresh + policy.swr) {
+        if (age >= fresh) refreshInBackground(key, policy, produce, ctx);
+        return new Response(null, { status: 304, headers: browserHeaders(hit, policy, "hit", age) });
+      }
+      if (age < fresh) {
+        return new Response(hit.body, { status: hit.status, headers: browserHeaders(hit, policy, "hit", age) });
+      }
+      if (age < fresh + policy.swr) {
+        refreshInBackground(key, policy, produce, ctx);
+        return new Response(hit.body, { status: hit.status, headers: browserHeaders(hit, policy, "stale", age) });
+      }
+      // Stale-if-error window: refresh inline once; on failure
+      // (or recent failure backoff) serve the stale copy.
+      const lastFail = refreshFailAt.get(key) || 0;
+      if (now() - lastFail >= REFRESH_BACKOFF_MS) {
+        const mat = await runOnce(key, policy, produce, ctx);
+        if (mat && mat.stored) return materialisedResponse(mat, policy, "miss");
+        refreshFailAt.set(key, now());
+        if (mat && !mat.error && mat.status === 200 && mat.bytes.byteLength) {
+          // Fresh but unstoreable (e.g. empty/degraded): serve it
+          // rather than pinning the older stale copy.
+          return materialisedResponse(mat, policy, "miss");
+        }
+      }
+      const staleHit = await cache.match(key).catch(() => null);
+      if (staleHit) {
+        return new Response(staleHit.body,
+          { status: staleHit.status, headers: browserHeaders(staleHit, policy, "stale-error", age) });
+      }
+      // Entry expired between match and re-match: fall through.
+    }
+
+    const mat = await runOnce(key, policy, produce, ctx);
+    if (!mat || mat.error) throw (mat && mat.error) || new Error("produce failed");
+    return materialisedResponse(mat, policy, mat.stored ? "miss" : "bypass-store");
+  }
+
+  return { serve, _inflight: inflight };
+}

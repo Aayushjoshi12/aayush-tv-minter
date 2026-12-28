@@ -1366,6 +1366,61 @@ function identityOk(src,home,away,sport,upcoming){
 function identityFilter(sources,home,away,sport,upcoming){
  return sources.filter((x)=>identityOk(x,home,away,sport,upcoming));
 }
+// CPU caps (Dec 2026): list builds probed every live match x up
+// to 12 servers all at once (100+ matches -> 1000+ concurrent
+// probes/subrequests per rebuild, per colo). Bound match-level
+// and probe-level concurrency, and memoise probe verdicts so a
+// rebuild / peer re-probe / single-match tap inside the window
+// reuses the verdict instead of re-fetching manifests/embeds.
+// Coverage unchanged: every match/server is still probed and
+// ranked; queued probes keep their full deadline (the 5s race
+// starts only after a probe slot is acquired). Verdict TTLs are
+// short (good 90s, soft/dead 30s) and identity is re-checked on
+// every call before a memoised verdict is used.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      const i = idx++;
+      out[i] = await fn(items[i], i);
+    }
+  }
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+const PROBE_SLOT_MAX = 64;
+let probeActive = 0;
+const probeWaiters = [];
+async function withProbeSlot(fn) {
+  if (probeActive >= PROBE_SLOT_MAX)
+    await new Promise((r) => probeWaiters.push(r));
+  probeActive++;
+  try { return await fn(); }
+  finally {
+    probeActive--;
+    const next = probeWaiters.shift();
+    if (next) next();
+  }
+}
+const probeMemo = new Map(); // key -> {at, ttl, verdict}
+function probeMemoGet(key) {
+  const hit = probeMemo.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.verdict;
+  if (hit) probeMemo.delete(key);
+  return null;
+}
+function probeMemoSet(key, result) {
+  if (!result || result.v === undefined) return;
+  if (probeMemo.size >= 2000) probeMemo.clear();
+  const { s, i, ...verdict } = result;
+  probeMemo.set(key, {
+    at: Date.now(),
+    ttl: result.v === "good" ? 90000 : 30000,
+    verdict,
+  });
+}
 async function dropDeadEmbedUrls(sources, home, away, sport) {
   // Verified ONLY: identity-proven AND playable-proven. No soft
   // fallback (list card count must equal player buttons).
@@ -1373,11 +1428,16 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // checked, huri/dami event-row embeds unprobeable server-side)
   // count verified once identity passes; every other kind is
   // resolved/probed exactly as the player would play it.
-  const scored = await Promise.all(sources.map(async (s, i) => {
+  const scored = await mapLimit(sources, 12, async (s, i) => {
+    const memoKey = s.kind + "|" + s.ref + "|" + (s.iframe || "") +
+      "|" + norm(home) + "|" + norm(away);
+    const memoHit = probeMemoGet(memoKey);
+    if (memoHit && identityOk(s, home, away, sport))
+      return { s, i, ...memoHit };
     // Probe deadline: one hanging probe must not stall the list
     // or drop every server — timeout = soft (kept only if no
     // verified server exists, native first). Identity gate stays.
-    const probe = (async () => {
+    const runProbe = async () => {
     if(!identityOk(s,home,away,sport)) return {s,i,v:'dead',ms:0,native:false};
     if(s.kind==='tvapp'||s.kind==='footybite'){
       const api=s.kind==='tvapp'?TVAPP_API:FB_API;
@@ -1426,11 +1486,15 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     }
     const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
     return { s, i, ...r, native, tier };
-    })();
+    };
+    const probe = withProbeSlot(runProbe);
     const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv"].includes(s.kind);
-    return Promise.race([probe,
+    const raced = await Promise.race([probe,
       new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:2}),5000))]);
-  }));
+    if (raced.ms !== 5000 || raced.v !== "soft") probeMemoSet(memoKey, raced);
+    else probe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
+    return raced;
+  });
   // Tiered order (27 Dec black Server 1): manifest+segment
   // proven > embed-shell proven > soft; then native, kind
   // rank, slow-good demoted, probe ms. Static rank alone put
@@ -1653,7 +1717,21 @@ function jsonNoStore(res, status, obj) {
 }
 
 // Lowercase, strip accents, keep letters+digits only.
+// CPU: norm/expandAliases run inside O(matches^2) merge loops
+// and per-serve revalidation. Memoise both (bounded), and
+// precompute the multi-word alias table once instead of
+// rebuilding + sorting it on every expandAliases call.
+const normMemo = new Map();
 function norm(s) {
+  const key = String(s || "");
+  const hit = normMemo.get(key);
+  if (hit !== undefined) return hit;
+  const out = normRaw(key);
+  if (normMemo.size >= 5000) normMemo.clear();
+  normMemo.set(key, out);
+  return out;
+}
+function normRaw(s) {
   return String(s || "")
     .replace(/[øØ]/g, "o").replace(/[æÆ]/g, "ae").replace(/[œŒ]/g, "oe")
     .replace(/[ðÐđĐ]/g, "d").replace(/[þÞ]/g, "th").replace(/[łŁ]/g, "l")
@@ -1664,17 +1742,28 @@ function norm(s) {
     .replace(/[^a-z0-9]/g, "");
 }
 
+const ALIAS_MULTI = Object.keys(ALIASES)
+  .filter((k) => k.includes(" "))
+  .map((k) => [k.split(" "), ALIASES[k]])
+  .sort((a, b) => b[0].length - a[0].length);
+const aliasMemo = new Map();
 function expandAliases(text) {
+  const key = String(text || "");
+  const hit = aliasMemo.get(key);
+  if (hit !== undefined) return hit;
+  const out = expandAliasesRaw(key);
+  if (aliasMemo.size >= 5000) aliasMemo.clear();
+  aliasMemo.set(key, out);
+  return out;
+}
+function expandAliasesRaw(text) {
   const words = String(text || "")
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
   const out = [];
   let i = 0;
-  const multi = Object.keys(ALIASES)
-    .filter((k) => k.includes(" "))
-    .map((k) => [k.split(" "), ALIASES[k]])
-    .sort((a, b) => b[0].length - a[0].length);
+  const multi = ALIAS_MULTI;
   while (i < words.length) {
     let done = false;
     for (const [phrase, repl] of multi) {
@@ -5057,6 +5146,20 @@ function legMemo(tag, result) {
 // Revalidate a snapshot at serve time: recompute every status
 // from kickoff + cap + proven source against the current clock
 // and drop finished rows, however old the snapshot is.
+// Serve-time FT verify memo: revalidateSnapshot ran
+// verifyMergedLive for every live match on every serve. ESPN
+// boards are already cached 30s; memoise the per-fixture
+// verdict for the same window so a serve is string work only.
+const verifyMemo = new Map();
+async function verifyMergedLiveCached(home, away, league, sport) {
+  const key = norm(home) + "|" + norm(away) + "|" + norm(league) + "|" + norm(sport);
+  const hit = verifyMemo.get(key);
+  if (hit && Date.now() - hit.at < 30000) return hit.v;
+  const v = await verifyMergedLive(home, away, league, sport);
+  if (verifyMemo.size >= 1000) verifyMemo.clear();
+  verifyMemo.set(key, { at: Date.now(), v });
+  return v;
+}
 async function revalidateSnapshot(data, listMode, builtAt) {
   const now = Date.now();
   const ageSec = Math.max(0, Math.round((now - builtAt) / 1000));
@@ -5074,24 +5177,24 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     // must not keep Schalke/Luton LIVE (channel rolled to
     // Tottenham) just because the rebuild has not landed yet.
     // Parallel, 1.5s race, fail-open keep on timeout/outage.
-    const matches = (await Promise.all(data.matches.map(async (m) => {
+    const matches = (await mapLimit(data.matches, 24, async (m) => {
       let status = finalStatus(m.status, m.startTs, m.sources, (m.sport || "") + " " + (m.league || ""));
       if (status === "live" && ageSec >= 5) {
         const v = await Promise.race([
-          verifyMergedLive(m.home, m.away, m.league, m.sport),
+          verifyMergedLiveCached(m.home, m.away, m.league, m.sport),
           new Promise((r) => setTimeout(() => r("keep"), 1000)),
         ]).catch(() => "keep");
         if (v !== "keep") status = v;
       }
       return { ...m, status };
-    }))).filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
+    })).filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
     return { ...data, matches, ...stamp };
   }
   if (data && Array.isArray(data.sources)) {
     let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
     if (status === "live" && ageSec >= 5) {
       const v = await Promise.race([
-        verifyMergedLive(data.home, data.away, data.league, data.sport),
+        verifyMergedLiveCached(data.home, data.away, data.league, data.sport),
         new Promise((r) => setTimeout(() => r("keep"), 1000)),
       ]).catch(() => "keep");
       if (v !== "keep") status = v;
@@ -5141,7 +5244,7 @@ async function bintvTrimmedList() {
       srcs[i]={...src,_conflict:true}; }
   // Same verified-only prune as list/single: browser leg must
   // not re-add dead MPD / wrong-channel servers to the card.
-  const matches=await Promise.all([...byKey.values()].map(async({e,srcs})=>{
+  const matches=await mapLimit([...byKey.values()], 12, async({e,srcs})=>{
     const kept=e.status==='live'
       ? await dropDeadEmbedUrls(srcs,e.home,e.away,e.sport)
       : identityFilter(srcs,e.home,e.away,e.sport,true);
@@ -5150,7 +5253,7 @@ async function bintvTrimmedList() {
       startTime:e.startTs?new Date(e.startTs*1000).toISOString():'',
       status:e.status==='live'?'live':'upcoming',
       streams:kept.slice(0,4).map((x)=>({url:x.ref,name:x.quality||''}))};
-  }));
+  });
   return { matches: matches.filter((m)=>m.streams.length) };
 }
 /* List cache (26 Dec 2026, parallel speed): ?bintv=1 had NO
@@ -5162,7 +5265,8 @@ let bintvTrimMemo = { ts: 0, payload: null };
 let bintvTrimInflight = null;
 async function bintvTrimmedListCached() {
   const now = Date.now();
-  if (bintvTrimMemo.payload && now - bintvTrimMemo.ts < 30000)
+  // 60s memo aligns with the 60s edge fresh window for ?bintv=1.
+  if (bintvTrimMemo.payload && now - bintvTrimMemo.ts < 60000)
     return bintvTrimMemo.payload;
   if (bintvTrimInflight) return bintvTrimInflight;
   bintvTrimInflight = (async () => {
@@ -5235,25 +5339,46 @@ async function peerListPayload(req) {
 // within 3h when both known; sources union by kind|ref, live
 // status wins. Peer rows already passed the same identity /
 // verified pruning on the other egress.
+// Peer-merge memo: merging + re-probing peer-touched live
+// matches ran on every list rebuild even when neither the
+// local snapshot nor the peer payload had changed. Keyed by
+// both snapshots' timestamps/counts, 75s TTL.
+let peerMergeMemo = { key: "", ts: 0, out: null };
 async function mergePeerList(local, peer) {
   if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
     return local;
+  const memoKey = (local.fetchedAt || "") + "|" + (peer.fetchedAt || "") +
+    "|" + (local.matches || []).length + "|" + peer.matches.length;
+  if (peerMergeMemo.out && peerMergeMemo.key === memoKey &&
+      Date.now() - peerMergeMemo.ts < 75000)
+    return peerMergeMemo.out;
   const matches = (Array.isArray(local.matches) ? local.matches : [])
     .map((m) => ({ ...m, sources: [...(m.sources || [])] }));
   const pairKey = (m) => [norm(expandAliases(m.home)), norm(expandAliases(m.away))]
     .sort().join("|") + "|" + norm(m.sport || "");
+  // Index local matches by pair key once: the old find()
+  // recomputed pairKey (norm + alias expansion) for every
+  // peer x local comparison.
+  const byPair = new Map();
+  for (const m of matches) {
+    const k = pairKey(m);
+    if (!byPair.has(k)) byPair.set(k, []);
+    byPair.get(k).push(m);
+  }
   let added = 0;
   const touched = new Set();
   for (const pm of peer.matches) {
     if (!pm || !pm.home || !pm.away) continue;
     const key = pairKey(pm);
-    const hit = matches.find((m) => pairKey(m) === key &&
+    const hit = (byPair.get(key) || []).find((m) =>
       (!m.startTs || !pm.startTs ||
        Math.abs(m.startTs - pm.startTs) < 3 * 3600));
     if (!hit) {
       const nm = { ...pm, sources: (pm.sources || []).map((x) => ({ ...x, _keepChannel: 1,
         ...(x.kind === "cdnlivetv" ? { _programme: pm.home + " vs " + pm.away } : {}) })) };
       matches.push(nm); added++;
+      if (!byPair.has(key)) byPair.set(key, []);
+      byPair.get(key).push(nm);
       if (nm.status === "live") touched.add(nm);
       continue;
     }
@@ -5278,13 +5403,15 @@ async function mergePeerList(local, peer) {
   // sources bypassed probing/ranking, black local Server 1
   // stayed first, peer dead-on-this-egress served as good).
   const liveTouched = [...touched].filter((m) => m.status === "live" && m.sources.length).slice(0, 40);
-  await Promise.all(liveTouched.map(async (m) => {
+  await mapLimit(liveTouched, 8, async (m) => {
     try {
       const probed = await dropDeadEmbedUrls(m.sources, m.home, m.away, m.sport);
       if (probed.length) m.sources = stripInternal(probed);
     } catch { m.sources = stripInternal(m.sources); }
-  }));
-  return { ...local, matches, peerMerged: added };
+  });
+  const merged = { ...local, matches, peerMerged: added };
+  peerMergeMemo = { key: memoKey, ts: Date.now(), out: merged };
+  return merged;
 }
 // Single-match peer fill: local build found no server for this
 // fixture (egress-dependent legs) but the peer host may have
@@ -5470,6 +5597,7 @@ module.exports = async (req, res) => {
   // ~6-8s, inside the client's 15s bulk timeout; a failed
   // rebuild serves the last snapshot revalidated (cap + FT
   // filtered) up to 10 min.
+  const ttlMs = listMode ? CACHE_TTL_MS : 20000;
   if (!debug) {
     const entry = cacheEntry(cacheKey);
     // Degraded-build backoff: last rebuild was dropped by the
@@ -5480,7 +5608,7 @@ module.exports = async (req, res) => {
       json(res, 200, paginate(await revalidateSnapshot(entry.data, listMode, entry.ts), q));
       return;
     }
-    if (entry && Date.now() - entry.ts < CACHE_TTL_MS) {
+    if (entry && Date.now() - entry.ts < ttlMs) {
       const _p = paginate(await revalidateSnapshot(entry.data, listMode, entry.ts), q); res.setHeader("Server-Timing", "total;dur=" + (Date.now() - _reqT0) + ", cache;desc=hit"); console.log(JSON.stringify({ t: "sources", mode: listMode ? "list" : "single", cache: "hit", ms: Date.now() - _reqT0, count: _p.matches ? _p.matches.length : 0, total: _p.total || 0 })); json(res, 200, _p);
       return;
     }
@@ -5493,7 +5621,7 @@ module.exports = async (req, res) => {
       // rebuild when cacheSet dropped a degraded build.
       const shared = await buildsInFlight.get(cacheKey).catch(() => null);
       const entry2 = cacheEntry(cacheKey);
-      if (entry2 && (Date.now() - entry2.ts < CACHE_TTL_MS || shared)) {
+      if (entry2 && (Date.now() - entry2.ts < ttlMs || shared)) {
         json(res, 200, paginate(await revalidateSnapshot(entry2.data, listMode, entry2.ts), q));
         return;
       }
@@ -5701,8 +5829,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(m.sport||''))?4*3600:30*60)));
       return clash&&!(titleHasTeam(norm(key),m.home)&&titleHasTeam(norm(key),m.away))
         ? {...src,_conflict:true}:src; });
-    const outMatches = (await Promise.all(matches
-      .map(async (m) => {
+    const outMatches = (await mapLimit(matches, 12, async (m) => {
         for (const chSrc of motorsportChannelSources(m._ms)) {
           if (!m.sources.some((x) => x.kind === chSrc.kind && x.ref === chSrc.ref)) {
             m.sources.push(chSrc);
@@ -5768,7 +5895,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         delete m._na;
         delete m._ms;
         return { ...m, sources };
-      })))
+      }))
       .filter((m) => m.sources.length > 0 && m.status !== "finished")
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
     _ph.mergeVerify = Date.now() - _t0;
