@@ -17,6 +17,8 @@ test("allowlist: safe routes cached, signed/player/proxy never", () => {
     "/api/sources?player=1&u=https://x",
     "/api/sources?hls=1&mu=https://x",
     "/api/sources?mproxy=1&mu=https://x",
+    "/api/sources?fxplay=1&host=matchora.pro&fx=1&ch=2",
+    "/api/sources?list=1&fxplay=1",
     "/api/sources?papi=1&phost=x&ppath=/y",
     "/api/sources?list=1&debug=1",
     "/api/entertainment?video=https://x",

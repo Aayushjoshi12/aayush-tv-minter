@@ -37,7 +37,7 @@
 
 const NEVER_PARAMS = new Set([
   // signed / player / proxy / resolve family (task list + kin)
-  "player", "hls", "mproxy", "papi", "resolve", "video", "stream",
+  "player", "hls", "mproxy", "fxplay", "fx", "papi", "resolve", "video", "stream",
   "sub", "manifest", "pl", "ch", "chresolve", "servers", "check_url",
   "mu", "pref", "phost", "ppath", "u", "url", "iframe", "ref", "kind",
   "token", "sig", "signature", "signed", "key", "auth", "expires",

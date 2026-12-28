@@ -38,10 +38,13 @@
 //             servers/match. Same fixtures as ppv (Admin 1 IS the
 //             ppv iframe, deduped by ref) plus the _540p SD twin,
 //             home/away-feed variants and Reed/Alpha embeds ppv
-//             drops. Alpha (reedstreams.pk) plays through the
-//             ad-stripped player proxy: raw unsandboxed it loads
-//             an ad tag, sandboxed the site shield/policy breaks
-//             other players — proxy strips it, server kept.
+//             drops. Alpha (reedstreams.pk/embed) resolves
+//             server-side to direct DASH + ClearKey (packed
+//             candidates unwrapped by the page's own WASM gate,
+//             manifest/decrypt probed — see resolveReedAlpha);
+//             any failure keeps the server as the ad-stripped
+//             player-proxy embed (raw unsandboxed it loads an
+//             ad tag — proxy strips it, server kept).
 //   ppv       ref = ppv.st embed URL (iframe only — no direct link
 //             is exposed anywhere; its player resolves the stream
 //             at runtime via an obfuscated same-origin POST)
@@ -89,10 +92,13 @@
 //             (Flixivo Server 1 upstream, 28 Dec 2026 leg). Event
 //             row assigns channels[] with playing/watching flags;
 //             player is native HLS behind a page-pass (PP) mint
-//             (/api/play/<ch>?fx=&pp=, 600s, IP/referer-bound,
-//             playlist has no CORS for our origin) — so it plays
-//             through the ad-stripped player proxy + papi mint
-//             forwarder pinned to Azure egress, like dami/huri.
+//             (/api/play/<ch>?fx=&pp=, expires_in 600, referer-
+//             bound: site referer 403s manifest+segments, ACAO is
+//             matchora-only — 29 Dec 2026 probe). Resolve is a
+//             pure transform to the Azure-pinned ?fxplay=1
+//             minting manifest proxy below (mint + manifest +
+//             segment proxy share one egress, no iframe/ads, the
+//             signed URL never reaches resolve/list/cache).
 //             Channel names are internal identity only, never UI.
 //   fx2       ref = Rigiy event URL ?source=manual&stream=N
 //             (Flixivo Server 2 / Trendy upstream). Nested iframe
@@ -122,8 +128,10 @@
 //             * but sandbox-guard + aclib popunder -> ad-strip
 //             proxy), echo/<hash> + aura/<id> + tim/<slug> +
 //             ppv/<id> (690B shells, frame-ancestors offside-only
-//             + aclib -> unwrap inner at resolve: aura = native
-//             HLS via mproxy, echo/tim/ppv = ad-stripped inner).
+//             + aclib -> unwrap inner at resolve: aura/echo/tim/
+//             ppv = ad-stripped inner. Aura's HLS segments are
+//             WebP-wrapped TS only its segment-decoder unwraps,
+//             so a bare native mproxy URL plays black).
 //             "PC only" rows kept, rank-demoted (DASH+ClearKey
 //             blob decrypted by the league player in-browser).
 //   iframe    ref = full embed URL (DaddyLive — its player never got
@@ -715,20 +723,7 @@ async function serveManifestProxy(req, res, q) {
     if (!r.ok) { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); return; }
     const text = await r.text();
     if (!/^#EXTM3U/m.test(text)) { jsonNoStore(res, 502, { error: "Not a playlist." }); return; }
-    const abs = (uri) => { try { const a = new URL(uri, u.href).href;
-      // GIF-wrapped .image segments: direct no-referrer = 200,
-      // proxied = 400 allowlist (27 Dec). Leave media segments
-      // direct; proxy only variant manifests and keys.
-      if (/\.(image|gif|jpg|jpeg|png|webp)(\?|$)/i.test(a)) return a;
-      return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
-        encodeURIComponent(pref) + "&mu=" + encodeURIComponent(a);
-    } catch { return uri; } };
-    const out = text.split(/\r?\n/).map((line) => {
-      const t = line.trim();
-      if (!t) return line;
-      if (t.startsWith("#")) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + abs(uri) + '"');
-      return abs(t);
-    }).join("\n");
+    const out = rewritePlaylistUris(text, u.href, pref);
     cors(res);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
@@ -737,6 +732,170 @@ async function serveManifestProxy(req, res, q) {
   } catch { jsonNoStore(res, 502, { error: "Manifest fetch failed." }); }
 }
 
+/* Playlist URI rewrite shared by mproxy + fxplay: variant/key/
+   segment URIs go through the Azure hls proxy with the player
+   referer (direct browser loads carry the site referer and
+   403 / fail CORS on referer-bound CDNs). GIF-wrapped .image
+   segments stay direct (no-referrer 200, proxied 400, 27 Dec). */
+function rewritePlaylistUris(text, baseUrl, pref) {
+  const abs = (uri) => { try { const a = new URL(uri, baseUrl).href;
+    if (/\.(image|gif|jpg|jpeg|png|webp)(\?|$)/i.test(a)) return a;
+    return PLAYER_PROXY_BASE + "/api/sources?hls=1&pref=" +
+      encodeURIComponent(pref) + "&mu=" + encodeURIComponent(a);
+  } catch { return uri; } };
+  return String(text).split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!t) return line;
+    if (t.startsWith("#")) return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + abs(uri) + '"');
+    return abs(t);
+  }).join("\n");
+}
+
+/* Matchora PP direct unwrap (29 Dec 2026 probe, 2 live events /
+   15 playing channels): embed/match/<fx>?ch=<ch> stamps
+   var CH="<ch>" + var PP="<pass>" (first PP; a second short PP
+   later in the page is not the pass). GET /api/play/<ch>?fx=&pp=
+   with the embed referer answers {ready,reason,expires_in:600,
+   pp:<rotated, ignored>,url:<edge.*.cyou .m3u8?t=>}. Manifest
+   is a media playlist (10 segs, target 6s): 200 with embed/no
+   referer, 403 with the site referer, ACAO matchora-only;
+   segments likewise 206 embed/no-referer, 403 site-referer.
+   So the browser can never load it native-direct, and minting
+   in ?resolve=1 is wrong twice over: resolve may run on the
+   Worker (rotating egress vs the Azure-pinned mproxy) and the
+   signed URL would travel in the resolve response. Instead
+   resolve returns this Azure-pinned ?fxplay=1 playlist URL
+   (pure transform, prefetch-safe, FCFS native racer); the
+   first playlist fetch mints here — same egress as the
+   manifest fetch and the hls segment proxy — and the signed
+   URL is memoised in-process only for 240s (inside the 600s
+   life), inflight-deduped, with a 20s negative memo so a
+   capacity/bot answer cannot be stampeded into a bot flag
+   (minting per list rebuild already proved that, 28 Dec).
+   PP/rotated pp are never stored or logged; identity is the
+   collector's event->channel assignment plus CH-stamp equality
+   (a stamp for another channel fails closed, never plays the
+   wrong match). Any failure is a fast 502: the server stays
+   listed and the race/manual watchdog fails over. */
+const fx1MintCache = new Map(); // host|fx|ch -> {ts, url}
+const fx1MintInflight = new Map(); // key -> Promise<url|null>
+const fx1MintFail = new Map(); // key -> ts
+const FX1_MINT_TTL_MS = 240000;
+const FX1_MINT_FAIL_MS = 20000;
+function fx1EmbedParts(ref) {
+  let u;
+  try { u = new URL(String(ref || "")); } catch { return null; }
+  if (u.protocol !== "https:" || u.username || u.password) return null;
+  if (!/(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase())) return null;
+  const host = u.hostname.toLowerCase().endsWith(".st")
+    ? "matchora.st" : "matchora.pro";
+  const idOk = /^[A-Za-z0-9_-]{1,64}$/;
+  const m = u.pathname.match(/^\/embed\/match\/([A-Za-z0-9_-]{1,64})$/);
+  if (m) {
+    const ch = u.searchParams.get("ch") || "";
+    return idOk.test(ch) ? { host, fx: m[1], ch } : null;
+  }
+  const c = u.pathname.match(/^\/embed\/channel\/([A-Za-z0-9_-]{1,64})$/);
+  return c ? { host, fx: "", ch: c[1] } : null;
+}
+function fx1PlayUrl(ref) {
+  const p = fx1EmbedParts(ref);
+  if (!p) return null;
+  return PLAYER_PROXY_BASE + "/api/sources?fxplay=1&host=" + p.host +
+    (p.fx ? "&fx=" + encodeURIComponent(p.fx) : "") +
+    "&ch=" + encodeURIComponent(p.ch);
+}
+async function mintFx1Manifest(host, fx, ch) {
+  const key = host + "|" + fx + "|" + ch;
+  const hit = fx1MintCache.get(key);
+  if (hit && Date.now() - hit.ts < FX1_MINT_TTL_MS) return hit.url;
+  if (hit) fx1MintCache.delete(key);
+  const failAt = fx1MintFail.get(key);
+  if (failAt && Date.now() - failAt < FX1_MINT_FAIL_MS) return null;
+  if (fx1MintInflight.has(key)) return fx1MintInflight.get(key);
+  const embed = "https://" + host + (fx
+    ? "/embed/match/" + encodeURIComponent(fx) + "?ch=" + encodeURIComponent(ch)
+    : "/embed/channel/" + encodeURIComponent(ch));
+  const work = (async () => {
+    try {
+      const pageRes = await fetchGuarded(embed,
+        { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" } },
+        5000, 512 * 1024,
+        (u) => u.protocol === "https:" &&
+          /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
+      if (!pageRes.ok) throw new Error("embed " + pageRes.status);
+      const html = await pageRes.text();
+      const stamp = (html.match(/var\s+CH\s*=\s*"([^"]+)"/) || [])[1];
+      if (stamp && stamp !== ch) throw new Error("channel stamp mismatch");
+      const pp = (html.match(/var\s+PP\s*=\s*"([^"_][^"]*)"/) || [])[1];
+      if (!pp) throw new Error("no pass");
+      const play = "https://" + host + "/api/play/" + encodeURIComponent(ch) +
+        "?pp=" + encodeURIComponent(pp) +
+        (fx ? "&fx=" + encodeURIComponent(fx) : "");
+      const playRes = await fetchGuarded(play,
+        { headers: { "User-Agent": UA, Referer: embed,
+                     Origin: "https://" + host, Accept: "application/json" } },
+        5000, 64 * 1024,
+        (u) => u.protocol === "https:" &&
+          /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
+      if (!playRes.ok) throw new Error("play " + playRes.status);
+      const d = JSON.parse(await playRes.text());
+      const url = d && d.ready && typeof d.url === "string" ? d.url : "";
+      const su = new URL(url);
+      if (su.protocol !== "https:" || !/\.m3u8$/i.test(su.pathname) ||
+          !safePublicHost(su.hostname.toLowerCase()))
+        throw new Error("not ready");
+      if (fx1MintCache.size >= 200 && !fx1MintCache.has(key))
+        fx1MintCache.delete(fx1MintCache.keys().next().value);
+      fx1MintCache.set(key, { ts: Date.now(), url });
+      fx1MintFail.delete(key);
+      return url;
+    } catch (e) {
+      if (fx1MintFail.size >= 200 && !fx1MintFail.has(key))
+        fx1MintFail.delete(fx1MintFail.keys().next().value);
+      fx1MintFail.set(key, Date.now());
+      return null;
+    } finally { fx1MintInflight.delete(key); }
+  })();
+  fx1MintInflight.set(key, work);
+  return work;
+}
+async function serveFx1Manifest(req, res, q) {
+  const host = String(q.host || "matchora.pro").toLowerCase();
+  const fx = String(q.fx || "");
+  const ch = String(q.ch || "");
+  const idOk = /^[A-Za-z0-9_-]{1,64}$/;
+  if ((host !== "matchora.pro" && host !== "matchora.st") ||
+      !idOk.test(ch) || (fx && !idOk.test(fx))) {
+    jsonNoStore(res, 400, { error: "Bad fxplay params." }); return;
+  }
+  const signed = await mintFx1Manifest(host, fx, ch);
+  if (!signed) { jsonNoStore(res, 502, { error: "Stream not ready." }); return; }
+  const pref = host + (fx
+    ? "/embed/match/" + fx + "?ch=" + ch
+    : "/embed/channel/" + ch);
+  try {
+    const r = await fetchGuarded(signed,
+      { headers: { "User-Agent": UA, Referer: "https://" + pref,
+                   Origin: "https://" + host } },
+      6000, 512 * 1024,
+      (u) => u.protocol === "https:" && safePublicHost(u.hostname.toLowerCase()));
+    if (!r.ok) throw new Error("manifest " + r.status);
+    const text = await r.text();
+    if (!/^#EXTM3U/m.test(text)) throw new Error("not a playlist");
+    cors(res);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(rewritePlaylistUris(text, signed, pref));
+  } catch (e) {
+    // Signed URL went stale/bound between mint and manifest:
+    // evict so the player's next playlist poll re-mints fresh
+    // instead of replaying a dead token for the memo window.
+    fx1MintCache.delete(host + "|" + fx + "|" + ch);
+    jsonNoStore(res, 502, { error: "Manifest fetch failed." });
+  }
+}
 
 /* HLS segment/key proxy fallback (27 Dec 2026 auto-black):
    shim tries direct first; on 403/fail, manifest segments,
@@ -1217,8 +1376,10 @@ async function probeManifestDead(url) {
 
 /* Actual ClearKey decrypt check: kid format matching is not
    enough (wrong key value = Shaka key fail in Chrome). Parse
-   moof/trun/senc, AES-128-CTR decrypt first protected range,
-   require plausible NAL/ADTS. Unparseable = not verified. */
+   moof/trun/senc, AES-128-CTR decrypt the first samples'
+   subsample ranges, require a plausible NAL sequence whose
+   structure touches encrypted bytes. Tri-state (see below):
+   unprovable shapes (raw AAC) are null, not a wrong-key proof. */
 function mp4Boxes(buf, start, end) {
   const out = []; let p = start;
   while (p + 8 <= end) {
@@ -1233,20 +1394,28 @@ function mp4Boxes(buf, start, end) {
   return out;
 }
 function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
+  // Tri-state: true = decrypted structure proven (wrong key
+  // cannot produce it), false = parseable structure decrypted
+  // to nonsense (wrong key/corrupt), null = unprovable shape
+  // (raw AAC, truncated sample, no senc) — caller decides.
   try {
     const crypto = require("crypto");
-    // tenc IV size from init
+    // tenc: size+type+version/flags, reserved, crypt/skip,
+    // isProtected, per-sample IV size at +11, then KID.
     let ivSize = 8;
     const ti = initBuf.indexOf(Buffer.from("tenc"));
-    if (ti >= 0 && ti + 8 < initBuf.length) ivSize = initBuf[ti + 7] || 8;
-    const moof = mp4Boxes(mediaBuf, 0, mediaBuf.length).find((b) => b.type === "moof");
-    const mdat = mp4Boxes(mediaBuf, 0, mediaBuf.length).find((b) => b.type === "mdat");
-    if (!moof || !mdat) return false;
+    if (ti >= 0 && ti + 12 <= initBuf.length &&
+        (initBuf[ti + 11] === 8 || initBuf[ti + 11] === 16))
+      ivSize = initBuf[ti + 11];
+    const top = mp4Boxes(mediaBuf, 0, mediaBuf.length);
+    const moof = top.find((b) => b.type === "moof");
+    const mdat = top.find((b) => b.type === "mdat");
+    if (!moof || !mdat) return null;
     const traf = mp4Boxes(mediaBuf, moof.start + moof.hdr, moof.start + moof.size).find((b) => b.type === "traf");
-    if (!traf) return false;
+    if (!traf) return null;
     const kids = mp4Boxes(mediaBuf, traf.start + traf.hdr, traf.start + traf.size);
     const trun = kids.find((b) => b.type === "trun"), senc = kids.find((b) => b.type === "senc");
-    if (!trun || !senc) return false;
+    if (!trun || !senc) return null;
     const tfhd = kids.find((b) => b.type === "tfhd");
     let defaultSize = 0;
     if (tfhd) {
@@ -1259,6 +1428,7 @@ function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
     const tflags = mediaBuf.readUInt32BE(trun.start + trun.hdr) & 0xffffff;
     let p = trun.start + trun.hdr + 4;
     const count = mediaBuf.readUInt32BE(p); p += 4;
+    if (!count || count > 1000) return null;
     let dataOffset = null;
     if (tflags & 0x1) { dataOffset = mediaBuf.readInt32BE(p); p += 4; }
     if (tflags & 0x4) p += 4;
@@ -1270,29 +1440,118 @@ function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
       if (tflags & 0x400) p += 4;
       if (tflags & 0x800) p += 4;
     }
-    if (!sizes[0]) return false;
+    if (!sizes[0]) return null;
     const sflags = mediaBuf.readUInt32BE(senc.start + senc.hdr) & 0xffffff;
     let sp = senc.start + senc.hdr + 4 + 4; // version/flags + sample_count
-    const iv = Buffer.alloc(16);
-    mediaBuf.copy(iv, 0, sp, sp + Math.min(ivSize, 16)); sp += ivSize;
-    let clear = 0, enc = sizes[0];
-    if (sflags & 0x2) {
-      const nSub = mediaBuf.readUInt16BE(sp); sp += 2;
-      if (!nSub) return false;
-      clear = mediaBuf.readUInt16BE(sp); enc = mediaBuf.readUInt32BE(sp + 2);
+    const sencEnd = senc.start + senc.size;
+    let sampleAt = dataOffset != null ? moof.start + dataOffset : mdat.start + mdat.hdr;
+    if (sampleAt < 0 || sampleAt >= mediaBuf.length) return null;
+    // Exp-Golomb ue(v) at a bit position (H.264 slice header).
+    const ue = (buf, bitPos) => {
+      let zeros = 0;
+      while (bitPos < buf.length * 8 &&
+             !((buf[bitPos >> 3] >> (7 - (bitPos & 7))) & 1)) {
+        if (++zeros > 16) return [-1, bitPos];
+        bitPos++;
+      }
+      bitPos++;
+      let v = (1 << zeros) - 1;
+      for (let i = 0; i < zeros; i++) {
+        v += ((buf[bitPos >> 3] >> (7 - (bitPos & 7))) & 1) <<
+          (zeros - 1 - i);
+        bitPos++;
+      }
+      return [v, bitPos];
+    };
+    // Up to 8 samples: Alpha clears each sample's NAL headers
+    // (36/21 bytes), so no encrypted structural byte exists in
+    // one sample — but the slice header right after the clear
+    // header is encrypted, and first_mb_in_slice=0 +
+    // slice_type<=9 across several samples cannot be produced
+    // by a wrong key (each sample ~3/8 by chance).
+    let checked = 0, exact = 0, sliceChecked = 0, sliceOk = 0;
+    let encProof = false, badStructure = false, decrypted = 0;
+    for (let si = 0; si < count && checked < 8; si++) {
+      const sampleSize = sizes[si];
+      if (!sampleSize || sampleSize > 2 * 1024 * 1024) return null;
+      if (sp + ivSize > sencEnd) break;
+      const iv = Buffer.alloc(16);
+      mediaBuf.copy(iv, 0, sp, sp + Math.min(ivSize, 16)); sp += ivSize;
+      // Subsample clear/encrypted ranges (CENC): the CTR
+      // keystream advances over encrypted bytes only.
+      const ranges = [];
+      if (sflags & 0x2) {
+        if (sp + 2 > sencEnd) break;
+        const nSub = mediaBuf.readUInt16BE(sp); sp += 2;
+        if (!nSub || nSub > 1024 || sp + nSub * 6 > sencEnd) return null;
+        for (let i = 0; i < nSub; i++) {
+          ranges.push([mediaBuf.readUInt16BE(sp),
+                       mediaBuf.readUInt32BE(sp + 2)]);
+          sp += 6;
+        }
+      } else ranges.push([0, sampleSize]);
+      if (sampleAt + sampleSize > mediaBuf.length) break;
+      if (decrypted + sampleSize > 262144 && checked) break;
+      const plain = Buffer.alloc(sampleSize);
+      const encRanges = [];
+      const cipher = crypto.createDecipheriv("aes-128-ctr",
+        Buffer.from(keyHex, "hex"), iv);
+      let off = 0;
+      for (const [clear, enc] of ranges) {
+        if (off >= sampleSize) break;
+        const cTake = Math.min(clear, sampleSize - off);
+        mediaBuf.copy(plain, off, sampleAt + off, sampleAt + off + cTake);
+        off += cTake;
+        const eTake = Math.min(enc, sampleSize - off);
+        if (eTake > 0) {
+          cipher.update(mediaBuf.subarray(sampleAt + off,
+            sampleAt + off + eTake)).copy(plain, off);
+          encRanges.push([off, off + eTake]);
+          off += eTake;
+        }
+      }
+      decrypted += sampleSize;
+      sampleAt += sampleSize;
+      checked++;
+      const inEnc = (pos) => encRanges.some(([a, b]) => pos >= a && pos < b);
+      if (!encRanges.length) continue;
+      // Annex-B / ADTS sync inside an encrypted range is proof;
+      // in the clear it proves nothing about the key.
+      if (((plain[0] === 0 && plain[1] === 0 && plain[2] === 0 &&
+            plain[3] === 1) ||
+           (plain[0] === 0xff && (plain[1] & 0xf6) === 0xf0)) && inEnc(0))
+        return true;
+      // Length-prefixed NAL sequence walk over the sample.
+      let pos = 0, nals = 0, sliceAt = -1;
+      while (pos + 5 <= sampleSize && nals < 16) {
+        const len = plain.readUInt32BE(pos);
+        const type = plain[pos + 4] & 0x1f;
+        const hevcType = (plain[pos + 4] >> 1) & 0x3f;
+        if (len < 1 || pos + 4 + len > sampleSize ||
+            !((type >= 1 && type <= 12) || hevcType <= 40)) {
+          if (nals) badStructure = true;
+          break;
+        }
+        if (inEnc(pos) || inEnc(pos + 4)) encProof = true;
+        if ((type === 1 || type === 5) && sliceAt < 0) sliceAt = pos + 5;
+        pos += 4 + len;
+        nals++;
+      }
+      if (pos === sampleSize && nals) exact++;
+      if (sliceAt >= 0 && inEnc(sliceAt)) {
+        sliceChecked++;
+        const [firstMb, bp] = ue(plain, sliceAt * 8);
+        const [sliceType] = ue(plain, bp);
+        if (firstMb === 0 && sliceType >= 0 && sliceType <= 9) sliceOk++;
+      }
     }
-    const sampleAt = dataOffset != null ? moof.start + dataOffset : mdat.start + mdat.hdr;
-    const encAt = sampleAt + clear;
-    if (enc < 16 || encAt + 16 > mediaBuf.length) return false;
-    const cipher = crypto.createDecipheriv("aes-128-ctr", Buffer.from(keyHex, "hex"), iv);
-    const plain = Buffer.concat([cipher.update(mediaBuf.subarray(encAt, encAt + Math.min(enc, 64))), cipher.final()]);
-    // H.264/HEVC NAL length-prefixed or Annex-B, AAC ADTS, or MP4 box
-    const nalLen = plain.readUInt32BE(0);
-    if (nalLen > 0 && nalLen <= enc && (plain[4] & 0x1f) >= 1 && (plain[4] & 0x1f) <= 12) return true;
-    if (plain[0] === 0 && plain[1] === 0 && plain[2] === 0 && plain[3] === 1) return true;
-    if (plain[0] === 0xff && (plain[1] & 0xf6) === 0xf0) return true;
-    return false;
-  } catch { return false; }
+    if (!checked) return null;
+    if (encProof && exact) return true;
+    if (exact >= 3 && sliceOk >= 4 &&
+        sliceOk >= Math.ceil(sliceChecked * 0.75)) return true;
+    if (badStructure || (sliceChecked >= 4 && !sliceOk)) return false;
+    return null;
+  } catch { return null; }
 }
 const MANIFEST_PROBE_MS = 7000; // was 4500: slow-but-good manifests timed out soft/dead; verdict memoised in dropDeadEmbedUrls
 const EMBED_PROBE_MS = 6000; // was 3500: slow shells timed out soft; verdict memoised in dropDeadEmbedUrls
@@ -1337,10 +1596,22 @@ async function probeManifestPlayable(url, extras) {
         return { v: "dead", ms: Date.now() - t0 };
       const base = (body.match(/<BaseURL>([^<]+)<\/BaseURL>/i) || [])[1];
       const resolve = (u) => new URL(u, base ? new URL(base.trim(), url).href : url).href;
-      // Every AdaptationSet (video+audio): init + latest media.
-      const sets = [...body.matchAll(/<AdaptationSet\b[^>]*>([\s\S]*?)<\/AdaptationSet>/gi)].map((m) => m[1]);
-      const blocks = sets.length ? sets.slice(0, 4) : [body];
-      let checked = 0;
+      // AdaptationSets (video+audio): init + latest media.
+      // Multi-period MPDs repeat the same templates per period
+      // (Alpha: 18-22 sets); probing every period burns CPU and
+      // may hit expired segments — dedupe by init/media
+      // template keeping the FIRST (current-period) set, cap 4:
+      // later periods are pre-announced future segments (404).
+      const setList = [...body.matchAll(/<AdaptationSet\b[^>]*>([\s\S]*?)<\/AdaptationSet>/gi)].map((m) => m[1]);
+      const byTemplate = new Map();
+      setList.forEach((blk, i) => {
+        const tpl = (blk.match(/<SegmentTemplate\b([^>]*)>/i) || [])[1] || "";
+        const key = (tpl.match(/initialization="([^"]+)"/i) || [])[1] ||
+          (tpl.match(/media="([^"]+)"/i) || [])[1] || ("set" + i);
+        if (!byTemplate.has(key)) byTemplate.set(key, blk);
+      });
+      const blocks = setList.length ? [...byTemplate.values()].slice(0, 4) : [body];
+      let checked = 0, decryptOk = 0, decryptBad = 0;
       for (const blk of blocks) {
         const tplM = blk.match(/<SegmentTemplate\b([^>]*)>/i) || body.match(/<SegmentTemplate\b([^>]*)>/i);
         if (!tplM) continue;
@@ -1354,7 +1625,12 @@ async function probeManifestPlayable(url, extras) {
         let lastN = startN;
         for (const m of blk.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
         const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(lastN)).replace(/\$Bandwidth\$/g, bw).replace(/\$\$/g, "$");
-        const initBuf = await segBytes(resolve(fill(init)));
+        // Init+media in parallel: same subrequest count, half
+        // the segment latency (probe is on the resolve path).
+        const [initBuf, mediaBuf] = await Promise.all([
+          segBytes(resolve(fill(init))),
+          segBytes(resolve(fill(media)), 262144),
+        ]);
         if (!initBuf || !/ftyp|moov|styp/.test(initBuf.toString("latin1", 0, 64)))
           return { v: "dead", ms: Date.now() - t0 };
         if (encrypted) {
@@ -1366,13 +1642,30 @@ async function probeManifestPlayable(url, extras) {
           if (!/tenc|sinf|encv|enca/.test(initBuf.toString("latin1")) && kids.length)
             return { v: "soft", ms: Date.now() - t0 };
         }
-        const mediaBuf = await segBytes(resolve(fill(media)), 262144);
-        if (!mediaBuf || !/moof|styp|ftyp|sidx/.test(mediaBuf.toString("latin1", 0, 64)))
+        // Media may lead with emsg/prft boxes before moof
+        // (Alpha SCTE emsg, 680B): box-walk, do not regex the
+        // first 64 bytes. A moof within 64KB is the proof.
+        const hasMoof = mediaBuf && mp4Boxes(mediaBuf, 0, mediaBuf.length)
+          .some((b) => b.start < 65536 &&
+            ["moof", "styp", "ftyp", "sidx"].includes(b.type));
+        if (!mediaBuf || !hasMoof)
           return { v: "dead", ms: Date.now() - t0 };
-        if (encrypted && !verifyClearKeyDecrypt(initBuf, mediaBuf, key))
-          return { v: "dead", ms: Date.now() - t0 }; // wrong key value: browser key-fail
+        if (encrypted) {
+          const dv = verifyClearKeyDecrypt(initBuf, mediaBuf, key);
+          if (dv === true) decryptOk++;
+          else if (dv === false) decryptBad++;
+          // null = unprovable shape (raw AAC audio): the key is
+          // proven by any set that does verify; no set verifying
+          // (or a parseable set decrypting to nonsense with none
+          // verifying) is the wrong-key dead verdict below.
+        }
         checked++;
+        // Video+audio proven and key decrypt-verified: extra
+        // language/rendition sets add latency, not proof.
+        if (encrypted && decryptOk && checked >= 2) break;
       }
+      if (encrypted && checked && !decryptOk)
+        return { v: "dead", ms: Date.now() - t0 }; // key unproven/wrong: browser key-fail
       return { v: checked ? "good" : "soft", ms: Date.now() - t0 };
     }
     if (!body.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
@@ -1646,9 +1939,11 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // per rebuild bot-flags the egress (reason "bot" after
       // ~10 rapid mints, 28 Dec 2026) and burns CPU. Playing
       // flag = shell-good tier; non-playing = soft fallback.
+      // Native now: resolve -> Azure ?fxplay=1 HLS (PP unwrap
+      // above), still collector-verified only at list time.
       return s._playing
-        ? {s,i,v:'good',ms:0,native:false,tier:2}
-        : {s,i,v:'soft',ms:0,native:false,tier:3};
+        ? {s,i,v:'good',ms:0,native:true,tier:2}
+        : {s,i,v:'soft',ms:0,native:true,tier:3};
     }
     if(s.kind==='fx2'){
       const r=await probeEmbedPlayable(String(s.ref),home,away);
@@ -1668,15 +1963,36 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if(s.kind==='offside'){
       const t=offsideType(String(s.ref||''));
       if(t==='aura'){
-        // Native route: probe the exact mproxy manifest the
-        // player will load (referer-bound upstream, segments
-        // .image direct — both proven 28 Dec 2026).
-        const resolved=await resolveOffside(String(s.ref)).catch(()=>null);
-        if(resolved&&resolved.url){
-          const r=await probeManifestPlayable(resolved.url,null);
-          return {s,i,...r,native:true,tier:r.v==='good'?0:1};
-        }
-        return {s,i,v:'soft',ms:9999,native:true,tier:1};
+        // NOT native tier0 (29 Dec 2026 probe): the auraplay
+        // manifest is referer-bound and its .image segments are
+        // RIFF/WebP-wrapped TS (no TS sync anywhere) that only
+        // the inner player's segment-decoder unwraps — a bare
+        // mproxy URL probed "good" (CORS+size) and played
+        // black. Playback is the ad-stripped inner player
+        // (manifest via shim->mproxy, segments direct+decoded),
+        // so probe that inner exactly as resolve serves it:
+        // offside referer, auraplay source + decoder present,
+        // options title not naming a different fixture.
+        // Shell-good tier2, same honesty level as echo/tim;
+        // failure stays soft (server kept, identity gated).
+        const t0=Date.now();
+        try{
+          const id=new URL(String(s.ref)).pathname.split('/')[3]||'';
+          if(!/^[A-Za-z0-9._-]{1,80}$/.test(id)) throw new Error('bad aura id');
+          const r=await fetchGuarded('https://frame.embedme.cfd/offside/'+id,
+            {headers:{'User-Agent':UA,Referer:String(s.ref)}},3500,65536);
+          const body=r.ok?await r.text():'';
+          const title=((body.match(/"title"\s*:\s*"([^"]+)"/)||[])[1]||'');
+          if(/\bvs\.?\b/i.test(title)&&home&&away){
+            const words=(x)=>String(x).toLowerCase().split(/[^a-z]+/).filter((w)=>w.length>2);
+            const tw=title.toLowerCase();
+            if(!words(home).some((w)=>tw.includes(w))||!words(away).some((w)=>tw.includes(w)))
+              return {s,i,v:'dead',ms:Date.now()-t0,native:false,tier:3};
+          }
+          if(r.ok&&/hls\.auraplay\.cfd\/live\//.test(body)&&/segment-decoder/.test(body))
+            return {s,i,v:'good',ms:Date.now()-t0,native:false,tier:2};
+        }catch(e){}
+        return {s,i,v:'soft',ms:Date.now()-t0,native:false,tier:3};
       }
       // Shell probe (never the stripped proxy: ppv inner still
       // contains ADEX strings the dead-page regex would kill,
@@ -1697,6 +2013,19 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       }
       return {s,i,...r,native:false,tier:r.v==='good'?2:3};
     }
+    if(s.kind==='reed'&&isReedAlphaRef(s.ref)){
+      // Direct route: the resolver already probed manifest +
+      // ClearKey decrypt before returning dash, so a dash here
+      // is tier0 native proof (no second manifest probe). An
+      // embed fallback keeps the server and gets the same
+      // shell probe every reed embed had before.
+      const t0=Date.now();
+      const resolved=await resolveReedAlpha(String(s.ref)).catch(()=>null);
+      if(resolved&&resolved.kind==='dash')
+        return {s,i,v:'good',ms:Date.now()-t0,native:true,tier:0};
+      const r=await probeEmbedPlayable(String(s.ref),home,away);
+      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+    }
     const ref = String(s.ref || "").split("#")[0];
     let extras = null;
     const bm = String(s.ref || "").match(/#btv=([A-Za-z0-9_-]+)/);
@@ -1706,7 +2035,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     let embedShell = false;
     let resolvedManifest = false;
     if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:1; }
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { embedShell = true; r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed','falcon'].includes(s.kind)) { embedShell = true; r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -2389,6 +2718,10 @@ function statusFor(startTs, endsAt, sportHint) {
 // channel-only past kickoff is finished, not "upcoming".
 const PROVEN_KINDS = new Set([
   "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "reed", "hls", "dash",
+  // Event-row embeds (29 Dec legs): without these a falcon/tap4-only
+  // live match (tap4 startTs is always null) read "upcoming" in
+  // finalStatus, so the list card vanished while single probed it.
+  "falcon", "tap4",
   // huri links are published only live / <=60 min before kickoff
   // for that exact fixture, so their presence proves the event.
   // dami is NOT proven: its embeds are channel-mapped in advance
@@ -3358,10 +3691,24 @@ async function resolveTaifood(ref) {
    echo/aura/tim/ppv shells are frame-ancestors offside-only
    (direct iframe on our site = blank) with aclib runPop;
    unwrap the inner instead of framing the shell:
-   - aura inner is referer-gated (403 site / 200 offside) but
-     carries a direct HLS whose manifest is referer-bound to
-     frame.embedme.cfd and whose .image segments answer any
-     referer -> native HLS through mproxy, no iframe, no ads.
+   - aura inner is referer-gated (403 site/none, 200 offside
+     referer; 29 Dec 2026) and carries an auraplay HLS whose
+     manifest is referer+origin-bound to frame.embedme.cfd
+     (403 site origin even with embedme referer, 200 embedme
+     referer+origin or no origin) — but its .image segments
+     are RIFF/WebP-wrapped TS (ALPH chunk, zero TS sync) that
+     only the inner's segment-decoder (WASM unwrap, ~30ms,
+     TS mod188=0 proven) turns back into TS. Bare native
+     mproxy = black. So unwrap shell -> inner and serve the
+     inner ad-stripped: scatteramarth removed, window.open
+     stubbed, CSP script-src embedme + wasm-unsafe-eval,
+     <base> embedme for clappr/decoder/player scripts, shim
+     routes the manifest XHR (direct 403) to mproxy with
+     pref=frame.embedme.cfd/offside/<id> (mproxy then sends
+     embedme Referer/Origin + browser UA), .image segments
+     stay direct (ACAO *, any referer) for the decoder.
+     Server kept, no ads/popunder, heartbeat proof as other
+     stripped players.
    - echo inner hls.st/india/<hash> is deterministic from the
      shell hash; its manifest needs a WS playlist handshake,
      so no native route — ad-stripped inner player.
@@ -3394,11 +3741,13 @@ async function resolveOffside(ref) {
   if (t === "aura") {
     const id = u.pathname.split("/")[3] || "";
     if (!/^[A-Za-z0-9._-]{1,80}$/.test(id)) return null;
-    const manifest = "https://hls.auraplay.cfd/live/" + id + "/index.m3u8";
-    return { kind: "hls", url: PLAYER_PROXY_BASE +
-      "/api/sources?mproxy=1&pref=" +
-      encodeURIComponent("frame.embedme.cfd/offside/" + id) +
-      "&mu=" + encodeURIComponent(manifest) };
+    // Deterministic inner (shell iframe is always
+    // frame.embedme.cfd/offside/<id>); no shell fetch needed.
+    // fetchStrippedPlayer sends the offside referer this host
+    // requires. See WebP-segment note above: do NOT return
+    // the auraplay manifest as native HLS.
+    return { kind: "iframe",
+      url: adStrippedPlayerUrl("https://frame.embedme.cfd/offside/" + id) };
   }
   // tim / ppv: unwrap shell -> inner, cached for the shell's
   // own max-age; resolveSourceCached dedupes concurrent taps.
@@ -3422,6 +3771,243 @@ async function resolveOffside(ref) {
     offsideShellCache.delete(offsideShellCache.keys().next().value);
   offsideShellCache.set(raw, { ts: Date.now(), inner: ok ? inner : "" });
   return ok ? { kind: "iframe", url: adStrippedPlayerUrl(inner) } : null;
+}
+
+/* Reed Alpha direct DASH (29 Dec 2026 probe): the embed page
+   carries PACKED_CANDIDATES {v, s, items[{source, provider,
+   kind:"dash", kid, u, k}]} (s/u/k base64) and unlocks them
+   in-browser with /embed/_assets/player_gate.wasm?v=<v>: no
+   imports, salt bytes at 0x2000, each item's u then k bytes at
+   0x100, unwrapBytes(len, saltLen), URL / 16-byte key read back
+   at 0x3000, then Shaka ClearKey. Same unwrap server-side:
+   fetch the page (capped, host-pinned), compile/cache the WASM
+   by version, unwrap in page order (source/provider identity
+   and failover order preserved, never surfaced — generic
+   Server N only), probe each candidate manifest through the
+   existing probeManifestPlayable path (CORS + kid + init/media
+   + verifyClearKeyDecrypt) and return the first proven direct
+   DASH. Any failure keeps the server as the ad-stripped embed.
+   CPU caps: page 256KB, WASM 64KB, <=8 items, <=3 manifest
+   probes, no new probe started after 7s. Memo: direct 30s,
+   fallback (negative) 15s; budget-starved fallbacks uncached. */
+const REED_ALPHA_POS_MS = 30000;
+const REED_ALPHA_NEG_MS = 15000;
+const reedAlphaMemo = new Map(); // ref -> {ts, ttl, promise}
+const reedWasmMemo = new Map(); // origin|v -> {ts, ttl, promise<module|null>}
+function isReedAlphaRef(ref) {
+  try {
+    const u = new URL(String(ref || ""));
+    return u.protocol === "https:" && hostIs(u, "reedstreams.pk") &&
+      /^\/embed\//.test(u.pathname);
+  } catch { return false; }
+}
+function reedB64(value, maxChars, maxBytes) {
+  const t = String(value || "");
+  if (!t || t.length > maxChars || t.length % 4 === 1 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(t)) return null;
+  try {
+    const b = Buffer.from(t, "base64");
+    return b.length && b.length <= maxBytes ? b : null;
+  } catch { return null; }
+}
+function parseReedPacked(html) {
+  const text = String(html || "");
+  const at = text.indexOf("PACKED_CANDIDATES");
+  if (at < 0) return null;
+  const start = text.indexOf("{", at);
+  if (start < 0 || start - at > 64) return null;
+  // Balanced-object scan (strings/escapes honoured), capped:
+  // the packed blob is ~1KB; 64KB is generous headroom.
+  let depth = 0, inStr = false, esc = false;
+  const cap = Math.min(text.length, start + 65536);
+  for (let i = start; i < cap; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) {
+      try { return JSON.parse(text.slice(start, i + 1)); }
+      catch { return null; }
+    }
+  }
+  return null;
+}
+function reedWasmModule(origin, version) {
+  const key = origin + "|" + version;
+  const hit = reedWasmMemo.get(key);
+  if (hit && Date.now() - hit.ts < hit.ttl) return hit.promise;
+  let budget = false;
+  const promise = (async () => {
+    try {
+      const r = await fetchGuarded(
+        origin + "/embed/_assets/player_gate.wasm?v=" +
+          encodeURIComponent(version),
+        { headers: { "User-Agent": UA, Referer: origin + "/" } },
+        3000, 65536,
+        (u) => u.protocol === "https:" && hostIs(u, "reedstreams.pk"));
+      if (!r.ok) return null;
+      const bytes = Buffer.from(await r.arrayBuffer());
+      if (bytes.length < 8 || bytes[0] !== 0 ||
+          bytes.toString("latin1", 1, 4) !== "asm") return null;
+      const mod = await WebAssembly.compile(bytes);
+      // The gate needs no imports; anything else is not the
+      // proven module shape — never instantiate it.
+      if (WebAssembly.Module.imports(mod).length) return null;
+      const exps = WebAssembly.Module.exports(mod);
+      if (!exps.some((e) => e.name === "memory" && e.kind === "memory") ||
+          !exps.some((e) => e.name === "unwrapBytes" && e.kind === "function"))
+        return null;
+      return mod;
+    } catch (e) {
+      budget = !!(e && e.code === "SUB_BUDGET");
+      return null;
+    }
+  })();
+  if (reedWasmMemo.size >= 8 && !reedWasmMemo.has(key))
+    reedWasmMemo.delete(reedWasmMemo.keys().next().value);
+  const entry = { ts: Date.now(), ttl: REED_ALPHA_NEG_MS, promise };
+  reedWasmMemo.set(key, entry);
+  promise.then((mod) => {
+    if (reedWasmMemo.get(key) !== entry) return;
+    entry.ts = Date.now();
+    // Versioned URL (upstream max-age=86400): compiled module
+    // memoised 1h; failures negative-cached briefly, except a
+    // subrequest-budget refusal, which proves nothing.
+    entry.ttl = mod ? 3600000 : budget ? 0 : REED_ALPHA_NEG_MS;
+  }).catch(() => {});
+  return promise;
+}
+async function unwrapReedCandidates(packed, origin) {
+  if (!packed || !Array.isArray(packed.items) || !packed.items.length)
+    return null;
+  const version = String(packed.v == null ? "" : packed.v);
+  if (!/^[A-Za-z0-9._-]{1,32}$/.test(version)) return null;
+  const salt = reedB64(packed.s, 128, 64);
+  if (!salt || salt.length < 8) return null;
+  const mod = await reedWasmModule(origin, version);
+  if (!mod) return null;
+  // Fresh instance per resolve: memory holds salt/input/output,
+  // a shared instance would race concurrent unwraps.
+  const inst = await WebAssembly.instantiate(mod, {});
+  const ex = inst.exports;
+  if (!ex || typeof ex.unwrapBytes !== "function" || !ex.memory) return null;
+  let mem = new Uint8Array(ex.memory.buffer);
+  if (mem.length < 0x4000) return null;
+  mem.set(salt, 0x2000);
+  const out = [];
+  const seen = new Set();
+  // Page order, u then k per item, exactly as the player does
+  // (the gate may chain state across calls); identity/dedupe
+  // and validation happen after unwrapping, and only a probed
+  // candidate is ever returned, so a desynced unwrap cannot
+  // surface as a wrong stream.
+  for (const item of packed.items.slice(0, 8)) {
+    if (!item || typeof item !== "object") continue;
+    const ub = reedB64(item.u, 2048, 1024);
+    const kb = item.k ? reedB64(item.k, 128, 64) : null;
+    let url = "", keyHex = "";
+    try {
+      if (ub) {
+        mem = new Uint8Array(ex.memory.buffer);
+        mem.set(ub, 0x100);
+        const ul = ex.unwrapBytes(ub.length, salt.length);
+        mem = new Uint8Array(ex.memory.buffer);
+        if (Number.isInteger(ul) && ul > 0 && ul <= 2048 &&
+            0x3000 + ul <= mem.length)
+          url = new TextDecoder("utf-8", { fatal: true })
+            .decode(mem.slice(0x3000, 0x3000 + ul));
+      }
+      if (kb) {
+        mem = new Uint8Array(ex.memory.buffer);
+        mem.set(kb, 0x100);
+        const kl = ex.unwrapBytes(kb.length, salt.length);
+        mem = new Uint8Array(ex.memory.buffer);
+        if (kl === 16 && 0x3000 + 16 <= mem.length)
+          keyHex = Buffer.from(mem.slice(0x3000, 0x3000 + 16))
+            .toString("hex");
+      }
+    } catch { continue; }
+    if (item.kind !== "dash" || !url) continue;
+    const kid = String(item.kid || "").replace(/-/g, "").toLowerCase();
+    if (kid && !/^[0-9a-f]{32}$/.test(kid)) continue;
+    if (!!kid !== !!keyHex) continue; // ClearKey pair or neither
+    const u = parsePublicUrl(url, true);
+    if (!u || !/\.mpd($|\?)/i.test(u.pathname + u.search)) continue;
+    const source = String(item.source || "").slice(0, 80);
+    const provider = String(item.provider || "").slice(0, 80);
+    const identity = source + "|" + provider + "|" + kid + "|" + u.href;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    out.push({ url: u.href, kid, keyHex, source, provider });
+  }
+  return out.length ? out : null;
+}
+function reedBudgetLow(need) {
+  const ctx = subCtx();
+  if (!ctx || !IS_WORKER) return false;
+  const root = ctx._root || ctx;
+  const cap = ctx.optional ? root.limit - SUB_RESERVE : root.limit;
+  return root.used + need > cap;
+}
+async function resolveReedAlphaFresh(ref) {
+  const fallback = { kind: "iframe", url: adStrippedPlayerUrl(ref) };
+  const t0 = Date.now();
+  // Page + WASM + manifest/segment probe needs ~8 subrequests;
+  // starved optional (list-probe) budget keeps the embed server
+  // uncached instead of negative-caching a quota artefact.
+  if (reedBudgetLow(8)) return { val: fallback, cache: false };
+  try {
+    const origin = new URL(ref).origin;
+    const r = await fetchGuarded(ref,
+      { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" } },
+      3500, 262144,
+      (u) => u.protocol === "https:" && hostIs(u, "reedstreams.pk"));
+    if (!r.ok) return { val: fallback, cache: true };
+    const packed = parseReedPacked(await r.text());
+    const candidates = packed
+      ? await unwrapReedCandidates(packed, origin).catch(() => null)
+      : null;
+    if (!candidates) return { val: fallback, cache: !reedBudgetLow(1) };
+    let probed = 0;
+    for (const cand of candidates) {
+      if (probed >= 3) break;
+      if (probed && Date.now() - t0 > 7000) break;
+      probed++;
+      const p = await probeManifestPlayable(cand.url,
+        { k: cand.kid, s: cand.keyHex }).catch(() => null);
+      if (p && p.v === "good")
+        return { cache: true, val: { kind: "dash", url: cand.url,
+          key: cand.kid ? [cand.kid, cand.keyHex] : null } };
+    }
+    return { val: fallback, cache: !reedBudgetLow(1) };
+  } catch (e) {
+    return { val: fallback, cache: !(e && e.code === "SUB_BUDGET") };
+  }
+}
+function resolveReedAlpha(ref) {
+  const key = String(ref || "");
+  const hit = reedAlphaMemo.get(key);
+  if (hit && Date.now() - hit.ts < hit.ttl)
+    return hit.promise.then((v) => JSON.parse(JSON.stringify(v)));
+  const entry = { ts: Date.now(), ttl: REED_ALPHA_POS_MS, promise: null };
+  entry.promise = resolveReedAlphaFresh(key).then(({ val, cache }) => {
+    if (reedAlphaMemo.get(key) === entry) {
+      entry.ts = Date.now();
+      entry.ttl = cache
+        ? (val.kind === "dash" ? REED_ALPHA_POS_MS : REED_ALPHA_NEG_MS)
+        : 0;
+    }
+    return val;
+  });
+  if (reedAlphaMemo.size >= 200 && !reedAlphaMemo.has(key))
+    reedAlphaMemo.delete(reedAlphaMemo.keys().next().value);
+  reedAlphaMemo.set(key, entry);
+  return entry.promise.then((v) => JSON.parse(JSON.stringify(v)));
 }
 
 async function resolveS4u(ref) {
@@ -3498,11 +4084,15 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolveTaifood(ref);
     case "offside":
       return resolveOffside(ref);
-    case "fx1":
-      // Keep the server, strip its ads (see header): proxied
-      // player, papi mint + manifest fallback on Azure egress.
-      if (!ref || isLandingEmbedUrl(ref)) return null;
-      return { kind: "iframe", url: adStrippedPlayerUrl(ref) };
+    case "fx1": {
+      // PP direct unwrap: native HLS via the Azure-pinned
+      // ?fxplay=1 minting manifest proxy (see mintFx1Manifest).
+      // Pure transform here — no mint, no token in this
+      // response, prefetch/race-safe on either egress; the
+      // ad-stripped player route stays for papi/player hits.
+      const url = fx1PlayUrl(ref);
+      return url ? { kind: "hls", url } : null;
+    }
     case "fx2":
       if (!ref || isLandingEmbedUrl(ref)) return null;
       return { kind: "iframe", url: String(ref) };
@@ -3529,14 +4119,15 @@ async function resolveSource(kind, ref, iframeUrl) {
         : null;
     }
     case "reed":
-      // Event embed only, no direct link exposed. Alpha
-      // (reedstreams.pk) goes through the ad-stripped proxy
-      // (raw unsandboxed loads its ad tag); streamer.st/hls.st
-      // keep the direct embed route ppv already uses for the
-      // identical streamer.st shell (site first-click shield,
-      // no sandbox — proxying it is unproven: the shell reads
+      // Alpha (reedstreams.pk/embed) unwraps to direct DASH +
+      // ClearKey server-side (resolveReedAlpha), falling back
+      // to the ad-stripped embed; streamer.st/hls.st keep the
+      // direct embed route ppv already uses for the identical
+      // streamer.st shell (site first-click shield, no
+      // sandbox — proxying it is unproven: the shell reads
       // the match slug from location.pathname).
       if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
+      if (isReedAlphaRef(ref)) return resolveReedAlpha(ref);
       return { kind: "iframe",
         url: /\/\/reedstreams\.pk\/embed\//i.test(String(ref)) ? adStrippedPlayerUrl(ref) : String(ref) };
     case "falcon":
@@ -3601,14 +4192,13 @@ const resolveCache = new Map(); // key -> {ts, ttl, val}
 const resolveInflight = new Map(); // key -> Promise<val>
 function resolveTtlMs(kind, val) {
   if (!val) return 3000;
-  // fx1: fresh mint at click (MRET capture 29 Dec 2026: live
-  // via /api/sports?s=1&path=/api/v1/live, HLS edge.*.cyou
-  // token ~10min IP-bound) — never cache token/manifest/player
-  // pass; resolve is deterministic, player HTML uncached,
-  // mint+manifest forwards no-store. Inflight dedupe remains.
-  if (kind === "fx1") return 0;
-  if (["huri", "dami", "hls", "dash", "offside", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
-  if (["iframe", "fly", "reed"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
+  // fx1 resolve is a deterministic ?fxplay=1 transform (the
+  // PP mint happens at playlist fetch on Azure, signed URL
+  // memoised there only) — cacheable like offside; no token,
+  // pass or manifest ever enters this cache.
+  if (["huri", "dami", "hls", "dash", "offside", "fx1", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
+  if (kind === "reed") return val.kind === "dash" ? 30000 : 15000; // Alpha direct vs negative-cached embed fallback
+  if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   return 5000;
 }
 async function resolveSourceCached(kind, ref, iframeUrl) {
@@ -4032,8 +4622,20 @@ async function collectFootybite(home, away, listMode) {
   }
   const q =
     "?home=" + encodeURIComponent(home) + "&away=" + encodeURIComponent(away);
-  const data = await fetchJson(FB_API + "/find" + q);
-  if (!data || !data.id) return [];
+  let data = await fetchJson(FB_API + "/find" + q).catch(() => null);
+  if (!data || !data.id) {
+    // /find misses name variants the list catalogue carries (tvapp
+    // single already rescans): scan with the pair matcher so a
+    // list footybite server cannot vanish in the player.
+    const list = await fetchJson(FB_API + "/matches").catch(() => null);
+    const arr = Array.isArray(list) ? list : (list && list.matches) || [];
+    data = arr.find((m) => {
+      const t = splitVs(clean(m.title || ""));
+      return t && ((namesMatch(t.home, home) && namesMatch(t.away, away)) ||
+        (namesMatch(t.home, away) && namesMatch(t.away, home)));
+    }) || null;
+    if (!data || !data.id) return [];
+  }
   if (data.title && !titleMatches(clean(data.title), home, away) &&
       !titleMatches(clean(data.title), away, home)) return [];
   const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
@@ -5714,10 +6316,10 @@ const RANK = {
   falcon: 8.15,
   tap4: 8.25, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
   huri: 8.2, // event embed, framing allowed, links live-only
-  offside: 8.3, // event-row embeds, ad-stripped/native at resolve; aura probes tier0 native
+  offside: 8.3, // event-row embeds, ad-stripped inner at resolve; aura inner-probes tier2 (WebP segments, not native)
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
-  fx1: 3.6, // event HLS direct via ad-stripped proxy, playing-flag verified
+  fx1: 3.6, // event HLS direct via Azure fxplay PP unwrap, playing-flag verified
   hls: 3.8, // direct manifest, no embed/ads
   dash: 3.9, // direct manifest, no embed/ads
   fx2: 9.8, // nested referer-locked wrappers, ads inside — last
@@ -5741,20 +6343,111 @@ function stripInternal(list) {
   });
 }
 function dedupeSources(list) {
-  const seen = new Set();
+  const seen = new Map();
   const out = [];
   for (const s of list) {
     // Embed kinds dedupe by ref across kinds: reed Admin 1 IS
     // the ppv iframe (same URL) — kind|ref listed the identical
     // picture twice and burned a cap-6/FCFS slot.
-    const k = ["ppv", "reed", "iframe", "huri", "dami", "offside", "fx1", "fx2", "falcon"].includes(s.kind)
+    const k = /^https?:\/\//i.test(String(s.ref || ""))
       ? "embed|" + String(s.ref || "").split("#")[0]
       : s.kind + "|" + s.ref;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(s);
+    const kept = seen.get(k);
+    if (kept) {
+      if (!kept.iframe && s.iframe) kept.iframe = s.iframe;
+      if (!kept.key && s.key) kept.key = s.key;
+      if (!kept.quality && s.quality) kept.quality = s.quality;
+      continue;
+    }
+    const copy = { ...s };
+    seen.set(k, copy);
+    out.push(copy);
   }
   return out;
+}
+
+
+// --- List/single parity helpers (Leg D) ---------------------------
+// One candidate pipeline, one status rule, one probe set and one
+// upcoming proof/native stamp for BOTH ?list=1 and ?home=&away=.
+// Before this, list probed a cap-12 diverse set after dropCapped
+// and stamped upcoming proof/native, while single probed every
+// candidate, dropCapped after probing, decided status from the
+// pruned list and stamped nothing -- same match, different
+// servers/order/proof depending which path answered first.
+function fixtureClaimId(home, away) {
+  // Conflict identity must survive title variants ("SC Cambuur" vs
+  // "Cambuur"): list claims keyed merged titles, single keyed raw
+  // entry titles, so one fixture claimed twice read as a clash.
+  const side = (n) => coreWords(n).join(" ") + "#" + qualKey(n);
+  return [side(home), side(away)].sort().join("|");
+}
+function probeSetFor(sources) {
+  // First 6 by rank + first server of each other kind/quality
+  // (cap 12): near-duplicate HD rows cannot crowd the SD/other-kind
+  // fallback out of the probe set. Identical set both paths, so
+  // probe-memo verdicts and the cap-6 result agree.
+  const head = sources.slice(0, 6);
+  const seen = new Set(head.map((x) => x.kind + "|" + (x.quality || "")));
+  const extra = [];
+  for (const x of sources.slice(6)) {
+    const k = x.kind + "|" + (x.quality || "");
+    if (seen.has(k)) continue;
+    seen.add(k); extra.push(x);
+    if (head.length + extra.length >= 12) break;
+  }
+  return [...head, ...extra];
+}
+function stampIdentitySources(sources) {
+  // Upcoming/finished-manual stamp, identical both paths (was
+  // list-only; single arrived proof-less and site rank treated
+  // proof-less as kind-rank, jumping ahead of proof-2 embeds).
+  return sources.slice(0, 6).map((x) => ({
+    ...x,
+    proof: ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind) ? 1 : 3,
+    native: ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind),
+  }));
+}
+function candidateSources(ordered, deadHosts) {
+  // Dead hosts before hideAdServer; dead-dembed filter both paths
+  // (was list-only). Servers kept, ads stripped downstream.
+  return hideAdServer(dropSameFeedEmbed(dropDeadHosts(
+    dropChannelFeeds(dedupeSources(ordered))
+      .filter((x) => !isDeadDembedUrl(x.ref)), deadHosts)));
+}
+async function finalizeSources(candidates, home, away, sport, status) {
+  const capped = await dropCappedCdnlivetvOnly(candidates, status === "live");
+  return stripInternal(status === "live"
+    ? await dropDeadEmbedUrls(probeSetFor(capped), home, away, sport)
+    : stampIdentitySources(identityFilter(capped, home, away, sport, true)));
+}
+function sortProofRank(list) {
+  // Served order mirror for merges that bypass dropDeadEmbedUrls:
+  // proof tier, native/direct first, kind rank, stable input order.
+  return (list || []).map((x, i) => ({ x, i })).sort((a, b) =>
+    (((typeof a.x.proof === "number" ? a.x.proof : 9) -
+      (typeof b.x.proof === "number" ? b.x.proof : 9)) ||
+     ((b.x.native ? 1 : 0) - (a.x.native ? 1 : 0)) ||
+     (rankKey(a.x) - rankKey(b.x)) || (a.i - b.i))).map((y) => y.x);
+}
+async function resolveMatchStatus(status, startTs, sources, home, away, league, sport) {
+  // Status from PRE-probe candidates both paths (list did this,
+  // single used pruned sources), same 3.5s verify deadline and
+  // memoised ESPN verdict as serve-time revalidation (CPU).
+  const hint = (sport || "") + " " + (league || "");
+  return Promise.race([
+    (async () => {
+      let st = await gateSfOnlyLive(
+        finalStatus(status, startTs, sources, hint), sources);
+      if (st === "live") {
+        const v = await verifyMergedLiveCached(home, away, league, sport);
+        if (v !== "keep") st = v;
+      }
+      return st;
+    })(),
+    new Promise((r) => setTimeout(
+      () => r(finalStatus(status, startTs, sources, hint)), 3500)),
+  ]);
 }
 
 // DaddyLive ad-server guard: the DaddyLive iframe carries an ad
@@ -6214,15 +6907,21 @@ function cacheSet(key, data) {
 // reused leg can never resurrect a finished match.
 const legLastGood = new Map();
 const LEG_MAX_AGE_MS = 1800000; // 30m stale-if-error; revalidation drops finished
-function legMemo(tag, result) {
+function legMemo(tag, result, store) {
   const now = Date.now();
   if (result && result.ok && Array.isArray(result.v) && result.v.length) {
-    legLastGood.set(tag, { ts: now, v: result.v });
+    // Clone: callers tag _conflict/_eh on entries; a memoised array
+    // shared list<->single must never carry one path's tags into
+    // the other. store=false for fixture-specific tvapp/footybite
+    // single answers, which must not poison the list last-good.
+    if (store !== false)
+      legLastGood.set(tag, { ts: now, v: cloneEntries(result.v) });
     return result;
   }
   const hit = legLastGood.get(tag);
   if (hit && now - hit.ts < LEG_MAX_AGE_MS) {
-    return { ok: true, ms: result ? result.ms : 0, v: hit.v, staleLeg: true };
+    return { ok: true, ms: result ? result.ms : 0,
+      v: cloneEntries(hit.v), staleLeg: true };
   }
   return result;
 }
@@ -6317,25 +7016,25 @@ async function bintvTrimmedList() {
   for(const {e,srcs} of byKey.values()) for(const src of srcs){
     const key=conflictKey(src);
     if(!key) continue; if(!claims.has(key)) claims.set(key,[]);
-    claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''}); }
+    claims.get(key).push({id:fixtureClaimId(e.home,e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''}); }
   for(const {e,srcs} of byKey.values()) for(let i=0;i<srcs.length;i++){
     const src=srcs[i];
     const key=conflictKey(src);
-    const mine=norm(e.home)+'|'+norm(e.away);
+    const mine=fixtureClaimId(e.home,e.away);
     if(key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(e.sport||''))?4*3600:30*60)))
       &&!(titleHasTeam(norm(key),e.home)&&titleHasTeam(norm(key),e.away)))
       srcs[i]={...src,_conflict:true}; }
   // Same verified-only prune as list/single: browser leg must
   // not re-add dead MPD / wrong-channel servers to the card.
   const matches=await mapLimit([...byKey.values()], 12, async({e,srcs})=>{
-    const kept=e.status==='live'
-      ? await dropDeadEmbedUrls(srcs,e.home,e.away,e.sport)
-      : identityFilter(srcs,e.home,e.away,e.sport,true);
+    const kept=await finalizeSources(candidateSources(srcs,new Set()),e.home,e.away,e.sport,e.status);
     return {teamA:{name:e.home},teamB:{name:e.away},
       tournament:{name:e.league||''},category:e.sport||'',
       startTime:e.startTs?new Date(e.startTs*1000).toISOString():'',
       status:e.status==='live'?'live':'upcoming',
-      streams:kept.slice(0,4).map((x)=>({url:x.ref,name:x.quality||''}))};
+      streams:kept.slice(0,4).map((x)=>({url:x.ref,name:x.quality||'',
+        kind:x.kind,proof:x.proof,native:!!x.native,
+        ...(x.iframe?{iframe:x.iframe}:{})}))};
   });
   return { matches: matches.filter((m)=>m.streams.length) };
 }
@@ -6488,9 +7187,12 @@ async function mergePeerList(local, peer) {
   const liveTouched = [...touched].filter((m) => m.status === "live" && m.sources.length).slice(0, 40);
   await mapLimit(liveTouched, 8, async (m) => {
     try {
-      const probed = await dropDeadEmbedUrls(m.sources, m.home, m.away, m.sport);
-      if (probed.length) m.sources = stripInternal(probed);
-    } catch { m.sources = stripInternal(m.sources); }
+      const tagged = m.sources.map((x) => ({ ...x, _keepChannel: 1,
+        ...(x.kind === "cdnlivetv" ? { _programme: m.home + " vs " + m.away } : {}) }));
+      const probed = await dropDeadEmbedUrls(probeSetFor(tagged), m.home, m.away, m.sport);
+      m.sources = probed.length ? stripInternal(probed)
+        : sortProofRank(stripInternal(m.sources)).slice(0, 6);
+    } catch { m.sources = sortProofRank(stripInternal(m.sources)).slice(0, 6); }
   });
   const merged = { ...local, matches, peerMerged: added };
   peerMergeMemo = { key: memoKey, ts: Date.now(), out: merged };
@@ -6516,6 +7218,56 @@ async function peerSingleFill(req, home, away, qExtra) {
   return null;
 }
 
+// Peer single fill, memoised 60s/fixture with a 2.5s serve
+// deadline (background fill still memoises): union parity below
+// must not stall a tap behind a 9s peer build or refetch per poll.
+const peerSingleMemo = new Map();
+async function peerSingleFillMemo(req, home, away, qExtra) {
+  const key = norm(home) + "|" + norm(away) + "|" + norm(qExtra.sport || "") +
+    "|" + norm(qExtra.league || "") + "|" + (qExtra.startTs || "");
+  const hit = peerSingleMemo.get(key);
+  if (hit && Date.now() - hit.ts < 60000) return hit.val;
+  const work = peerSingleFill(req, home, away, qExtra)
+    .then((v) => {
+      if (peerSingleMemo.size >= 200) peerSingleMemo.clear();
+      peerSingleMemo.set(key, { ts: Date.now(), val: v });
+      return v;
+    }).catch(() => null);
+  return Promise.race([work,
+    new Promise((r) => setTimeout(() => r(null), 2500))]);
+}
+// Fresh list snapshot IS the single answer (age <= single TTL):
+// the card the user tapped and the player list cannot disagree,
+// and no rebuild/probe CPU is spent re-deriving the same servers.
+function findSnapshotMatch(matches, home, away, qExtra) {
+  const hits = (matches || []).filter((m) => m && m.sources &&
+    m.sources.length && m.status !== "finished" &&
+    !sportsConflict(qExtra.sport, qExtra.league, m.sport, m.league) &&
+    (!qExtra.startTs || !m.startTs ||
+      Math.abs(m.startTs - qExtra.startTs) < 6 * 3600) &&
+    ((namesMatch(m.home, home) && namesMatch(m.away, away)) ||
+     (namesMatch(m.home, away) && namesMatch(m.away, home))));
+  if (!hits.length) return null;
+  hits.sort((a, b) =>
+    ((b.status === "live") - (a.status === "live")) ||
+    Math.abs((a.startTs || 0) - (qExtra.startTs || a.startTs || 0)) -
+    Math.abs((b.startTs || 0) - (qExtra.startTs || b.startTs || 0)));
+  return hits[0];
+}
+function listSnapshotSingle(home, away, qExtra) {
+  const entry = cacheEntry("list");
+  if (!entry || Date.now() - entry.ts >= 20000 ||
+      !entry.data || !Array.isArray(entry.data.matches)) return null;
+  const m = findSnapshotMatch(entry.data.matches, home, away, qExtra);
+  if (!m) return null;
+  return { ts: entry.ts, data: {
+    home, away, league: m.league || "", sport: m.sport || "",
+    sources: m.sources.map((x) => ({ ...x })),
+    startTs: m.startTs || qExtra.startTs || null,
+    status: m.status || "", fetchedAt: entry.data.fetchedAt,
+  } };
+}
+
 async function sourcesHandler(req, res) {
   const _reqT0 = Date.now();
   if (req.method === "OPTIONS") {
@@ -6532,7 +7284,7 @@ async function sourcesHandler(req, res) {
   // Legit use: ?list=1 polls every 15s (4/min) and a resolve race
   // fires a handful of ?resolve=1 calls per tap; 180/min/IP with
   // a 60 burst is comfortably above that, even behind shared NAT.
-  if (!((req.query||{}).hls==="1"||(req.query||{}).mproxy==="1") && rateLimited(req, 180, 60)) {
+  if (!((req.query||{}).hls==="1"||(req.query||{}).mproxy==="1"||(req.query||{}).fxplay==="1") && rateLimited(req, 180, 60)) {
     res.setHeader("Retry-After", "60");
     jsonNoStore(res, 429, { error: "Too many requests" });
     return;
@@ -6549,6 +7301,10 @@ async function sourcesHandler(req, res) {
   }
   if (q.mproxy === "1" || q.mproxy === 1) {
     await serveManifestProxy(req, res, q);
+    return;
+  }
+  if (q.fxplay === "1" || q.fxplay === 1) {
+    await serveFx1Manifest(req, res, q);
     return;
   }
   if (q.papi === "1" || q.papi === 1) {
@@ -6696,6 +7452,14 @@ async function sourcesHandler(req, res) {
       return;
     }
   }
+  if (!debug && !listMode) {
+    const seeded = listSnapshotSingle(home, away, qExtra);
+    if (seeded) {
+      json(res, 200, paginate(
+        await revalidateSnapshot(seeded.data, false, seeded.ts), q));
+      return;
+    }
+  }
   let built;
   try {
     if (!debug && buildsInFlight.has(cacheKey)) {
@@ -6733,22 +7497,42 @@ async function sourcesHandler(req, res) {
     if (listMode) {
       const peer = await peerListPayload(req).catch(() => null);
       if (peer) built = { ...built, out: await mergePeerList(built.out, peer) };
-    } else if (!built.out.sources || !built.out.sources.length) {
-      const peer = await peerSingleFill(req, home, away, qExtra).catch(() => null);
-      if (peer) {
-        // Re-probe peer sources on this egress before serving.
-        let peerSources = peer.sources;
-        try {
-          const tagged = peerSources.map((x) => ({ ...x, _keepChannel: 1,
-            ...(x.kind === "cdnlivetv" ? { _programme: home + " vs " + away } : {}) }));
-          const probed = await dropDeadEmbedUrls(tagged, home, away, qExtra.sport || peer.sport || "");
-          if (probed.length) peerSources = stripInternal(probed);
-        } catch {}
-        built = { ...built, out: { ...built.out,
-        sources: peerSources,
-        status: peer.status || built.out.status,
-        startTs: peer.startTs || built.out.startTs,
-        peerFallback: true } };
+    } else if (!built.out.sources || built.out.sources.length < 6) {
+      // Peer LIST first (60s memo, one fetch/min/host, same payload
+      // list union-merges); peer single only when local is empty
+      // and the peer card is absent. 2.5s serve deadline both.
+      let peer = null;
+      const peerList = await Promise.race([
+        peerListPayload(req).catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 2500))]);
+      const peerCard = peerList && findSnapshotMatch(
+        peerList.matches, home, away, qExtra);
+      if (peerCard) peer = peerCard;
+      else if (!built.out.sources || !built.out.sources.length)
+        peer = await peerSingleFillMemo(req, home, away, qExtra).catch(() => null);
+      if (peer && Array.isArray(peer.sources) && peer.sources.length) {
+        const localSources = built.out.sources || [];
+        // Both sides already identity-pruned by the same code;
+        // tag all for the local re-probe (stripped local channel
+        // sources otherwise lose _programme and drop out).
+        const union = dedupeSources([...localSources, ...peer.sources])
+          .map((x) => ({ ...x, _keepChannel: 1,
+            ...(x.kind === "cdnlivetv"
+              ? { _programme: home + " vs " + away } : {}) }));
+        let sources;
+        if (built.out.status === "live") {
+          const probed = await dropDeadEmbedUrls(
+            probeSetFor(union), home, away, qExtra.sport || peer.sport || "");
+          sources = probed.length ? stripInternal(probed)
+            : sortProofRank(stripInternal(union)).slice(0, 6);
+        } else {
+          sources = sortProofRank(stripInternal(union)).slice(0, 6);
+        }
+        built = { ...built, out: { ...built.out, sources,
+          status: localSources.length ? built.out.status
+            : (peer.status || built.out.status),
+          startTs: built.out.startTs || peer.startTs || null,
+          peerFallback: true } };
       }
     }
   }
@@ -6841,9 +7625,13 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // List mode only: a failed/empty leg reuses its last-good
   // answer inside this snapshot (see legMemo) so one flapping
   // upstream cannot flip the whole live list between polls.
-  const results = listMode
-    ? rawResults.map((r) => ({ ...legMemo(r.tag, r), tag: r.tag }))
-    : rawResults;
+  // Stale-if-error legs both paths (was list-only: a flapping leg
+  // kept its servers on the card, lost them in the player).
+  // Fixture legs read the list last-good but never store single.
+  const results = rawResults.map((r) => ({
+    ...legMemo(r.tag, r,
+      listMode || (r.tag !== "tvapp" && r.tag !== "footybite")),
+    tag: r.tag }));
   const deadHosts = await healthP; _ph.health = Date.now() - _t0;
   const dbg = {};
   const all = [];
@@ -6924,10 +7712,10 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     for(const m of matches){
       m.sources.forEach((src)=>{ const key=conflictKey(src);
         if(!key) return; if(!claims.has(key)) claims.set(key,[]);
-        claims.get(key).push({id:norm(m.home)+'|'+norm(m.away),startTs:m.startTs||0,live:m.status==='live',sport:m.sport||''}); }); }
+        claims.get(key).push({id:fixtureClaimId(m.home,m.away),startTs:m.startTs||0,live:m.status==='live',sport:m.sport||''}); }); }
     for(const m of matches) m.sources=m.sources.map((src)=>{
       const key=conflictKey(src);
-      const mine=norm(m.home)+'|'+norm(m.away);
+      const mine=fixtureClaimId(m.home,m.away);
       const clash=key&&(claims.get(key)||[]).some((c)=>c.id!==mine&&
         (c.live||m.status==='live'||!c.startTs||!m.startTs||Math.abs(c.startTs-m.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(m.sport||''))?4*3600:30*60)));
       return clash&&!(titleHasTeam(norm(key),m.home)&&titleHasTeam(norm(key),m.away))
@@ -6947,54 +7735,11 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         // Dead hosts are dropped BEFORE hideAdServer: if the
         // only direct source was dead, DaddyLive must be kept
         // (it is the only stream left), not hidden.
-        let sources = hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(order)).filter((x) => !isDeadDembedUrl(x.ref)), deadHosts)));
-        // Whole verify step deadline-capped at 3.5s per match
-        // (parallel across matches): legs 5s + verify 3.5s keeps
-        // an inline rebuild inside the client's 15s timeout.
-        // On deadline, keep the cap/proven status (fail-open);
-        // serve-time revalidation re-checks FT on every serve.
-        m.status = await Promise.race([
-          (async () => {
-            let st = await gateSfOnlyLive(
-              finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || "")), sources);
-            if (st === "live") {
-              const v = await verifyMergedLive(m.home, m.away, m.league, m.sport);
-              if (v !== "keep") st = v;
-            }
-            return st;
-          })(),
-          new Promise((r) => setTimeout(
-            () => r(finalStatus(m.status, m.startTs, sources, (m.sport || "") + " " + (m.league || ""))), 3500)),
-        ]);
-        sources = await dropCappedCdnlivetvOnly(sources, m.status === "live");
-        // List handoff must be pruned too (24 Dec: player raced
-        // stored list-mode sources, pruning only ran single-mode,
-        // wrong/blog/MPD-key servers shown). Live only, deadline.
-        // Same prune as player, no fail-open deadline: card
-        // count/buttons = pruned verified only. Upcoming keeps
-        // identity-proven servers (not yet playable to probe).
-        // Probe set: first 6 by rank + first server of each
-        // other kind/quality (cap 12) so near-duplicate HD
-        // rows cannot crowd the SD/other-kind fallback out of
-        // the probe set (single black Server 1, 27 Dec Virtus).
-        const probeSet = (() => {
-          const head = sources.slice(0, 6);
-          const seen = new Set(head.map((s) => s.kind + "|" + (s.quality || "")));
-          const extra = [];
-          for (const s of sources.slice(6)) {
-            const k = s.kind + "|" + (s.quality || "");
-            if (seen.has(k)) continue;
-            seen.add(k); extra.push(s);
-            if (head.length + extra.length >= 12) break;
-          }
-          return [...head, ...extra];
-        })();
-        sources = m.status === "live"
-          ? await dropDeadEmbedUrls(probeSet, m.home, m.away, m.sport)
-          : identityFilter(sources, m.home, m.away, m.sport, true).slice(0, 6)
-              .map((s) => ({ ...s, proof: ["tvapp","footybite","hls","dash","bintv"].includes(s.kind) ? 1 : 3,
-                             native: ["tvapp","footybite","hls","dash","bintv"].includes(s.kind) }));
-        sources = stripInternal(sources);
+        let sources = candidateSources(order, deadHosts);
+        m.status = await resolveMatchStatus(
+          m.status, m.startTs, sources, m.home, m.away, m.league, m.sport);
+        sources = await finalizeSources(
+          sources, m.home, m.away, m.sport, m.status);
         delete m._rank; delete m._ids;
         delete m._nh;
         delete m._na;
@@ -7067,24 +7812,20 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const _claims=new Map();
     for(const e of all){const key=conflictKey(e.src);
       if(!key)continue;if(!_claims.has(key))_claims.set(key,[]);
-      _claims.get(key).push({id:norm(e.home)+'|'+norm(e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''});}
+      _claims.get(key).push({id:fixtureClaimId(e.home,e.away),startTs:e.startTs||0,live:e.status==='live',sport:e.sport||''});}
     for(const e of hits){const key=conflictKey(e.src);
-      const mine=norm(e.home||home)+'|'+norm(e.away||away);
+      const mine=fixtureClaimId(e.home||home,e.away||away);
       if(key&&(_claims.get(key)||[]).some((c)=>c.id!==mine&&(c.live||e.status==='live'||!c.startTs||!e.startTs||Math.abs(c.startTs-e.startTs)<(/cricket|tennis|golf/i.test((c.sport||'')+' '+(e.sport||''))?4*3600:30*60)))
         &&!(titleHasTeam(norm(key),home)&&titleHasTeam(norm(key),away)))
         e.src={...e.src,_conflict:true};}
     const ordered = hits
-      .map((e) => ({ src: {...e.src,_eh:e.home||home,_ea:e.away||away,_esport:e.sport||'',_eleague:e.league||''}, r: rankKey(e.src) }))
+      .map((e) => ({ src: {...e.src,_eh:e.home||home,_ea:e.away||away,_esport:e.sport||'',_eleague:e.league||'',_cardLeague:qLeague||e.league||''}, r: rankKey(e.src) }))
       .sort((a, b) => a.r - b.r)
       .map((x) => x.src);
     const startTsList = hits
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
-    const prelimLive = hits.some((e) => e.status === "live");
-    const candSources = hideAdServer(dropSameFeedEmbed(dropDeadHosts(dropChannelFeeds(dedupeSources(ordered)), deadHosts)));
-    let singleSources = stripInternal(prelimLive
-      ? await dropDeadEmbedUrls(candSources, home, away, qSport)
-      : identityFilter(candSources, home, away, qSport, hits.some((e) => e.startTs && e.startTs * 1000 > Date.now())).slice(0, 6));
+    const candSources = candidateSources(ordered, deadHosts);
     // Kickoff: caller-supplied start (list handoff) wins; else
     // median of collector starts. Math.min let one leg's 1h-early
     // start (27 Dec Virtus: single 14:00Z vs list 15:00Z) flip a
@@ -7092,37 +7833,25 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const singleStartTs = qStart || (startTsList.length
       ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
       : null);
+    const singleLeague = decodeEntities((hits.find((e) => e.league) || {}).league || "");
+    const singleSport = decodeEntities((hits.find((e) => e.sport) || {}).sport || "");
+    const singleStatus = await resolveMatchStatus(
+      hits.some((e) => e.status === "live") ? "live"
+        : hits.some((e) => e.status === "upcoming") ? "upcoming" : "",
+      singleStartTs, candSources, home, away,
+      qLeague || singleLeague, qSport || singleSport);
+    const singleSources = await finalizeSources(
+      candSources, home, away, qSport || singleSport, singleStatus);
     out = {
       home,
       away,
-      league: decodeEntities((hits.find((e) => e.league) || {}).league || ""),
-      sport: decodeEntities((hits.find((e) => e.sport) || {}).sport || ""),
+      league: singleLeague,
+      sport: singleSport,
       sources: singleSources,
       startTs: singleStartTs,
-      status: await (async () => {
-        let st = await gateSfOnlyLive(finalStatus(
-          hits.some((e) => e.status === "live")
-            ? "live"
-            : hits.some((e) => e.status === "upcoming")
-              ? "upcoming"
-              : "",
-          singleStartTs,
-          singleSources,
-          hits.map((e) => (e.league || "") + " " + (e.sport || "")).join(" ")
-        ), singleSources);
-        if (st === "live") {
-          const v = await verifyMergedLive(home, away,
-            hits.map((e) => e.league || "").join(" "),
-            hits.map((e) => e.sport || "").join(" "));
-          if (v !== "keep") st = v;
-        }
-        return st;
-      })(),
+      status: singleStatus,
       fetchedAt: new Date().toISOString(),
     };
-    if (out.status === "live") {
-      out.sources = await dropCappedCdnlivetvOnly(out.sources, true);
-    }
   }
   // Clean payload only — the handler caches it as the snapshot;
   // debug detail travels beside it, never inside the snapshot.
