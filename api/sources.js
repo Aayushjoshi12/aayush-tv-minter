@@ -300,7 +300,7 @@ function isAdShellEmbed(url) {
     if (h === "offside.st" || h.endsWith(".offside.st") || h === "hls.st" ||
         h === "frame.embedme.cfd" || h === "streamer.st" ||
         /^[a-z0-9-]+\.ddns\.net$/.test(h)) return true;
-    if (h === "matchora.pro" || h === "matchora.st") return true;
+    if (/(^|\.)matchora\.(pro|st)$/.test(h)) return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -361,6 +361,7 @@ function stripPlayerAds(html, pageUrl) {
   out = out.replace(/<script(?![^>]+src=)[^>]*>(?:(?!<\/script>)[\s\S])*?(aclib\.runPop|al5sm\.com|clearonclick\.com|pagead2\.googlesyndication)(?:(?!<\/script>)[\s\S])*?<\/script>/gi, "");
   // Remove ad iframes baked into the shell.
   out = out.replace(/<iframe[^>]+src=["'][^"']*(adex|popunder|exoclick|adsterra)[^"']*["'][^>]*>[\s\S]*?<\/iframe>/gi, "");
+  out = out.replace(/<div[^>]*(?:id|class)=["'][^"']*(?:sbWall|ab-wall|sandbox)[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, "");
   // Remove small inline ad/guard scripts only (aclib runPop,
   // offside sandbox guard + embed-probe, hls.st /runtime.js aclib
   // loader). Size cap: the league player's main script also
@@ -454,7 +455,7 @@ function stripPlayerAds(html, pageUrl) {
     "})();</script>";
   const inject = "<meta name=\"referrer\" content=\"no-referrer\">" +
     "<base href=\"" + page.origin + "/\">" +
-    "<style>#sbWall,.ab-wall{display:none!important}iframe{transform:none!important}</style>" +
+    "<style>#sbWall,.ab-wall,[id*=sb i],[class*=sandbox i],[class*=sb-wall i]{display:none!important}iframe{transform:none!important}</style>" +
     // Hostname-whitelist script in shell document.write()s a
     // black "Unauthorized Domain" page + close/stop when host
     // is workers.dev (Blackburn black, Fulham native plays).
@@ -512,7 +513,7 @@ async function strippedPlayerHtml(u) {
   // Matchora shells carry a per-serve page pass (PP) + channel
   // stamp: never exact/template-cache them (stale PP = reason
   // "pass"/black, cross-match template = wrong channel).
-  if (u.hostname === "matchora.pro" || u.hostname === "matchora.st") {
+  if (/(^|\.)matchora\.(pro|st)$/.test(u.hostname)) {
     return fetchStrippedPlayer(u).catch(() => null);
   }
   const exactKey = u.href;
@@ -574,7 +575,7 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
-    const isFx1 = u.hostname === "matchora.pro" || u.hostname === "matchora.st";
+    const isFx1 = /(^|\.)matchora\.(pro|st)$/.test(u.hostname);
     res.setHeader("Content-Security-Policy",
       "default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
       (isFx1
@@ -633,7 +634,7 @@ async function servePlayerMint(req, res, q) {
     /^\/papi\/feed\/resolve\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(path) ||
     path === "/chat/sup-ok" ||
     // Matchora mint (fx1): play/report/cap on a player host only.
-    ((host === "matchora.pro" || host === "matchora.st") &&
+    (/(^|\.)matchora\.(pro|st)$/.test(host) &&
       (/^\/api\/(play|report)\/[A-Za-z0-9_-]{1,64}$/.test(path) || path === "/api/cap"));
   // ch-token is minted on the MANIFEST host, not the player
   // host (audit 27 Dec): preserve a safe phost for it instead
@@ -2635,9 +2636,16 @@ function validateResolveInput(kind, ref, iframeUrl) {
       return u && ["streamer.st", "hls.st", "reedstreams.pk"].some((d) => hostIs(u, d)) &&
         !isLandingEmbedUrl(ref) ? { ref, iframeUrl: "" } : null;
     }
+    case "falcon": {
+      const u = parsePublicUrl(ref, true);
+      return u && ["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) && !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
+    }
+    case "tap4": {
+      return /^[a-z0-9-]{3,120}$/.test(String(ref||"")) ? {ref, iframeUrl:""} : null;
+    }
     case "fx1": {
       const u = parsePublicUrl(ref, true);
-      return u && (u.hostname === "matchora.pro" || u.hostname === "matchora.st") &&
+      return u && (/(^|\.)matchora\.(pro|st)$/.test(u.hostname)) &&
         /^\/embed\/(match|channel)\/[A-Za-z0-9_-]{1,64}$/.test(u.pathname)
         ? { ref, iframeUrl: "" } : null;
     }
@@ -3531,6 +3539,23 @@ async function resolveSource(kind, ref, iframeUrl) {
       if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
       return { kind: "iframe",
         url: /\/\/reedstreams\.pk\/embed\//i.test(String(ref)) ? adStrippedPlayerUrl(ref) : String(ref) };
+    case "falcon":
+      if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
+      return { kind: "iframe", url: isAdShellEmbed(ref) ? adStrippedPlayerUrl(ref) : String(ref) };
+    case "tap4": {
+      // Tap4Sport event API (CF may 403 datacentre; then null and
+      // FCFS fails over, server kept in list). Parse streamer/
+      // indianservers HLS or embed from JSON text.
+      try {
+        const data = await fetchJson("https://tap4sport.st/api/event?id=" + encodeURIComponent(String(ref||"")), 6000);
+        const txt = JSON.stringify(data || {});
+        const hls = /https:[^" ]+\.m3u8[^" ]*/.exec(txt.replace(/\\//g, "/"));
+        if (hls) return { kind: "hls", url: hls[0] };
+        const emb = /https:\/\/(?:streamer\.st|hls\.st)[^" ]*/.exec(txt.replace(/\\//g, "/"));
+        if (emb) { const u = emb[0]; return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
+      } catch (e) {}
+      return null;
+    }
     case "huri":
     case "dami":
       // Keep the server, strip its ads: ondemand/damitv shells
@@ -4167,6 +4192,46 @@ async function collectReed() {
   return out;
 }
 
+
+async function collectFalcon() {
+  const html = await fetchText("https://falconstreams.st/home1", 6000).catch(() => "");
+  if (!html) return [];
+  const un = html.replace(/\\"/g, '"');
+  const out = []; const seen = new Set();
+  const re = /"category":"([^"]*)"[\s\S]{0,400}?"details":\{"text1":"([^"]*)","text2":"([^"]+)","text3":"([^"]+)"[^}]*\}[\s\S]{0,200}?"iframeStreams":\[([^\]]*)\][\s\S]{0,200}?"status":"([^"]*)"/g;
+  let m;
+  while ((m = re.exec(un)) && out.length < 300) {
+    const srcs = [...m[5].matchAll(/"src":"(https:[^"]+)"/g)].map(x => x[1]);
+    const startTs = Date.parse(m[2]) ? Math.floor(Date.parse(m[2]) / 1000) : null;
+    for (const ref of srcs.slice(0, 3)) {
+      if (seen.has(ref) || isLandingEmbedUrl(ref)) continue;
+      seen.add(ref);
+      out.push({ home: m[3].trim(), away: m[4].trim(), league: m[1], sport: m[1],
+        startTs, status: m[6] === "live" ? "live" : "upcoming",
+        src: { kind: "falcon", ref, quality: "HD" } });
+    }
+  }
+  return out;
+}
+async function collectTap4() {
+  // Tap4Sport events-proxy (CF 403 from some egress = empty leg,
+  // legMemo keeps last-good; resolve mints fresh at click).
+  const data = await fetchJson("https://tap4sport.st/api/events-proxy", 6000).catch(() => null);
+  const rows = Array.isArray(data) ? data : (data && (data.events || data.data || data.matches)) || [];
+  const out = [];
+  for (const r of rows.slice(0, 200)) {
+    const slug = String((r && (r.slug || r.id)) || "");
+    const title = String((r && (r.title || r.name)) || "");
+    const teams = splitVs(title.replace(/\s+vs\.\s+/i, " vs ")) ||
+      (r && r.home && r.away ? { home: r.home, away: r.away } : null);
+    if (!teams || !/^[a-z0-9-]{3,120}$/.test(slug)) continue;
+    out.push({ home: teams.home, away: teams.away, league: String(r.league || ""),
+      sport: String(r.sport || r.category || ""), startTs: null,
+      status: r.live || r.isLive ? "live" : "upcoming",
+      src: { kind: "tap4", ref: slug, quality: "HD" } });
+  }
+  return out;
+}
 async function collectPitsport() {
   const data = await fetchJson(PIT_API + "/live-now");
   const d = (data && data.data) || {};
@@ -5645,7 +5710,9 @@ const RANK = {
   cdnlivetv: 5, // native 720p
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
   ppv: 8,
-  reed: 8.1, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
+  reed: 8.1,
+  falcon: 8.15,
+  tap4: 8.25, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
   huri: 8.2, // event embed, framing allowed, links live-only
   offside: 8.3, // event-row embeds, ad-stripped/native at resolve; aura probes tier0 native
   fly: 9,
@@ -5680,7 +5747,7 @@ function dedupeSources(list) {
     // Embed kinds dedupe by ref across kinds: reed Admin 1 IS
     // the ppv iframe (same URL) — kind|ref listed the identical
     // picture twice and burned a cap-6/FCFS slot.
-    const k = ["ppv", "reed", "iframe", "huri", "dami", "offside", "fx1", "fx2"].includes(s.kind)
+    const k = ["ppv", "reed", "iframe", "huri", "dami", "offside", "fx1", "fx2", "falcon"].includes(s.kind)
       ? "embed|" + String(s.ref || "").split("#")[0]
       : s.kind + "|" + s.ref;
     if (seen.has(k)) continue;
@@ -5702,7 +5769,7 @@ function dedupeSources(list) {
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
   tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
-  ppv: true, reed: true, hls: true, dash: true,
+  ppv: true, reed: true, falcon: true, tap4: true, hls: true, dash: true,
 };
 
 function isDaddy(src) {
@@ -6018,6 +6085,18 @@ function motorsportInfo(home, away, league, sport) {
   for (const [name, re] of MS_VENUES) if (re.test(text)) { venue = name; break; }
   const isMs = !!(series || /motorsport/.test(text) || (venue && session));
   return isMs ? { series, session, venue } : null;
+}
+
+function sessionEventKey(home, away, league, sport) {
+  const text = [home, away, league, sport].join(" ").toLowerCase();
+  const fam = /darts/.test(text) ? "darts" : /snooker/.test(text) ? "snooker" :
+    /wrestling|wwe/.test(text) ? "wrestling" : /golf/.test(text) ? "golf" : "";
+  const awayN = norm(away || "");
+  const placeholder = !awayN || ["live","darts","snooker","golf","wrestling","other","others"].includes(awayN) || awayN === norm(home || "");
+  if (!fam && !placeholder) return "";
+  if (!fam) return "";
+  const core = norm(home || "").split(" ").filter(w => w && !/^(20\d\d|day|session|evening|morning|afternoon|round|live|the|championship|world|pdc|paddy|power)$/.test(w) && !/^\d+$/.test(w)).sort().join(" ");
+  return fam + "|" + (core || fam);
 }
 function motorsportCompatible(a, b) {
   if (!a || !b) return false;
@@ -6358,8 +6437,8 @@ async function mergePeerList(local, peer) {
     return peerMergeMemo.out;
   const matches = (Array.isArray(local.matches) ? local.matches : [])
     .map((m) => ({ ...m, sources: [...(m.sources || [])] }));
-  const pairKey = (m) => [norm(expandAliases(m.home)), norm(expandAliases(m.away))]
-    .sort().join("|") + "|" + norm(m.sport || "");
+  const pairKey = (m) => sessionEventKey(m.home, m.away, m.league, m.sport) ||
+    [norm(expandAliases(m.home)), norm(expandAliases(m.away))].sort().join("|") + "|" + norm(m.sport || "");
   // Index local matches by pair key once: the old find()
   // recomputed pairKey (norm + alias expansion) for every
   // peer x local comparison.
@@ -6750,6 +6829,8 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   add("huribatas", collectHuribatas);
   add("damitv", collectDamitv);
   add("offside", collectOffside);
+  add("falcon", collectFalcon);
+  add("tap4", collectTap4);
 
   const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
   // Public payload carries leg timings WITHOUT leg names
@@ -6800,7 +6881,9 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
             ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
               (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
-            (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 5 * 3600))
+            (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 5 * 3600)) ||
+          (mm._sk && mm._sk === sessionEventKey(e.home, e.away, e.league, e.sport) &&
+            (mm.status === "live" || e.status === "live" || !mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 18 * 3600))
       );
       if (!m) {
         m = {
@@ -6815,6 +6898,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           _nh: norm(e.home),
           _na: norm(e.away),
           _ms: eMs,
+          _sk: sessionEventKey(e.home, e.away, e.league, e.sport),
         };
         matches.push(m);
       }

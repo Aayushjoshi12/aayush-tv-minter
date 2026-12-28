@@ -100,7 +100,7 @@ export function policyFor(url) {
         // repeat polls inside 3min never rebuild inline; one
         // background refresh per colo, stale served meanwhile).
         // Peer nofallback builds are a separate entry, same window.
-        return pol(60, 120, { emptyAll: [RX.matchesEmpty], degradeShorten: true });
+        return pol(45, 45, { sie: 30, emptyAll: [RX.matchesEmpty], degradeShorten: true });
       }
       if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
       if (p.get("home") && p.get("away")) {
@@ -222,7 +222,9 @@ export function storeDecision(resp, policy, bytes) {
   // A stale/degraded snapshot must not be pinned for the full
   // window; keep it only long enough to ride out the rebuild.
   const degraded = !!(policy.degradeShorten && RX.staleTrue.test(text));
-  if (degraded) fresh = Math.min(fresh, 15);
+  if (degraded) fresh = Math.min(fresh, 5);
+  const snap = /"snapshotAt"\s*:\s*(\d{10,13})/.exec(text);
+  if (snap) { const ageS = Date.now()/1000 - (snap[1].length>10? +snap[1]/1000 : +snap[1]); if (ageS > 30) fresh = Math.min(fresh, 5); }
   return { fresh, degraded };
 }
 
