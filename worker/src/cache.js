@@ -50,7 +50,9 @@ const NEVER_PARAMS = new Set([
   "loklok", "lokplay", "dl", "dlall", "green", "file", "debugdl",
   "info", "detail", "series", "season", "ep",
 ]);
-const BUSTERS = new Set(["v", "_", "cb", "cachebust", "nocache", "rand", "random"]);
+// "_r" included: client stale-retry cache-busts must NOT split
+// the edge key (each _r rebuilt the list and bypassed store).
+const BUSTERS = new Set(["v", "_", "_r", "cb", "cachebust", "nocache", "rand", "random"]);
 const SEARCH_PARAMS = new Set(["q", "search", "aq", "hollysearch", "posterq"]);
 const TEAM_PARAMS = new Set(["home", "away", "sport", "league"]);
 const LIST_PARAMS = new Set(["posters"]); // comma list, order-free
@@ -94,11 +96,11 @@ export function policyFor(url) {
   switch (url.pathname) {
     case "/api/sources": {
       if (has("list")) {
-        // Live list: 90s fresh (task allows 60-120s), then SWR.
-        // Peer nofallback builds are a separate, shorter entry.
-        return has("nofallback")
-          ? pol(45, 60, { emptyAll: [RX.matchesEmpty], degradeShorten: true })
-          : pol(90, 90, { emptyAll: [RX.matchesEmpty], degradeShorten: true });
+        // Live list: 60s fresh + 120s SWR (29 Dec CPU fix:
+        // repeat polls inside 3min never rebuild inline; one
+        // background refresh per colo, stale served meanwhile).
+        // Peer nofallback builds are a separate entry, same window.
+        return pol(60, 120, { emptyAll: [RX.matchesEmpty], degradeShorten: true });
       }
       if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
       if (p.get("home") && p.get("away")) {
@@ -219,8 +221,9 @@ export function storeDecision(resp, policy, bytes) {
   let fresh = policy.fresh;
   // A stale/degraded snapshot must not be pinned for the full
   // window; keep it only long enough to ride out the rebuild.
-  if (policy.degradeShorten && RX.staleTrue.test(text)) fresh = Math.min(fresh, 15);
-  return { fresh };
+  const degraded = !!(policy.degradeShorten && RX.staleTrue.test(text));
+  if (degraded) fresh = Math.min(fresh, 15);
+  return { fresh, degraded };
 }
 
 const INFLIGHT_MAX = 200;
@@ -243,7 +246,7 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
 
   // Run produce() once per key, materialise, maybe store.
   // Resolves {status, headers, bytes, stored} or null on throw.
-  function runOnce(key, policy, produce, ctx) {
+  function runOnce(key, policy, produce, ctx, hasExisting) {
     if (inflight.has(key)) return inflight.get(key);
     if (inflight.size >= INFLIGHT_MAX) {
       // Bound memory under a key-spray: run uncached, unshared.
@@ -258,18 +261,33 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       const bytes = new Uint8Array(await resp.arrayBuffer());
       const decision = storeDecision(resp, policy, bytes);
       let stored = false;
-      if (decision && cache) {
+      let putError = null;
+      // Degraded guard: a stale/degraded rebuild must never
+      // overwrite a good edge entry (counts flip, then pin).
+      // Keep the existing entry; caller serves it / backs off.
+      const degradedKept = !!(decision && decision.degraded && hasExisting);
+      if (decision && cache && !degradedKept) {
         const h = new Headers(resp.headers);
         const total = decision.fresh + policy.swr + policy.sie;
         h.set("cache-control", `public, max-age=${total}`);
         h.set("x-atv-stored-at", String(Math.floor(now() / 1000)));
         h.set("x-atv-fresh", String(decision.fresh));
         h.delete("set-cookie");
-        const put = cache.put(key, new Response(bytes, { status: 200, headers: h }))
-          .then(() => { stored = true; }).catch(() => {});
-        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await put;
+        // Stored optimistic: mark stored BEFORE put settles so
+        // the miss response carries policy cache headers (was:
+        // waitUntil put -> stored=false -> bypass-store on every
+        // build, repeat polls rebuilt). Await put so a quota/
+        // store failure is surfaced (x-atv-cache-put-error) and
+        // a repeat poll is a real hit, not a race with put.
+        stored = true;
+        try {
+          await cache.put(key, new Response(bytes, { status: 200, headers: h }));
+        } catch (e) {
+          stored = false;
+          putError = String((e && e.message) || e || "put failed").slice(0, 120);
+        }
       }
-      return { status: resp.status, headers: new Headers(resp.headers), bytes, stored };
+      return { status: resp.status, headers: new Headers(resp.headers), bytes, stored, putError, degradedKept };
     })().catch((error) => ({ error }));
     inflight.set(key, work);
     work.finally(() => { if (inflight.get(key) === work) inflight.delete(key); });
@@ -283,6 +301,8 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
     // the handler's own headers exactly.
     if (mat.stored) h.set("cache-control",
       `public, max-age=0, s-maxage=${policy.fresh}, stale-while-revalidate=${policy.swr}`);
+    if (mat.putError) h.set("x-atv-cache-put-error", mat.putError);
+    if (mat.degradedKept) h.set("x-atv-cache-degraded", "kept-existing");
     h.set("x-atv-cache", mark);
     return new Response(mat.bytes, { status: mat.status, headers: h });
   }
@@ -291,7 +311,7 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
     if (inflight.has(key)) return;
     const lastFail = refreshFailAt.get(key) || 0;
     if (now() - lastFail < REFRESH_BACKOFF_MS) return;
-    const p = runOnce(key, policy, produce, ctx).then((mat) => {
+    const p = runOnce(key, policy, produce, ctx, true).then((mat) => {
       if (!mat || mat.error || !mat.stored) refreshFailAt.set(key, now());
       else refreshFailAt.delete(key);
     });
@@ -327,10 +347,10 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       // (or recent failure backoff) serve the stale copy.
       const lastFail = refreshFailAt.get(key) || 0;
       if (now() - lastFail >= REFRESH_BACKOFF_MS) {
-        const mat = await runOnce(key, policy, produce, ctx);
+        const mat = await runOnce(key, policy, produce, ctx, true);
         if (mat && mat.stored) return materialisedResponse(mat, policy, "miss");
         refreshFailAt.set(key, now());
-        if (mat && !mat.error && mat.status === 200 && mat.bytes.byteLength) {
+        if (mat && !mat.error && !mat.degradedKept && mat.status === 200 && mat.bytes.byteLength) {
           // Fresh but unstoreable (e.g. empty/degraded): serve it
           // rather than pinning the older stale copy.
           return materialisedResponse(mat, policy, "miss");

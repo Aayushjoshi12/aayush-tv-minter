@@ -25,7 +25,7 @@ const unwrap = (h) => (typeof h === "function" ? h : h && h.default);
 // single-flight background refresh and in-flight dedupe. Every
 // signed/player/hls/mproxy/papi/resolve/video/stream/sub route
 // is absent from the allowlist and bypasses cache AND dedupe,
-// even if its handler sends s-maxage. Live list 90s fresh,
+// even if its handler sends s-maxage. Live list 60s fresh + 120s SWR,
 // single match 12s, scoreboard 5s; empty/degraded payloads and
 // oversize bodies are never stored. No UI/shape change.
 let edgeCache = null;

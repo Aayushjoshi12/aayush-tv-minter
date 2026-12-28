@@ -192,6 +192,77 @@
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 
+// --- Worker subrequest budget (29 Dec 2026) ----------------------
+// Cloudflare free Worker: 50 subrequests/request. A cold list
+// build raced mirrors (bintv3+livetv2+dami3+fx9+4), probed 31
+// embed hosts, fanned sportivo out to ~75 and probed every live
+// match x12 - quota died BEFORE cache.put, so put failed,
+// x-atv-cache=bypass-store, and every repeat poll rebuilt.
+// Hard cap: 40 counted fetches per handler request on Worker
+// (cache.match+put+peer still fit under 50). Azure Node has no
+// caches global and no quota: uncapped, full fanout/probes.
+// Optional work (host/sportivo/s4u-watch/espn/probe fanout) may
+// only spend while >=8 remain for base legs/peer/cache; base
+// collector first-fetches and peer fill spend to the cap.
+// Exhaustion throws SUB_BUDGET: legs fall to legMemo last-good,
+// probes read soft (server kept, identity still gated), sportivo
+// keeps partial/memo - coverage/servers are not dropped for quota.
+const IS_WORKER = typeof globalThis.caches !== "undefined";
+const SUB_LIMIT = 40;
+const SUB_RESERVE = 8;
+let _als = null;
+try { _als = new (require("node:async_hooks").AsyncLocalStorage)(); } catch {}
+let _subFallback = null;
+function subCtx() { return _als ? _als.getStore() : _subFallback; }
+function withSubBudget(fn, probeLimit) {
+  if (!IS_WORKER) return fn();
+  const ctx = { used: 0, limit: SUB_LIMIT, optional: false,
+                probes: 0, probeLimit: probeLimit == null ? 10 : probeLimit };
+  if (_als) return _als.run(ctx, fn);
+  const prev = _subFallback; _subFallback = ctx;
+  return Promise.resolve().then(fn).finally(() => { _subFallback = prev; });
+}
+function withOptionalSub(fn) {
+  const ctx = subCtx();
+  if (!ctx || !IS_WORKER) return fn();
+  if (_als) return _als.run({ ...ctx, optional: true, _root: ctx._root || ctx }, fn);
+  const prev = ctx.optional; ctx.optional = true;
+  return Promise.resolve().then(fn).finally(() => { ctx.optional = prev; });
+}
+function spendSub() {
+  const ctx = subCtx();
+  if (!ctx || !IS_WORKER) return;
+  const root = ctx._root || ctx;
+  const cap = ctx.optional ? root.limit - SUB_RESERVE : root.limit;
+  if (root.used >= cap) {
+    const e = new Error("subrequest budget exhausted");
+    e.code = "SUB_BUDGET"; throw e;
+  }
+  root.used++;
+}
+function spendProbe() {
+  const ctx = subCtx();
+  if (!ctx || !IS_WORKER) return true;
+  const root = ctx._root || ctx;
+  if (root.probes >= root.probeLimit) return false;
+  root.probes++; return true;
+}
+async function subFetch(url, init) { spendSub(); return fetch(url, init); }
+// Sequential first-success mirror walk (Worker quota: racing
+// mirrors spends a subrequest per mirror even when first wins).
+// Azure keeps the parallel race (latency, no quota).
+async function firstSuccessMirror(thunks) {
+  if (!IS_WORKER) return Promise.any(thunks.map((f) => f()));
+  let lastErr;
+  for (const f of thunks) {
+    try { return await f(); } catch (e) {
+      lastErr = e;
+      if (e && e.code === "SUB_BUDGET") throw e;
+    }
+  }
+  throw lastErr || new Error("all mirrors failed");
+}
+
 
 /* Ad-strip player proxy (26 Dec 2026, Altekma v Fenerbahce
    volleyball: ADEX "Verify you are human" wall). User rule:
@@ -426,7 +497,7 @@ async function fetchStrippedPlayer(u) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 5000);
   try {
-    const r = await fetch(u.href, {
+    const r = await subFetch(u.href, {
       // aura inner 403s unless the referer is offside.st itself
       // (proven 28 Dec 2026); every other shell answers any.
       headers: { "User-Agent": UA, Referer: u.hostname.toLowerCase() === "frame.embedme.cfd"
@@ -599,7 +670,7 @@ async function servePlayerMint(req, res, q) {
     const timer = setTimeout(() => ctl.abort(), 6000);
     let r, body;
     try {
-      r = await fetch(up.href, { method, headers, body: reqBody, signal: ctl.signal });
+      r = await subFetch(up.href, { method, headers, body: reqBody, signal: ctl.signal });
       body = await r.text();
     } finally { clearTimeout(timer); }
     cors(res);
@@ -635,7 +706,7 @@ async function serveManifestProxy(req, res, q) {
     const timer = setTimeout(() => ctl.abort(), 6000);
     let r;
     try {
-      r = await fetch(u.href, {
+      r = await subFetch(u.href, {
         headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin },
         signal: ctl.signal,
       });
@@ -691,7 +762,7 @@ async function serveHlsProxy(req, res, q) {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), 8000);
       try {
-        r = await fetch(cur.href, {
+        r = await subFetch(cur.href, {
           headers: { "User-Agent": UA, Referer: referer, Origin: new URL(referer).origin,
                      ...(range ? { Range: String(range) } : {}) },
           redirect: "manual", signal: ctl.signal,
@@ -800,7 +871,7 @@ async function fetchBintvFeed() {
         return data;
       };
       try {
-        const data = await Promise.any(BINTV_FEED_MIRRORS.map(plausible));
+        const data = await firstSuccessMirror(BINTV_FEED_MIRRORS.map((m) => () => plausible(m)));
         bintvFeedMemo = { data, at: Date.now() };
         return data;
       } catch { /* all mirrors failed/implausible */ }
@@ -875,9 +946,9 @@ async function fetchLivetvWidget() {
   // ate the whole 4s leg cap before the mirror was tried; 902
   // answers in ~1s with the same widget.
   try {
-    html = await Promise.any([
-      fetchText(LIVETV_WIDGET_MIRROR, 4500),
-      fetchText(LIVETV_WIDGET, 4500),
+    html = await firstSuccessMirror([
+      () => fetchText(LIVETV_WIDGET_MIRROR, 4500),
+      () => fetchText(LIVETV_WIDGET, 4500),
     ]);
   } catch (e) { html = ""; }
   if (html) {
@@ -1017,7 +1088,7 @@ async function probeOneHost(host) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
   try {
-    const r = await fetch("https://" + host + "/", {
+    const r = await subFetch("https://" + host + "/", {
       headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
       signal: ctrl.signal,
     });
@@ -1084,7 +1155,7 @@ async function probeEmbedUrl(url) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
   try {
-    const r = await fetch(url, {
+    const r = await subFetch(url, {
       headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
       signal: ctrl.signal,
     });
@@ -1114,7 +1185,7 @@ async function probeManifestDead(url) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), HOST_PROBE_MS);
   try {
-    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    const r = await subFetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
     if (!r.ok) {
       if (r.status === 404 || r.status === 410) return "dead";
       // Soft-dead (24 Dec, India v Sri Lanka Server 3): manifest
@@ -1244,14 +1315,14 @@ async function probeManifestPlayable(url, extras) {
     return a === "*" || a === "https://balenshah.tech" || a === "https://aayushlife.live";
   };
   const segBytes = async (u, rangeEnd) => {
-    const sr = await fetch(u, { headers: { ...BH, Range: "bytes=0-" + ((rangeEnd || 16384) - 1) }, signal: ctrl.signal }).catch(() => null);
+    const sr = await subFetch(u, { headers: { ...BH, Range: "bytes=0-" + ((rangeEnd || 16384) - 1) }, signal: ctrl.signal }).catch(() => null);
     if (!sr || !(sr.ok || sr.status === 206)) return null;
     if (!corsOk(sr)) return null; // browser fetch would block it
     const buf = Buffer.from(await sr.arrayBuffer().catch(() => new ArrayBuffer(0)));
     return buf.length >= 16 ? buf : null;
   };
   try {
-    const r = await fetch(url, { headers: BH, signal: ctrl.signal });
+    const r = await subFetch(url, { headers: BH, signal: ctrl.signal });
     if (!r.ok) return { v: (r.status === 401 || r.status === 403) ? "soft" : "dead", ms: Date.now() - t0 };
     if (!corsOk(r)) return { v: "dead", ms: Date.now() - t0 };
     const body = (await r.text().catch(() => "")).slice(0, 400000);
@@ -1313,7 +1384,7 @@ async function probeManifestPlayable(url, extras) {
       const variant = body.split(/\r?\n/).find((l) => l && !l.startsWith("#"));
       if (!variant) return { v: "dead", ms: Date.now() - t0 };
       mediaUrl = new URL(variant.trim(), url).href;
-      const mr = await fetch(mediaUrl, { headers: BH, signal: ctrl.signal }).catch(() => null);
+      const mr = await subFetch(mediaUrl, { headers: BH, signal: ctrl.signal }).catch(() => null);
       if (!mr || !mr.ok || !corsOk(mr)) return { v: "dead", ms: Date.now() - t0 };
       mediaBody = (await mr.text().catch(() => "")).slice(0, 200000);
       if (!mediaBody.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
@@ -1331,17 +1402,17 @@ async function probeEmbedPlayable(url, home, away) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), EMBED_PROBE_MS);
   try {
-    const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    const r = await subFetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
     const body = (await r.text().catch(() => "")).slice(0, 300000);
     // Landed on a homepage/listing (root/home/index), whether we
     // asked for it directly or were redirected there: not a
     // player, dead. Timeout/403 below stay soft as before.
     if (isLandingEmbedUrl(r.url)) return { v: "dead", ms: Date.now() - t0 };
     if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /\badex\b|captcha|turnstile|verify|unlock|sandbox|not[-_ ]?allowed/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
-    const scriptUrls=[...body.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m=>{try{return new URL(m[1],r.url).href;}catch(e){return null;}}).filter(Boolean).slice(0,4);
+    const scriptUrls=[...body.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m=>{try{return new URL(m[1],r.url).href;}catch(e){return null;}}).filter(Boolean).slice(0, IS_WORKER ? 1 : 4);
     for(const su of scriptUrls){
       try{
-        const sr=await fetch(su,{headers:{"User-Agent":UA,Referer:r.url},signal:ctrl.signal});
+        const sr=await subFetch(su,{headers:{"User-Agent":UA,Referer:r.url},signal:ctrl.signal});
         const sb=(await sr.text().catch(()=>"")).slice(0,300000);
         if(/sandbox[^<]{0,80}(not allowed|detected|remove|disable)|remove sandbox|not allowed[^<]{0,40}sandbox/i.test(sb))
           return {v:"dead",ms:Date.now()-t0};
@@ -1660,12 +1731,23 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     const native = resolvedManifest || /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "tvapp", "footybite"].includes(s.kind);
     return { s, i, ...r, native, tier };
     };
-    const probe = withProbeSlot(runProbe);
     const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv","tvapp","footybite","taifood","cdnlivetv","livetv"].includes(s.kind);
-    const raced = await Promise.race([probe,
-      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:7500,native:nativeGuess,tier:nativeGuess?1:3}),7500))]);
+    // Probe cap (Worker): unmemoised probes per build are capped;
+    // over-cap servers stay soft (kept behind verified, identity
+    // gated, race decides) instead of burning quota pre-cache.put.
+    if (!spendProbe())
+      return {s,i,v:'soft',ms:0,native:nativeGuess,tier:nativeGuess?1:3};
+    // Deadline starts AFTER a probe slot is acquired (queued
+    // probes previously timed out soft at 7.5s before running).
+    // Late verdict still memoises for the next build/serve.
+    let lateProbe = null;
+    const raced = await withProbeSlot(() => withOptionalSub(() => {
+      lateProbe = runProbe();
+      return Promise.race([lateProbe,
+        new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:7500,native:nativeGuess,tier:nativeGuess?1:3}),7500))]);
+    }));
     if (raced.ms !== 7500 || raced.v !== "soft") probeMemoSet(memoKey, raced);
-    else probe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
+    else if (lateProbe) lateProbe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
     return raced;
   });
   // Tiered order (27 Dec black Server 1): manifest+segment
@@ -1713,15 +1795,28 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // identity-proven soft servers instead of an empty/black card.
   return soft.slice(0,6).map((x)=>({...x.s,proof:x.tier??3,native:!!x.native}));
 }
-async function probeEmbedHosts() {
+async function probeEmbedHosts(listMode) {
+  // Worker list: 31 host probes alone nearly eat the quota and
+  // starve legs/cache.put. Serve memoised verdicts only (single-
+  // match/resolve traffic still refreshes the memo, capped by
+  // the optional-spend reserve); dead-host dropping unchanged
+  // whenever a verdict is known.
+  if (IS_WORKER && listMode) {
+    const dead0 = new Set();
+    for (const h of EMBED_HOSTS)
+      if (hostHealth[h] && hostHealth[h].dead) dead0.add(h);
+    return dead0.size >= Math.ceil(EMBED_HOSTS.length * 0.8)
+      ? new Set() : dead0;
+  }
   const now = Date.now();
   const stale = EMBED_HOSTS.filter(
     (h) => !hostHealth[h] || now - hostHealth[h].at > HOST_HEALTH_TTL_MS
   );
   if (stale.length) {
-    const found = await Promise.all(
-      stale.map(async (h) => [h, await probeOneHost(h)])
-    );
+    const toProbe = IS_WORKER ? stale.slice(0, 8) : stale;
+    const found = await withOptionalSub(() => Promise.all(
+      toProbe.map(async (h) => [h, await probeOneHost(h).catch(() => false)])
+    ));
     for (const [h, dead] of found) hostHealth[h] = { dead, at: Date.now() };
   }
   const dead = new Set();
@@ -2111,7 +2206,7 @@ async function fetchGuarded(url, init, timeoutMs, maxBytes, validate) {
     for (let hop = 0; hop <= 3; hop++) {
       const u = parsePublicUrl(current, false);
       if (!u || (validate && !validate(u))) throw new Error("Blocked URL host");
-      const res = await fetch(u.href, {
+      const res = await subFetch(u.href, {
         ...(init || {}),
         method,
         body,
@@ -3659,13 +3754,14 @@ async function espnBoards(path) {
   if (hit && now - hit.at < 30000) return hit.boards;
   if (espnInFlight[path]) return espnInFlight[path];
   const p = (async () => {
-    const boards = await Promise.all(
-      espnDates().map((dt) =>
+    const dates = IS_WORKER ? espnDates().slice(1, 2) : espnDates();
+    const boards = await withOptionalSub(() => Promise.all(
+      dates.map((dt) =>
         fetchJson(`${ESPN_API}/${path}/scoreboard?dates=${dt}`, 3000).catch(
           () => null
         )
       )
-    );
+    ));
     const ok = boards.filter((b) => b && Array.isArray(b.events));
     espnCache[path] = { at: Date.now(), boards: ok };
     return ok;
@@ -4486,9 +4582,9 @@ async function s4uProof() {
       // label exists only in watch groups, not watchable best);
       // the rest keep watchable best/top labels. Keeps the leg
       // inside its 9s deadline on a cold isolate.
-      const watch = idx < 25 ? await getJson(
+      const watch = idx < (IS_WORKER ? 3 : 25) ? await withOptionalSub(() => getJson(
         S4U_API + "/events/" + encodeURIComponent(String(ev.id)) + "/watch",
-        4000, 512 * 1024).catch(() => null) : null;
+        4000, 512 * 1024)).catch(() => null) : null;
       const labels = new Set();
       // Watchable best/top labels are proof even if the watch
       // fetch itself times out under the leg deadline.
@@ -4962,7 +5058,7 @@ async function collectDamitv() {
   // 3.5s timeout ate the leg budget, mirror never tried, list
   // flipped 126 -> 37). First plausible payload wins.
   try {
-    data = await Promise.any(DAMI_APIS.map(async (api) => {
+    data = await firstSuccessMirror(DAMI_APIS.map((api) => async () => {
       const d = await fetchJson(api, 6000);
       if (!d || !Array.isArray(d.streams) || !d.streams.length)
         throw new Error("implausible dami payload");
@@ -5171,7 +5267,7 @@ async function sportivoFetch(url, ms, maxBytes, manual) {
   const timer = setTimeout(() => ctrl.abort(), ms);
   if (timer.unref) timer.unref();
   try {
-    const r = await fetch(url, {
+    const r = await subFetch(url, {
       headers: { "User-Agent": UA, Accept: "*/*", Referer: "https://sportivonow.xyz/" },
       redirect: manual ? "manual" : "follow",
       signal: ctrl.signal,
@@ -5302,7 +5398,11 @@ async function collectSportivoInner() {
   selected.sort((a, b) =>
     (a.status === "live" ? 0 : 1) - (b.status === "live" ? 0 : 1) ||
     a.sortTs - b.sortTs);
-  const fixtures40 = selected.slice(0, 40).filter((f) => f.id);
+  // Worker fanout cap: memoised fixtures are free, unmemoised
+  // page+channel fetches capped below; peer (Azure) merge and
+  // leg last-good keep full coverage/servers on the list.
+  const fixtures40 = selected.slice(0, IS_WORKER ? 16 : 40).filter((f) => f.id);
+  let sportivoFanout = IS_WORKER ? 6 : Infinity;
   // Phase 1: channel counts (per-fixture memo first).
   const jobs = [];
   const out = [];
@@ -5313,11 +5413,13 @@ async function collectSportivoInner() {
       return;
     }
     if (Date.now() > deadline) return;
+    if (sportivoFanout <= 0) return;
+    sportivoFanout--;
     let count = 0;
     try {
-      const body = (await sportivoFetch(
+      const body = (await withOptionalSub(() => sportivoFetch(
         "https://sportivonow.xyz/match/" + encodeURIComponent(fx.id),
-        4000, 131072, false)).text;
+        4000, 131072, false))).text;
       const m = body.match(/id="player-tabs-container" data-count="(\d+)"/);
       count = m ? parseInt(m[1], 10) : 0;
     } catch { return; }
@@ -5334,8 +5436,10 @@ async function collectSportivoInner() {
   const perFixture = new Map();
   await mapLimit(jobs, 24, async ({ fx, ch }) => {
     if (Date.now() > deadline) return;
+    if (sportivoFanout <= 0) return;
+    sportivoFanout--;
     try {
-      const entry = await sportivoChannelEntry(fx, ch, deadline);
+      const entry = await withOptionalSub(() => sportivoChannelEntry(fx, ch, deadline));
       if (!entry) return;
       if (!perFixture.has(fx.id)) perFixture.set(fx.id, []);
       perFixture.get(fx.id).push(entry);
@@ -5384,7 +5488,7 @@ async function collectSportivo() {
 let fx1Memo = { ts: 0, out: null };
 let fx2Memo = { ts: 0, out: null };
 async function fxFetchJson(urls, ms, cap, plausible) {
-  return Promise.any(urls.map(async (url) => {
+  return firstSuccessMirror(urls.map((url) => async () => {
     const r = await fetchGuarded(url,
       { headers: { "User-Agent": UA, Accept: "application/json",
                    Referer: "https://flixivo.vercel.app/sports" } },
@@ -6333,7 +6437,7 @@ async function peerSingleFill(req, home, away, qExtra) {
   return null;
 }
 
-module.exports = async (req, res) => {
+async function sourcesHandler(req, res) {
   const _reqT0 = Date.now();
   if (req.method === "OPTIONS") {
     cors(res);
@@ -6582,6 +6686,16 @@ module.exports = async (req, res) => {
   json(res, 200, payload);
 };
 
+// Every Worker request runs inside the 40-subrequest budget;
+// list builds get 10 unmemoised probes, single/bintv 24/10,
+// resolve/player/proxy 24 (click-time, few fetches by design).
+module.exports = async (req, res) => {
+  const q = req.query || {};
+  const probeLimit = (q.list === "1" || q.list === 1) ? 10
+    : (q.bintv === "1" || q.bintv === 1) ? 10 : 24;
+  return withSubBudget(() => sourcesHandler(req, res), probeLimit);
+};
+
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
 
@@ -6591,7 +6705,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // Dead-host probes capped at 2.5s; a slow probe must not
   // hold the whole build (fail-open: no hosts marked dead).
   const healthP = Promise.race([
-    probeEmbedHosts().catch(() => new Set()),
+    probeEmbedHosts(listMode).catch(() => new Set()),
     new Promise((r) => setTimeout(() => r(new Set()), 2500)),
   ]);
   // Hard 5s cap per collector leg (6 Dec 2026): collectors chain
