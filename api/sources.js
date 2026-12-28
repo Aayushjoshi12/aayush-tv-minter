@@ -33,6 +33,15 @@
 //             own tokens (the embed page sends no CORS header), so
 //             the embed — which mints in-browser — is the only
 //             working route. is_external links stay direct.
+//   reed      ref = event embed URL from fixtures.st (Reedstreams
+//             public API): Admin/Reed/Alpha source groups, ~2-5
+//             servers/match. Same fixtures as ppv (Admin 1 IS the
+//             ppv iframe, deduped by ref) plus the _540p SD twin,
+//             home/away-feed variants and Reed/Alpha embeds ppv
+//             drops. Alpha (reedstreams.pk) plays through the
+//             ad-stripped player proxy: raw unsandboxed it loads
+//             an ad tag, sandboxed the site shield/policy breaks
+//             other players — proxy strips it, server kept.
 //   ppv       ref = ppv.st embed URL (iframe only — no direct link
 //             is exposed anywhere; its player resolves the stream
 //             at runtime via an obfuscated same-origin POST)
@@ -76,6 +85,21 @@
 //             already covered by other upstreams
 //             (taifood-blog.asia, dlhd.pk / thedaddy.li) and
 //             placeholder hosts (google.com) are filtered out
+//   fx1       ref = Matchora embed/match/<fx>?ch=<channel> URL
+//             (Flixivo Server 1 upstream, 28 Dec 2026 leg). Event
+//             row assigns channels[] with playing/watching flags;
+//             player is native HLS behind a page-pass (PP) mint
+//             (/api/play/<ch>?fx=&pp=, 600s, IP/referer-bound,
+//             playlist has no CORS for our origin) — so it plays
+//             through the ad-stripped player proxy + papi mint
+//             forwarder pinned to Azure egress, like dami/huri.
+//             Channel names are internal identity only, never UI.
+//   fx2       ref = Rigiy event URL ?source=manual&stream=N
+//             (Flixivo Server 2 / Trendy upstream). Nested iframe
+//             wrappers, referer-allowlisted at every hop; intact
+//             chain only for now (ads inside rigiy page), ranks
+//             last. Listing via direct API raced with the Flixivo
+//             proxy (direct is Cloudflare-blocked from some IPs).
 //             in the collector.
 //   huri      ref = event embed URL from the Huribatas live feed
 //             (AES-GCM .bin decrypted server-side; links only
@@ -84,7 +108,24 @@
 //   dami      ref = event embed URL from the DAMITV public API
 //             (channel-mapped embeds, playback unverified
 //             server-side — the embed fetch 403s direct, so no
-//             probe; ranks below every native kind)
+//             probe; ranks below every native kind). SportivoNow
+//             ondemand channels reuse this kind/ref exactly, so
+//             dedupeSources drops the duplicate server.
+//   ppv       also carries SportivoNow offside channels: the
+//             wrapper's inner embed when it has one (exact ref,
+//             dedupes vs the ppv leg), else the offside native
+//             player ref (ad-stripped via the player proxy).
+//   offside   ref = offside.st public-API embed URL, one per
+//             sources[] row (event-row assignment, channel name
+//             in _channel only, never surfaced). Five shapes:
+//             league/date/slug/N (own JW player, frame-ancestors
+//             * but sandbox-guard + aclib popunder -> ad-strip
+//             proxy), echo/<hash> + aura/<id> + tim/<slug> +
+//             ppv/<id> (690B shells, frame-ancestors offside-only
+//             + aclib -> unwrap inner at resolve: aura = native
+//             HLS via mproxy, echo/tim/ppv = ad-stripped inner).
+//             "PC only" rows kept, rank-demoted (DASH+ClearKey
+//             blob decrypted by the league player in-browser).
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
@@ -173,8 +214,23 @@ const UA =
 const PLAYER_PROXY_BASE = "https://minter.balenshah.tech";
 function isAdShellEmbed(url) {
   try {
-    const h = new URL(String(url || "")).hostname.toLowerCase();
-    return /(^|\.)ondemand\.st$/.test(h) || /(^|\.)damitv\.st$/.test(h);
+    const u = new URL(String(url || ""));
+    const h = u.hostname.toLowerCase();
+    if (/(^|\.)ondemand\.st$/.test(h) || /(^|\.)damitv\.st$/.test(h))
+      return true;
+    // Reedstreams Alpha player (29 Dec 2026 probe): unsandboxed
+    // it injects an ad tag (bvtpk.com) before the player; the
+    // tag is skipped only inside a sandboxed iframe, which the
+    // site no longer uses. Same keep-server/strip-ads proxy:
+    // CSP below blocks the ad host, window.open is stubbed.
+    // Offside family: league player + unwrapped echo (hls.st) /
+    // tim (*.ddns.net) / ppv (streamer.st) inners carry aclib
+    // popunder; aura inner listed (resolve goes native HLS).
+    if (h === "offside.st" || h.endsWith(".offside.st") || h === "hls.st" ||
+        h === "frame.embedme.cfd" || h === "streamer.st" ||
+        /^[a-z0-9-]+\.ddns\.net$/.test(h)) return true;
+    if (h === "matchora.pro" || h === "matchora.st") return true;
+    return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
 /* Black-picture fix (26 Dec 2026, Altekma proxy: no ADEX but
@@ -201,6 +257,18 @@ function adStrippedPlayerUrl(url) {
   try {
     const u = new URL(String(url));
     const q = new URLSearchParams(u.search);
+    // Offside league player reads slug/sourceIndex from
+    // location.search when the pretty pathname is gone (proxy
+    // pathname is /api/sources): carry both explicitly.
+    // sourceIndex indexes the player's FILTERED source list
+    // (aura/ppv/tim/echo rows removed player-side), which for
+    // league rows matches number-1 only while league rows lead
+    // the API list — collector order preserves that today.
+    const lm = u.pathname.match(/^\/embed\/[^/]+\/\d{4}-\d{2}-\d{2}\/([^/]+)\/(\d+)$/);
+    if (u.hostname.toLowerCase().endsWith("offside.st") && lm) {
+      q.set("slug", decodeURIComponent(lm[1]));
+      q.set("sourceIndex", String(Math.max(0, Number(lm[2]) - 1)));
+    }
     q.set("player", "1");
     q.set("phost", u.hostname);
     q.set("ppath", u.pathname);
@@ -213,9 +281,22 @@ function adStrippedPlayerUrl(url) {
 function stripPlayerAds(html, pageUrl) {
   let out = String(html || "");
   // Remove ad/verify loader scripts (ef-loader = ADEX stack).
-  out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|popunder|popads|exoclick|propeller|adsterra|hilltopads|clickadu)[^"']*["'][^>]*>\s*<\/script>/gi, "");
+  // Offside family: aclib (acscdn) popunder on every shell/inner,
+  // aura scatteramarth, tim plum/sand/reliedhounder/disable-devtool.
+  out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|popunder|popads|exoclick|propeller|adsterra|hilltopads|clickadu|aclib|acscdn|al5sm|clearonclick|googletagmanager|analytics\.boredflix|scatteramarth|reliedhounder|\/plum\.js|\/sand\.js|disable-devtool)[^"']*["'][^>]*>\s*<\/script>/gi, "");
+  // Matchora inline ad stack: click-gated aclib runPop, al5sm
+  // tag loader, clearonclick pop burst — remove whole inline
+  // block, keep player script (CH/FX/PP stamps + hls.js).
+  out = out.replace(/<script(?![^>]+src=)[^>]*>(?:(?!<\/script>)[\s\S])*?(aclib\.runPop|al5sm\.com|clearonclick\.com|pagead2\.googlesyndication)(?:(?!<\/script>)[\s\S])*?<\/script>/gi, "");
   // Remove ad iframes baked into the shell.
   out = out.replace(/<iframe[^>]+src=["'][^"']*(adex|popunder|exoclick|adsterra)[^"']*["'][^>]*>[\s\S]*?<\/iframe>/gi, "");
+  // Remove small inline ad/guard scripts only (aclib runPop,
+  // offside sandbox guard + embed-probe, hls.st /runtime.js aclib
+  // loader). Size cap: the league player's main script also
+  // mentions __OFFSIDE_BLOCKED and must survive.
+  out = out.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (m) =>
+    m.length < 8000 && /aclib|runPop|__OFFSIDE_BLOCKED|osd-sandbox-block|embed-probe|\/runtime\.js/.test(m)
+      ? "" : m);
   const page = (() => { try { return new URL(pageUrl); } catch { return new URL("https://ondemand.st/player/hls/"); } })();
   const shim =
     "<script>(function(){" +
@@ -232,7 +313,7 @@ function stripPlayerAds(html, pageUrl) {
     // (host+path+query minus our proxy params), not host+path
     // only — ticket mints may bind to the full referer.
     "var PQ=new URLSearchParams(location.search);['player','phost','ppath','nopop'].forEach(function(k){PQ.delete(k)});var PREF=PH+PP+(PQ.toString()?'?'+PQ.toString():'');" +
-    "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok';}" +
+    "function isMint(u){return /^\\/papi\\/(ad-session|ad-verify|hls-token|ch-token)(\\/|$)/.test(u.pathname)||/^\\/papi\\/feed\\/resolve\\//.test(u.pathname)||u.pathname==='/chat/sup-ok'||/^\\/api\\/(play|report)\\/[A-Za-z0-9_-]+$/.test(u.pathname)||u.pathname==='/api/cap';}" +
     "function mintUrl(u){var t=new URL('/api/sources',location.href);t.searchParams.set('papi','1');t.searchParams.set('phost',u.hostname===location.hostname?PH:u.hostname);t.searchParams.set('ppath',u.pathname);t.searchParams.set('pref',PREF);u.searchParams.forEach(function(v,k){t.searchParams.set('pq_'+k,v)});return t.href;}" +
     "var of=window.fetch;" +
     "var ST={manOk:0,manFail:0,segOk:0,segFail:0,last:0};" +
@@ -338,6 +419,7 @@ const PLAYER_STALE_MS = 600000;
 function playerCacheable(html) {
   return html.length > 1000 &&
     !/<script[^>]+src=["'][^"']*ef-loader/i.test(html) &&
+    !/acscdn|runPop/i.test(html) &&
     !/verify you are human/i.test(html);
 }
 async function fetchStrippedPlayer(u) {
@@ -345,7 +427,10 @@ async function fetchStrippedPlayer(u) {
   const timer = setTimeout(() => ctl.abort(), 5000);
   try {
     const r = await fetch(u.href, {
-      headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" },
+      // aura inner 403s unless the referer is offside.st itself
+      // (proven 28 Dec 2026); every other shell answers any.
+      headers: { "User-Agent": UA, Referer: u.hostname.toLowerCase() === "frame.embedme.cfd"
+        ? "https://offside.st/" : "https://balenshah.tech/" },
       signal: ctl.signal,
     });
     if (!r.ok) return null;
@@ -353,6 +438,12 @@ async function fetchStrippedPlayer(u) {
   } finally { clearTimeout(timer); }
 }
 async function strippedPlayerHtml(u) {
+  // Matchora shells carry a per-serve page pass (PP) + channel
+  // stamp: never exact/template-cache them (stale PP = reason
+  // "pass"/black, cross-match template = wrong channel).
+  if (u.hostname === "matchora.pro" || u.hostname === "matchora.st") {
+    return fetchStrippedPlayer(u).catch(() => null);
+  }
   const exactKey = u.href;
   const tplKey = u.hostname.toLowerCase() + u.pathname;
   const now = Date.now();
@@ -412,11 +503,17 @@ async function serveStrippedPlayer(req, res, rawUrl) {
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
+    const isFx1 = u.hostname === "matchora.pro" || u.hostname === "matchora.st";
     res.setHeader("Content-Security-Policy",
       "default-src https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
-      "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st 'unsafe-inline' 'unsafe-eval' blob:; " +
-      "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st; child-src blob:; " +
-      "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st; object-src 'none'; " +
+      (isFx1
+        // hls.js from cdnjs + inline player; Turnstile host kept
+        // so a future tsMode stamp can still verify in-page.
+        ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
+          "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -424,7 +521,8 @@ async function serveStrippedPlayer(req, res, rawUrl) {
   } catch { jsonNoStore(res, 502, { error: "Player fetch failed." }); }
 }
 function isPlayerHost(host) {
-  return /(^|\.)(ondemand\.st|damitv\.st)$/.test(host);
+  return /(^|\.)(ondemand\.st|damitv\.st)$/.test(host) ||
+    host === "matchora.pro" || host === "matchora.st";
 }
 /* Safe public hostname for the ch-token manifest host:
    strict DNS labels with a dot, https is forced by the
@@ -445,7 +543,12 @@ function playerReferer(prefRaw) {
   const pref = String(prefRaw || "ondemand.st/player/hls/")
     .replace(/[\r\n\s]+/g, "").slice(0, 2048);
   const refHost = pref.split("/")[0].toLowerCase();
-  return isPlayerHost(refHost)
+  // mproxy/hls pref hosts: ondemand family + offside aura
+  // (manifest is referer-bound to frame.embedme.cfd, proven
+  // 403 with a site referer / 200 with the embed referer).
+  const prefOk = isPlayerHost(refHost) ||
+    ["offside.st", "www.offside.st", "hls.st", "frame.embedme.cfd", "streamer.st"].includes(refHost);
+  return prefOk
     ? "https://" + pref.replace(/^\/+/, "")
     : "https://ondemand.st/player/hls/";
 }
@@ -457,7 +560,10 @@ async function servePlayerMint(req, res, q) {
   const path = String(q.ppath || "");
   const pathOk = /^\/papi\/(ad-session|ad-verify|hls-token|ch-token)$/.test(path) ||
     /^\/papi\/feed\/resolve\/[A-Za-z0-9._~!$&'()*+,;=:@%-]+$/.test(path) ||
-    path === "/chat/sup-ok";
+    path === "/chat/sup-ok" ||
+    // Matchora mint (fx1): play/report/cap on a player host only.
+    ((host === "matchora.pro" || host === "matchora.st") &&
+      (/^\/api\/(play|report)\/[A-Za-z0-9_-]{1,64}$/.test(path) || path === "/api/cap"));
   // ch-token is minted on the MANIFEST host, not the player
   // host (audit 27 Dec): preserve a safe phost for it instead
   // of rewriting to the player host, which 403s/no ticket.
@@ -649,7 +755,9 @@ const FB_API = "https://mret.balenshah.tech/footybite-api";
 const TAIFOOD_API = "https://exknczgc-node-js-cinesrc-mint-uppcode.apps-6.websson.cloud";
 const STRMFREE_API = "https://strmfree.pk/api/v1/streams";
 const PPV_API = "https://api.ppv.st/api/streams";
+const REED_API = "https://fixtures.st/api/streams"; // Reedstreams public API, no key, ACAO *, s-maxage=15
 const PIT_API = "https://pitsport.st/api/v1";
+const OFFSIDE_API = "https://offside.st/api/v1/public/matches?status=all";
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // BinTV's old JSON API (api.bintv.link) is dead — it does not even
 // answer (verified 7 Dec 2026). The current BinTV app
@@ -824,12 +932,13 @@ const EMBED_HOSTS = [
   "zicotvhd.xyz", "lovetier.bz", "exmxbxe.cfd", "streamic.st",
   "dlhd.st", "antenasport.org", "xyzstreams.st", "bestembeds.buzz",
   "sporrtsonline.top", "lovecdn.ru", "topembed.pw", "www.ksohls.ru",
-  "sportio.cc", "dlstreams.com", "streamvault.top", "glisco.link",
+  "sportio.cc", "dlstreams.com", "streamvault.top", "glisco.link", "offside.st",
+  "streamer.st", "hls.st", "reedstreams.pk", // reed/ppv event embeds
   "latamvidzfy.org", "videocdn-4726.website", "livetv910.me", "livetv.sx",
 ];
 // Dead embed page signatures (6 Dec 2026 tap-test + probe):
 // refusal text, expired/parked-domain landers, CF blocked page.
-const DEAD_PAGE_RE = /adex|verify (to|before) (watch|stream|play)|complete verification to|unlock (the )?(stream|player|video)|human check|not a robot|captcha|turnstile|hcaptcha|recaptcha|verify you are human|ad verification|watch (an? )?ad to (unlock|continue|watch)|not allowed to stream|contact admin|verify (you are|you're) (a )?human|human verification|complete (the )?(quick )?verification|checking your browser|just a moment\.\.\.|attention required|sandbox (mode )?(detected|not allowed)|remove sandboxing|disable sandbox|ad ?block(er)? detected|please disable your ad/i; const _DEAD2 = /domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
+const DEAD_PAGE_RE = /\badex\b|verify (to|before) (watch|stream|play)|complete verification to|unlock (the )?(stream|player|video)|human check|not a robot|captcha|turnstile|hcaptcha|recaptcha|verify you are human|ad verification|watch (an? )?ad to (unlock|continue|watch)|not allowed to stream|contact admin|verify (you are|you're) (a )?human|human verification|complete (the )?(quick )?verification|checking your browser|just a moment\.\.\.|attention required|sandbox (mode )?(detected|not allowed)|remove sandboxing|disable sandbox|ad ?block(er)? detected|please disable your ad/i; const _DEAD2 = /domain (has )?expired|expired domain|domain (is |may be )?for sale|abovedomains|buy this domain|parked domain|this domain is parked|sedoparking|hugedomains|afternic|website access blocked|domain name has expired/i;
 // Demembed channels proven dead client-side in the user's Chrome
 // (6 Dec 2026 tap-test: "Not allowed to stream. Contact admin."
 // on Fenerbahce id=1010, Erzurumspor id=63, Bacau id=400).
@@ -957,7 +1066,7 @@ function isLandingEmbedUrl(value) {
   return true;
 }
 function isLandingEmbedSource(kind, ref) {
-  return ["ppv", "huri", "dami", "iframe", "fly"].includes(kind) &&
+  return ["ppv", "reed", "huri", "dami", "iframe", "fly"].includes(kind) &&
     isLandingEmbedUrl(ref);
 }
 // Per-URL embed probe (single-match + resolve): the exact embed
@@ -1226,7 +1335,7 @@ async function probeEmbedPlayable(url, home, away) {
     // asked for it directly or were redirected there: not a
     // player, dead. Timeout/403 below stay soft as before.
     if (isLandingEmbedUrl(r.url)) return { v: "dead", ms: Date.now() - t0 };
-    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /adex|captcha|turnstile|verify|unlock|sandbox|not[-_ ]?allowed/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
+    if (DEAD_PAGE_RE.test(body) || _DEAD2.test(body) || /\badex\b|captcha|turnstile|verify|unlock|sandbox|not[-_ ]?allowed/i.test(String(r.url||""))) return { v: "dead", ms: Date.now() - t0 };
     const scriptUrls=[...body.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)].map(m=>{try{return new URL(m[1],r.url).href;}catch(e){return null;}}).filter(Boolean).slice(0,4);
     for(const su of scriptUrls){
       try{
@@ -1327,6 +1436,7 @@ function identityOk(src,home,away,sport,upcoming){
  if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||'')) return false;
  if(upcoming) return true;
  if(src._keepChannel) return true;
+ if(src.kind==='fx1') return !!src._playing; // live fx1: playing flag is the proof
  if(!isChannelFeed(src)) return true; // event-specific collector, pair above
  const prog=String(src._programme||'');
  if(prog&&titleHasTeam(norm(prog),home)&&titleHasTeam(norm(prog),away)){
@@ -1344,6 +1454,7 @@ function identityOk(src,home,away,sport,upcoming){
    }
    return true;
  }
+ if(src.kind==='fx1'&&src._playing) return true;
  const ch=String(channelNameOf(src)||(src.kind==='cdnlivetv'?String(src.ref||'').split('||')[0]:''));
  const label=ch+' '+String(src.ref||'').replace(/[-_/]+/g,' ');
  if(titleHasTeam(norm(label),home)&&titleHasTeam(norm(label),away)) return true;
@@ -1360,7 +1471,19 @@ function identityOk(src,home,away,sport,upcoming){
  // available — rejecting generic channels here deleted whole
  // sports (padel/volleyball/other, 131 -> 84). Other channel
  // feeds (livetv/cdnlivetv/zico/bintv/iframe) stay strict.
- if(src.kind==='dami'||src.kind==='huri') return true;
+ // Offside is the same event-row shape, EXCEPT a ref the API
+ // assigned to 2+ fixtures (_sharedRef, seen 28 Dec 2026:
+ // one CARNHL embed on an NHL game AND a basketball game) —
+ // that is a channel slot, not an event stream, so it needs
+ // the strict proof above and gets no exception.
+  if(src.kind==='dami'||src.kind==='huri') return true;
+  // fx1/fx2 event rows assign the exact stream to this fixture;
+  // a playing fx1 channel is the live proof available (generic
+  // numbered feeds like "RUGBY 12" on a cricket row are feed
+  // labels, not programme names). Non-playing fx1 stays soft.
+  if(src.kind==='fx1') return !!src._playing;
+  if(src.kind==='fx2') return true;
+ if(src.kind==='offside'&&!src._sharedRef) return true;
  return false;
 }
 function identityFilter(sources,home,away,sport,upcoming){
@@ -1444,6 +1567,19 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
       return {s,i,...r,native:true,tier:r.v==='good'?0:2};
     }
+    if(s.kind==='fx1'){
+      // Collector-verified only: minting /api/play per channel
+      // per rebuild bot-flags the egress (reason "bot" after
+      // ~10 rapid mints, 28 Dec 2026) and burns CPU. Playing
+      // flag = shell-good tier; non-playing = soft fallback.
+      return s._playing
+        ? {s,i,v:'good',ms:0,native:false,tier:1}
+        : {s,i,v:'soft',ms:0,native:false,tier:2};
+    }
+    if(s.kind==='fx2'){
+      const r=await probeEmbedPlayable(String(s.ref),home,away);
+      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
+    }
     if(s.kind==='huri'||s.kind==='dami'){
       let inner=null; try{inner=new URL(String(s.ref)).searchParams.get('url');}catch(e){}
       if(inner&&/\.(m3u8|mpd)(\?|$)/i.test(inner)){
@@ -1455,6 +1591,38 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // unproven (27 Dec Santa Clara dami Server 1 black).
       return {s,i,...r,native:false,tier:r.v==='good'?1:2};
     }
+    if(s.kind==='offside'){
+      const t=offsideType(String(s.ref||''));
+      if(t==='aura'){
+        // Native route: probe the exact mproxy manifest the
+        // player will load (referer-bound upstream, segments
+        // .image direct — both proven 28 Dec 2026).
+        const resolved=await resolveOffside(String(s.ref)).catch(()=>null);
+        if(resolved&&resolved.url){
+          const r=await probeManifestPlayable(resolved.url,null);
+          return {s,i,...r,native:true,tier:r.v==='good'?0:2};
+        }
+        return {s,i,v:'soft',ms:9999,native:true,tier:2};
+      }
+      // Shell probe (never the stripped proxy: ppv inner still
+      // contains ADEX strings the dead-page regex would kill,
+      // and proxy fetches burn Azure CPU per list build).
+      // echo/tim shells are 690B iframe wrappers with no player
+      // keyword in the inner URL -> probeEmbedPlayable says
+      // soft; a wrapper naming the expected inner host is
+      // shell-good tier1, same honesty level as dami.
+      const r=await probeEmbedPlayable(String(s.ref),home,away);
+      if(r.v==='soft'&&(t==='echo'||t==='tim')){
+        try{
+          const body=await fetchText(String(s.ref),3500,65536);
+          const inner=(body.match(/<iframe[^>]+src=["']([^"']+)["']/i)||[])[1]||'';
+          const ih=new URL(inner).hostname.toLowerCase();
+          if(ih==='hls.st'||/^[a-z0-9-]+\.ddns\.net$/.test(ih))
+            return {s,i,v:'good',ms:r.ms,native:false,tier:1};
+        }catch(e){}
+      }
+      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
+    }
     const ref = String(s.ref || "").split("#")[0];
     let extras = null;
     const bm = String(s.ref || "").match(/#btv=([A-Za-z0-9_-]+)/);
@@ -1462,7 +1630,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     let r = { v: "dead", ms: 9999 };
     let tier = 2;
     if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:2; }
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?1:2; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?1:2; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -1516,7 +1684,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // except dami/huri whose event-row identity already passed.
   // Prefer a different kind/quality first so the fallback is
   // not a near-duplicate of the black server.
-  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||
+  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||(x.s.kind==='offside'&&!x.s._sharedRef)||x.s.kind==='fx1'||x.s.kind==='fx2'||(x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away))||
     (x.s.kind==='cdnlivetv'&&x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away)))).sort(byRank);
   if (good.length) {
     const out=good.slice(0,6);
@@ -2119,12 +2287,14 @@ function statusFor(startTs, endsAt, sportHint) {
 // 6 Dec 2026). They are dropped when an event source exists;
 // channel-only past kickoff is finished, not "upcoming".
 const PROVEN_KINDS = new Set([
-  "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "hls", "dash",
+  "tvapp", "footybite", "sf", "pit", "taifood", "ppv", "reed", "hls", "dash",
   // huri links are published only live / <=60 min before kickoff
   // for that exact fixture, so their presence proves the event.
   // dami is NOT proven: its embeds are channel-mapped in advance
   // and playback is unverified server-side.
   "huri",
+  // fx1 live rows carry status/minute/score + a playing channel.
+  "fx1",
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -2346,6 +2516,31 @@ function validateResolveInput(kind, ref, iframeUrl) {
     case "fly": {
       const u = parsePublicUrl(ref, true);
       return u && hostIs(u, "flyembed.sbs") && !isLandingEmbedUrl(ref)
+        ? { ref, iframeUrl: "" } : null;
+    }
+    case "offside": {
+      // Collector-minted shapes only, on the one host.
+      const u = parsePublicUrl(ref, true);
+      if (!u || !hostIs(u, "offside.st")) return null;
+      const p = u.pathname;
+      const ok = /^\/embed\/(echo\/[a-f0-9]{16,64}|aura\/[A-Za-z0-9._-]{1,80}|tim\/[A-Za-z0-9._-]{1,160}|ppv\/\d{1,12}|[^/]+\/\d{4}-\d{2}-\d{2}\/[^/]+\/\d{1,3})$/.test(p);
+      return ok ? { ref, iframeUrl: "" } : null;
+    }
+    case "reed": {
+      const u = parsePublicUrl(ref, true);
+      return u && ["streamer.st", "hls.st", "reedstreams.pk"].some((d) => hostIs(u, d)) &&
+        !isLandingEmbedUrl(ref) ? { ref, iframeUrl: "" } : null;
+    }
+    case "fx1": {
+      const u = parsePublicUrl(ref, true);
+      return u && (u.hostname === "matchora.pro" || u.hostname === "matchora.st") &&
+        /^\/embed\/(match|channel)\/[A-Za-z0-9_-]{1,64}$/.test(u.pathname)
+        ? { ref, iframeUrl: "" } : null;
+    }
+    case "fx2": {
+      const u = parsePublicUrl(ref, true);
+      return u && u.hostname === "rigiy.st" &&
+        /^\/event\/[A-Za-z0-9_-]{1,160}$/.test(u.pathname)
         ? { ref, iframeUrl: "" } : null;
     }
     case "ppv":
@@ -3043,6 +3238,80 @@ async function resolveTaifood(ref) {
   return { kind: "iframe", url: "https://taifood-blog.asia/embed/" + slug };
 }
 
+/* Offside resolve (28 Dec 2026 probe, all five shapes):
+   league = own player, frame-ancestors * — direct iframe would
+   play but aclib popunders on click and the sandbox guard
+   walls sandboxed frames, so it goes through the ad-strip
+   proxy (guard+aclib removed, slug/sourceIndex carried).
+   echo/aura/tim/ppv shells are frame-ancestors offside-only
+   (direct iframe on our site = blank) with aclib runPop;
+   unwrap the inner instead of framing the shell:
+   - aura inner is referer-gated (403 site / 200 offside) but
+     carries a direct HLS whose manifest is referer-bound to
+     frame.embedme.cfd and whose .image segments answer any
+     referer -> native HLS through mproxy, no iframe, no ads.
+   - echo inner hls.st/india/<hash> is deterministic from the
+     shell hash; its manifest needs a WS playlist handshake,
+     so no native route — ad-stripped inner player.
+   - tim/ppv inners are not derivable (ddns code / streamer
+     slug): fetch the 690B shell (CC max-age=120, ~1.4s TTFB
+     measured), parse the iframe, ad-strip the inner. Inner
+     host allowlisted before it reaches the player proxy. */
+function offsideType(ref) {
+  const p = (() => { try { return new URL(String(ref || "")).pathname; } catch { return ""; } })();
+  if (/^\/embed\/echo\//.test(p)) return "echo";
+  if (/^\/embed\/aura\//.test(p)) return "aura";
+  if (/^\/embed\/tim\//.test(p)) return "tim";
+  if (/^\/embed\/ppv\//.test(p)) return "ppv";
+  if (/^\/embed\/[^/]+\/\d{4}-\d{2}-\d{2}\/[^/]+\/\d+$/.test(p)) return "league";
+  return "";
+}
+const offsideShellCache = new Map(); // shellUrl -> {ts, inner}
+async function resolveOffside(ref) {
+  const raw = String(ref || "");
+  const t = offsideType(raw);
+  let u;
+  try { u = new URL(raw); } catch { return null; }
+  if (!hostIs(u, "offside.st") || !t) return null;
+  if (t === "league") return { kind: "iframe", url: adStrippedPlayerUrl(raw) };
+  if (t === "echo") {
+    const hash = u.pathname.split("/")[3] || "";
+    if (!/^[a-f0-9]{16,64}$/i.test(hash)) return null;
+    return { kind: "iframe", url: adStrippedPlayerUrl("https://hls.st/india/" + hash) };
+  }
+  if (t === "aura") {
+    const id = u.pathname.split("/")[3] || "";
+    if (!/^[A-Za-z0-9._-]{1,80}$/.test(id)) return null;
+    const manifest = "https://hls.auraplay.cfd/live/" + id + "/index.m3u8";
+    return { kind: "hls", url: PLAYER_PROXY_BASE +
+      "/api/sources?mproxy=1&pref=" +
+      encodeURIComponent("frame.embedme.cfd/offside/" + id) +
+      "&mu=" + encodeURIComponent(manifest) };
+  }
+  // tim / ppv: unwrap shell -> inner, cached for the shell's
+  // own max-age; resolveSourceCached dedupes concurrent taps.
+  const hit = offsideShellCache.get(raw);
+  if (hit && Date.now() - hit.ts < 120000)
+    return hit.inner ? { kind: "iframe", url: adStrippedPlayerUrl(hit.inner) } : null;
+  let inner = "";
+  try {
+    const body = await fetchText(raw, 4000, 65536);
+    inner = (body.match(/<iframe[^>]+src=["']([^"']+)["']/i) || [])[1] || "";
+  } catch (e) {}
+  let ok = false;
+  try {
+    const iu = new URL(inner);
+    const ih = iu.hostname.toLowerCase();
+    ok = iu.protocol === "https:" &&
+      ((t === "ppv" && ih === "streamer.st" && /^\/embed\//.test(iu.pathname)) ||
+       (t === "tim" && /^[a-z0-9-]+\.ddns\.net$/.test(ih) && /^\/[A-Za-z0-9-]{4,32}$/.test(iu.pathname)));
+  } catch (e) {}
+  if (offsideShellCache.size >= 200 && !offsideShellCache.has(raw))
+    offsideShellCache.delete(offsideShellCache.keys().next().value);
+  offsideShellCache.set(raw, { ts: Date.now(), inner: ok ? inner : "" });
+  return ok ? { kind: "iframe", url: adStrippedPlayerUrl(inner) } : null;
+}
+
 async function resolveS4u(ref) {
   // Click-time: ask sports4u for the event's current streams and
   // take the best playable one. data.best is the provider's own
@@ -3104,6 +3373,16 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolveLivetv(ref);
     case "taifood":
       return resolveTaifood(ref);
+    case "offside":
+      return resolveOffside(ref);
+    case "fx1":
+      // Keep the server, strip its ads (see header): proxied
+      // player, papi mint + manifest fallback on Azure egress.
+      if (!ref || isLandingEmbedUrl(ref)) return null;
+      return { kind: "iframe", url: adStrippedPlayerUrl(ref) };
+    case "fx2":
+      if (!ref || isLandingEmbedUrl(ref)) return null;
+      return { kind: "iframe", url: String(ref) };
     case "ppv": {
       if (isLandingEmbedUrl(ref)) return null; // homepage, fail over
       // A ppv entry whose ref is the taifood partner player is
@@ -3117,10 +3396,26 @@ async function resolveSource(kind, ref, iframeUrl) {
       // other ppv ref keeps the embed route below.
       const tfM = /^https?:\/\/taifood-blog\.asia\/embed\/(.+)$/i.exec(String(ref || ""));
       if (tfM) return resolveTaifood(tfM[1]);
+      // Offside native player (SportivoNow): keep the server,
+      // strip its aclib popunder through the player proxy.
+      // streamer.st/hls.st inners stay direct (slug in pathname).
+      if (ref && /\/\/(www\.)?offside\.st\//i.test(String(ref)))
+        return { kind: "iframe", url: adStrippedPlayerUrl(ref) };
       return ref && String(ref).startsWith("http")
         ? { kind: "iframe", url: String(ref) }
         : null;
     }
+    case "reed":
+      // Event embed only, no direct link exposed. Alpha
+      // (reedstreams.pk) goes through the ad-stripped proxy
+      // (raw unsandboxed loads its ad tag); streamer.st/hls.st
+      // keep the direct embed route ppv already uses for the
+      // identical streamer.st shell (site first-click shield,
+      // no sandbox — proxying it is unproven: the shell reads
+      // the match slug from location.pathname).
+      if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
+      return { kind: "iframe",
+        url: /\/\/reedstreams\.pk\/embed\//i.test(String(ref)) ? adStrippedPlayerUrl(ref) : String(ref) };
     case "huri":
     case "dami":
       // Keep the server, strip its ads: ondemand/damitv shells
@@ -3166,8 +3461,14 @@ const resolveCache = new Map(); // key -> {ts, ttl, val}
 const resolveInflight = new Map(); // key -> Promise<val>
 function resolveTtlMs(kind, val) {
   if (!val) return 3000;
-  if (["huri", "dami", "hls", "dash"].includes(kind)) return 60000;
-  if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
+  // fx1: fresh mint at click (MRET capture 29 Dec 2026: live
+  // via /api/sports?s=1&path=/api/v1/live, HLS edge.*.cyou
+  // token ~10min IP-bound) — never cache token/manifest/player
+  // pass; resolve is deterministic, player HTML uncached,
+  // mint+manifest forwards no-store. Inflight dedupe remains.
+  if (kind === "fx1") return 0;
+  if (["huri", "dami", "hls", "dash", "offside", "fx2"].includes(kind)) return 60000;
+  if (["iframe", "fly", "reed"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   return 5000;
 }
 async function resolveSourceCached(kind, ref, iframeUrl) {
@@ -3675,6 +3976,68 @@ async function collectPpv() {
           }
         }
       } catch (e) {}
+    }
+  }
+  return out;
+}
+
+// Reedstreams / fixtures.st (29 Dec 2026 probe): one GET returns
+// every sport grouped, each fixture with sources[] groups
+// (Admin/Reed/Alpha) x streams[] {iframe, quality}. 126 fixtures
+// (124 upcoming / 2 live; football 49 upcoming, cricket 0),
+// 296 iframe servers (~2.35/match, cap 5). Fixtures are the SAME
+// set as ppv (126/126 name+start overlap; ppv-only rows are the
+// always_live 24/7 channels both collectors skip) — the value is
+// the extra servers ppv drops: the _540p SD twin (ppv's ignored
+// substream), NBA/NHL home/away-feed variants, Reed hls.st and
+// Alpha reedstreams.pk embeds, plus the 47 "X at Y" fixtures
+// collectPpv's splitVs cannot parse (teams.home/away rescues
+// them). One fetch for all sports (category endpoint would be
+// 13 fetches for the same rows — CPU); upstream s-maxage=15 and
+// legMemo stale-if-error (30m) bound the cost. Generic labels
+// only: source group names never leave this collector.
+async function collectReed() {
+  const data = await fetchJson(REED_API, 6000);
+  const groups = Array.isArray(data && data.streams) ? data.streams : [];
+  const out = [];
+  for (const g of groups) {
+    for (const s of g.streams || []) {
+      if (!s || s.always_live) continue;
+      const home = s.teams && s.teams.home && s.teams.home.name;
+      const away = s.teams && s.teams.away && s.teams.away.name;
+      // Session titles (darts/wrestling, teams=null) keep the
+      // ppv splitVs shape so both legs merge onto one card;
+      // a bare title pairs with its league tag, never dropped.
+      const teams = home && away ? { home, away }
+        : splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs ")) ||
+          (s.name ? { home: String(s.name), away: s.tag || g.category || "Live" } : null);
+      if (!teams) continue;
+      const startsAt = typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null;
+      const endsAt = typeof s.ends_at === "number" && s.ends_at > 0 ? s.ends_at : null;
+      const status = startsAt ? statusFor(startsAt, endsAt, (g.category || "") + " " + (s.tag || "")) : "live";
+      if (startsAt && !status) continue; // >24h out / finished, same window as ppv
+      const seen = new Set();
+      for (const grp of s.sources || []) {
+        for (const st of grp.streams || []) {
+          const ref = String((st && st.iframe) || "");
+          if (!/^https:\/\//i.test(ref) || seen.has(ref)) continue;
+          if (isLandingEmbedUrl(ref)) continue; // homepage, not a player
+          seen.add(ref);
+          out.push({
+            home: teams.home,
+            away: teams.away,
+            league: s.tag || g.category || "",
+            sport: g.category || "",
+            startTs: startsAt,
+            status,
+            // Upstream labels every server HD, including the
+            // _540p twin ppv tags SD — label it SD so the SD
+            // fallback is visible as such and sorts as fallback.
+            src: { kind: "reed", ref,
+              quality: /_540p(\/|$)/.test(ref) ? "SD" : "HD" },
+          });
+        }
+      }
     }
   }
   return out;
@@ -4380,6 +4743,7 @@ async function collectZicotv() {
 let huriDiscovery = null; // {path, key:Buffer, at}
 let huriMemo = { ts: 0, out: null };
 let damiMemo = { ts: 0, out: null };
+let damiRawMemo = { ts: 0, data: null }; // shared with SportivoNow skip logic
 const EMBED_LEG_MEMO_MS = 45000;
 
 function cloneEntries(list) {
@@ -4583,6 +4947,7 @@ async function collectDamitv() {
       return cloneEntries(damiMemo.out);
     throw e;
   }
+  damiRawMemo = { ts: Date.now(), data };
   const categories = Array.isArray(data.streams) ? data.streams : [];
   const out = [];
   for (const cat of categories) {
@@ -4644,6 +5009,493 @@ async function collectDamitv() {
   return cloneEntries(out);
 }
 
+/* Offside collector (28 Dec 2026): public API, no auth, ACAO *,
+   CC s-maxage=30. status=all was 265 matches / 286 sources but
+   only 92 matches carry sources and statusFor's 24h window
+   keeps ~28 matches / ~120 embeds — the rest is a far-future
+   schedule (to Mar 2027), not coverage. Football-heavy, NO
+   cricket. One fetch, 45s memo + stale-if-error like huri/dami
+   (legMemo also covers list mode); no per-match fetches here,
+   so Worker CPU is one 194KB JSON parse per memo window.
+   Channel names stay in _channel (identity/conflict only);
+   only HD/SD becomes the generic quality label. Same
+   channel+quality via two shapes (aura native vs tim embed of
+   one ESPN feed) is one feed: keep the better route, HD and
+   SD both kept, PC-only kept beside its non-PC twin. */
+let offsideMemo = { ts: 0, out: null };
+async function collectOffside() {
+  if (offsideMemo.out && Date.now() - offsideMemo.ts < EMBED_LEG_MEMO_MS) {
+    return cloneEntries(offsideMemo.out);
+  }
+  let data = null;
+  try {
+    data = await fetchJson(OFFSIDE_API, 6000);
+    if (!data || !Array.isArray(data.matches) || !data.matches.length)
+      throw new Error("implausible offside payload");
+  } catch (e) {
+    if (offsideMemo.out && Date.now() - offsideMemo.ts < 10 * 60 * 1000)
+      return cloneEntries(offsideMemo.out);
+    throw e;
+  }
+  const TYPE_ORDER = { aura: 0, league: 1, echo: 2, tim: 3, ppv: 4 };
+  const refCount = new Map();
+  for (const m of data.matches)
+    for (const s of (m && Array.isArray(m.sources)) ? m.sources : [])
+      if (s && s.embed_url) refCount.set(String(s.embed_url), (refCount.get(String(s.embed_url)) || 0) + 1);
+  const out = [];
+  for (const m of data.matches) {
+    if (!m || !Array.isArray(m.sources) || !m.sources.length) continue;
+    const home = String(m.home || "").trim();
+    const away = String(m.away || "").trim();
+    if (!home || !away || norm(home) === norm(away)) continue;
+    const startTs = Math.floor(Date.parse(m.starts_at || "") / 1000) || null;
+    const endsAt = Math.floor(Date.parse(m.live_until || "") / 1000) || null;
+    const league = String(m.league || "").trim();
+    const sport = String(m.sport || "").trim();
+    const status = startTs ? statusFor(startTs, endsAt, sport + " " + league) : null;
+    if (!status) continue; // >24h out or past live cap
+    const rows = [];
+    for (const s of m.sources) {
+      const ref = String((s && s.embed_url) || "").trim();
+      const t = offsideType(ref);
+      if (!t || !parsePublicUrl(ref, true) || isLandingEmbedUrl(ref)) continue;
+      const name = String((s && s.name) || "").trim();
+      const pcOnly = /pc only/i.test(name);
+      const quality = /^HD\b/i.test(name) ? "HD" : /^SD\b/i.test(name) ? "SD" : "";
+      const channel = name.replace(/^(HD|SD)\s*\|\s*/i, "")
+        .replace(/\s*[—-]\s*PC only$/i, "").trim();
+      rows.push({ ref, t, quality, channel, pcOnly,
+        shared: (refCount.get(ref) || 0) > 1 });
+    }
+    rows.sort((a, b) =>
+      (a.pcOnly - b.pcOnly) ||
+      (TYPE_ORDER[a.t] - TYPE_ORDER[b.t]) ||
+      ((a.quality === "SD") - (b.quality === "SD")));
+    const seenFeed = new Set();
+    for (const r of rows) {
+      const feedKey = norm(r.channel) + "|" + r.quality + "|" + (r.pcOnly ? "pc" : "");
+      if (r.channel && seenFeed.has(feedKey)) continue; // same feed, worse route
+      seenFeed.add(feedKey);
+      out.push({
+        home, away, league, sport, startTs, status,
+        src: { kind: "offside", ref: r.ref, quality: r.quality,
+          iframe: r.ref, _channel: r.channel,
+          ...(r.shared ? { _sharedRef: true } : {}),
+          // PC-only DASH may not play on mobile: keep the
+          // server, rank it behind every normal embed.
+          ...(r.pcOnly ? { _rankOverride: 9.8 } : {}) },
+      });
+    }
+  }
+  offsideMemo = { ts: Date.now(), out };
+  return cloneEntries(out);
+}
+
+// --- SportivoNow collector (29 Dec 2026) -------------------------
+// Fixtures API has NO sources field: /api/streamed/matches/all
+// (330 rows, 147 football / 1 cricket at probe; collector
+// fetches the small live + all-today lists instead; live 27 incl.
+// 12x 24/7). Channels live only on /match/<id> (data-count) and
+// GET /match/<id>?channel=N 302s to the real embed. Probe
+// (live + upcoming <=3h, 90 channels): ondemand.st 63 (35
+// /player/hls/?url=<messi.damitv .m3u8>&name=<channel>, 28
+// /embed/?id=), offside.st 26, cdnlivetv.tv 1. 60/63 ondemand
+// refs are byte-identical to DAMITV API embeds (61/63 same
+// inner url/id) — SportivoNow is mostly a DAMI + Offside
+// aggregator, so ondemand channels emit as kind dami with the
+// exact ref and dedupeSources removes the duplicate server;
+// the new value is the offside channels (incl. os-* duplicate
+// fixtures merging onto the same card) plus ondemand refs the
+// dami leg caps/drops. Offside wrappers (echo/aura/tim/ppv,
+// ~690B) iframe an inner embed (hls.st / streamer.st /
+// frame.embedme.cfd / ddns) — emit the INNER ref as kind ppv
+// (exact dedupe vs the ppv leg; _540p substreams are new, the
+// ppv leg ignores substreams) and bypass the wrapper's aclib
+// popunder. Offside native players (league/date/team slug,
+// 67.5KB, <video>) emit as kind ppv and resolve through
+// adStrippedPlayerUrl (aclib stripped, server kept).
+// Scrape cap (CPU/subrequests): live + starting <=3h only,
+// 24/7 rows skipped (fake "Willow vs Live" matches; Channels
+// section owns 24/7), max 40 fixtures live-first. Channels
+// the dami leg already emits (first min(4, sources) of a
+// dami-id fixture, in upstream order) are NOT redirect-
+// fetched — only extra channels are. Whole-leg memo 90s +
+// per-fixture memo 90s + inflight dedupe + stale-if-error
+// 10 min; pages concurrency 16, redirects/inner 24, 8s self-
+// deadline inside the 9s leg cap, partial results kept.
+// Cold cost at probe size: ~75 subrequests, ~6-8s (upstream
+// median fetch ~2s); memo/edge cache make it rare. Identity:
+// upstream assigned these channels to this exact fixture, so
+// _programme names both teams (internal, stripped before
+// serve; UI still generic Server N, no source names).
+const SPORTIVO_APIS = [
+  "https://sportivonow.xyz/api/streamed/matches/live",
+  "https://sportivonow.xyz/api/streamed/matches/all-today",
+]; // small/fast vs /all (148KB, 330 rows mostly >24h out)
+const SPORTIVO_MEMO_MS = 90000;
+const SPORTIVO_DEADLINE_MS = 8000;
+let sportivoMemo = { ts: 0, out: null };
+let sportivoInflight = null;
+const sportivoFixtureMemo = new Map(); // id -> {ts, entries}
+
+async function sportivoFetch(url, ms, maxBytes, manual) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  if (timer.unref) timer.unref();
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": UA, Accept: "*/*", Referer: "https://sportivonow.xyz/" },
+      redirect: manual ? "manual" : "follow",
+      signal: ctrl.signal,
+    });
+    if (manual) {
+      const loc = r.headers.get("location");
+      try { if (r.body) await r.body.cancel(); } catch {}
+      return { status: r.status, location: loc };
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const text = (await r.text()).slice(0, maxBytes || 262144);
+    return { status: r.status, text };
+  } finally { clearTimeout(timer); }
+}
+
+function sportivoEntry(fx, src) {
+  return {
+    home: fx.home, away: fx.away, league: fx.league, sport: fx.sport,
+    startTs: fx.startTs, status: fx.status,
+    src: { ...src, _programme: fx.home + " vs " + fx.away },
+  };
+}
+
+async function sportivoChannelEntry(fx, channel, deadline) {
+  const page = "https://sportivonow.xyz/match/" +
+    encodeURIComponent(fx.id) + "?channel=" + channel;
+  const r = await sportivoFetch(page, 4000, 0, true);
+  const loc = r.location ? new URL(r.location, page).href : "";
+  const u = parsePublicUrl(loc, true);
+  if (!u || isLandingEmbedUrl(loc)) return null;
+  const host = u.hostname.toLowerCase();
+  if (/(^|\.)(ondemand|damitv)\.st$/.test(host)) {
+    const name = u.searchParams.get("name") || "";
+    return sportivoEntry(fx, {
+      kind: "dami", ref: loc, quality: "", iframe: loc,
+      ...(name ? { _channel: name } : {}),
+    });
+  }
+  if (/(^|\.)offside\.st$/.test(host)) {
+    // Wrapper or native? Fetch the (small) page: an inner
+    // iframe is the real embed; no iframe = native player.
+    let inner = "";
+    try {
+      if (deadline && Date.now() > deadline) throw new Error("deadline");
+      const body = (await sportivoFetch(loc, 4000, 131072, false)).text;
+      const m = body.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+      if (m) inner = new URL(m[1], loc).href;
+    } catch {}
+    const ref = inner && parsePublicUrl(inner, true) && !isLandingEmbedUrl(inner)
+      ? inner : loc;
+    return sportivoEntry(fx, {
+      kind: "ppv", ref, iframe: ref,
+      quality: /_540p\b/.test(ref) ? "SD" : "HD",
+    });
+  }
+  if (host === "cdnlivetv.tv" && /\/channels\/player\/?$/.test(u.pathname)) {
+    const name = (u.searchParams.get("name") || "").trim();
+    if (name) return sportivoEntry(fx, {
+      kind: "cdnlivetv", ref: name + "||", quality: "720p", _channel: name,
+    });
+  }
+  return sportivoEntry(fx, { kind: "iframe", ref: loc, quality: "", iframe: loc });
+}
+
+async function collectSportivoInner() {
+  const deadline = Date.now() + SPORTIVO_DEADLINE_MS;
+  const [fixtureLists, damiData] = await Promise.all([
+    Promise.all(SPORTIVO_APIS.map((u) => fetchJson(u, 4000).catch(() => null))),
+    // Reuse the dami leg's raw payload when it lands (it runs
+    // in parallel); only fetch our own copy if it never does.
+    (async () => {
+      for (let i = 0; i < 10; i++) {
+        if (damiRawMemo.data && Date.now() - damiRawMemo.ts < SPORTIVO_MEMO_MS)
+          return damiRawMemo.data;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return fetchJson(DAMI_APIS[0], 3000).catch(() => null);
+    })(),
+  ]);
+  const fixtureById = new Map();
+  for (const list of fixtureLists)
+    for (const f of Array.isArray(list) ? list : [])
+      if (f && f.id && !fixtureById.has(String(f.id)))
+        fixtureById.set(String(f.id), f);
+  const fixtures = [...fixtureById.values()];
+  if (fixtures.length < 10)
+    throw new Error("implausible sportivo payload");
+  const damiRows = new Map();
+  for (const cat of (damiData && damiData.streams) || [])
+    for (const row of (cat && cat.streams) || [])
+      if (row && row.id) damiRows.set(String(row.id), row);
+  const now = Math.floor(Date.now() / 1000);
+  const selected = [];
+  for (const f of fixtures) {
+    if (!f || f.finished || f.category === "24-7-streams") continue;
+    const startTs = typeof f.date === "number" && f.date > 0
+      ? Math.floor(f.date / 1000) : null;
+    if (!startTs) continue;
+    const live = f.live === true || f.status === "live";
+    if (!live && (startTs < now - 1800 || startTs > now + 3 * 3600)) continue;
+    let home = String((f.teams && f.teams.home && f.teams.home.name) || "").trim();
+    let away = String((f.teams && f.teams.away && f.teams.away.name) || "").trim();
+    const league = String(f.league || "").trim();
+    const sport = String(f.category || "").trim();
+    if (!home) continue;
+    if (!away || norm(away) === "live" || norm(home) === norm(away)) {
+      // Session rows (darts day, motorsport): title is the
+      // event, away is a placeholder. Keep the server; the
+      // card is title vs league, identity via _programme.
+      away = league || sport || "Live";
+      if (norm(home) === norm(away)) continue;
+    }
+    const status = live ? "live" : statusFor(startTs, null, sport + " " + league);
+    if (!status) continue;
+    selected.push({
+      id: String(f.id || ""), home, away, league, sport, status,
+      // Multi-day live (Test cricket day 3, kickoff 59h ago):
+      // statusFor/finalStatus would call it finished and the
+      // 6h merge window would split the card. Upstream says
+      // live now, so report a recent start (other legs' real
+      // kickoff wins the merge when present; sportivo-only
+      // cards show a nominal recent start, never finished).
+      startTs: live && !statusFor(startTs, null, sport + " " + league)
+        ? now - 1800 : startTs,
+      sortTs: startTs,
+    });
+  }
+  selected.sort((a, b) =>
+    (a.status === "live" ? 0 : 1) - (b.status === "live" ? 0 : 1) ||
+    a.sortTs - b.sortTs);
+  const fixtures40 = selected.slice(0, 40).filter((f) => f.id);
+  // Phase 1: channel counts (per-fixture memo first).
+  const jobs = [];
+  const out = [];
+  await mapLimit(fixtures40, 16, async (fx) => {
+    const hit = sportivoFixtureMemo.get(fx.id);
+    if (hit && Date.now() - hit.ts < SPORTIVO_MEMO_MS) {
+      out.push(...hit.entries.map((e) => ({ ...e, src: { ...e.src } })));
+      return;
+    }
+    if (Date.now() > deadline) return;
+    let count = 0;
+    try {
+      const body = (await sportivoFetch(
+        "https://sportivonow.xyz/match/" + encodeURIComponent(fx.id),
+        4000, 131072, false)).text;
+      const m = body.match(/id="player-tabs-container" data-count="(\d+)"/);
+      count = m ? parseInt(m[1], 10) : 0;
+    } catch { return; }
+    if (!count || count > 16) return;
+    // Skip channels the dami leg already emits for this row
+    // (first min(4, sources), upstream order — probe-verified
+    // byte-identical refs); fetch only the extras.
+    const row = damiRows.get(fx.id);
+    const skip = row && Array.isArray(row.sources)
+      ? Math.min(4, row.sources.length) : 0;
+    for (let ch = skip + 1; ch <= count; ch++) jobs.push({ fx, ch });
+  });
+  // Phase 2: redirect (+ offside inner) per extra channel.
+  const perFixture = new Map();
+  await mapLimit(jobs, 24, async ({ fx, ch }) => {
+    if (Date.now() > deadline) return;
+    try {
+      const entry = await sportivoChannelEntry(fx, ch, deadline);
+      if (!entry) return;
+      if (!perFixture.has(fx.id)) perFixture.set(fx.id, []);
+      perFixture.get(fx.id).push(entry);
+    } catch {}
+  });
+  for (const fx of fixtures40) {
+    const entries = perFixture.get(fx.id);
+    if (!entries || !entries.length) continue;
+    if (sportivoFixtureMemo.size >= 200) sportivoFixtureMemo.clear();
+    sportivoFixtureMemo.set(fx.id, { ts: Date.now(), entries });
+    out.push(...entries.map((e) => ({ ...e, src: { ...e.src } })));
+  }
+  return out;
+}
+
+async function collectSportivo() {
+  if (sportivoMemo.out && Date.now() - sportivoMemo.ts < SPORTIVO_MEMO_MS)
+    return cloneEntries(sportivoMemo.out);
+  if (sportivoInflight) return cloneEntries(await sportivoInflight);
+  sportivoInflight = (async () => {
+    try {
+      const out = await collectSportivoInner();
+      if (out.length) sportivoMemo = { ts: Date.now(), out };
+      return out;
+    } catch (e) {
+      if (sportivoMemo.out && Date.now() - sportivoMemo.ts < 10 * 60 * 1000)
+        return sportivoMemo.out;
+      throw e;
+    } finally { sportivoInflight = null; }
+  })();
+  return cloneEntries(await sportivoInflight);
+}
+
+
+// Flixivo upstreams (28 Dec 2026 leg): the Flixivo sports page
+// is a shell over two providers. fx1 = Matchora event API
+// (live + 7-day watchable schedule, channels[] per event);
+// fx2 = Trendy/Rigiy manual events (streams = server count).
+// Listing fetches race direct mirrors against the Flixivo
+// proxy: direct fx2 is Cloudflare-blocked from some egress IPs
+// (403 "Your request was blocked" from the dev VM) while the
+// proxy answers; fx1 direct answers ACAO * today. First
+// plausible payload wins; 45s memo + 10min stale-if-error like
+// dami/huri, so a flapping leg cannot flip the list or burn
+// Worker CPU on every 60s rebuild.
+let fx1Memo = { ts: 0, out: null };
+let fx2Memo = { ts: 0, out: null };
+async function fxFetchJson(urls, ms, cap, plausible) {
+  return Promise.any(urls.map(async (url) => {
+    const r = await fetchGuarded(url,
+      { headers: { "User-Agent": UA, Accept: "application/json",
+                   Referer: "https://flixivo.vercel.app/sports" } },
+      ms, cap);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = JSON.parse(await r.text());
+    if (!plausible(d)) throw new Error("implausible payload");
+    return d;
+  }));
+}
+function fx1Urls(path) {
+  return [
+    "https://matchora.pro" + path,
+    "https://matchora.st" + path,
+    "https://flixivo.vercel.app/api/sports?s=1&path=" +
+      encodeURIComponent(path),
+  ];
+}
+async function collectFlixivo1() {
+  if (fx1Memo.out && Date.now() - fx1Memo.ts < EMBED_LEG_MEMO_MS)
+    return cloneEntries(fx1Memo.out);
+  const day = (off) => new Date(Date.now() + off * 86400000)
+    .toISOString().slice(0, 10);
+  let live, today, tomorrow;
+  try {
+    [live, today, tomorrow] = await Promise.all([
+      fxFetchJson(fx1Urls("/api/v1/live"), 4500, 512 * 1024,
+        (d) => d && Array.isArray(d.events)),
+      fxFetchJson(fx1Urls("/api/v1/schedule?date=" + day(0) + "&watchable=1"),
+        4500, 1024 * 1024, (d) => d && Array.isArray(d.events)),
+      fxFetchJson(fx1Urls("/api/v1/schedule?date=" + day(1) + "&watchable=1"),
+        4500, 1024 * 1024, (d) => d && Array.isArray(d.events)),
+    ]);
+  } catch (e) {
+    if (fx1Memo.out && Date.now() - fx1Memo.ts < 10 * 60 * 1000)
+      return cloneEntries(fx1Memo.out);
+    throw e;
+  }
+  const byId = new Map();
+  for (const ev of [...live.events, ...today.events, ...tomorrow.events])
+    if (ev && ev.id && !byId.has(String(ev.id))) byId.set(String(ev.id), ev);
+  const out = [];
+  for (const ev of byId.values()) {
+    const home = String(ev.home || "").trim();
+    const away = String(ev.away || "").trim();
+    if (!home || !away || norm(home) === norm(away)) continue;
+    if (ev.finished) continue;
+    const startTs = typeof ev.kickoff === "number" ? ev.kickoff : null;
+    const sport = String(ev.sport || "").trim();
+    const league = String(ev.league || "").trim();
+    // Upstream live flag + status text (2H/P2/BT/LIVE) is the
+    // started proof; statusFor still caps the live window so a
+    // stale row cannot list live forever.
+    let status = ev.live ? "live" : null;
+    if (status && startTs && !statusFor(startTs, null, sport + " " + league))
+      status = null;
+    if (!status && startTs) status = statusFor(startTs, null, sport + " " + league);
+    if (!status) continue;
+    const chans = (Array.isArray(ev.channels) ? ev.channels : [])
+      .filter((c) => c && c.id && !c.dead)
+      .sort((a, b) =>
+        (Number(!!b.playing) - Number(!!a.playing)) ||
+        ((b.watching || 0) - (a.watching || 0)))
+      .slice(0, 6);
+    for (const c of chans) {
+      out.push({
+        home, away, league, sport, startTs, status,
+        src: {
+          kind: "fx1",
+          ref: "https://matchora.pro/embed/match/" +
+            encodeURIComponent(String(ev.id)) +
+            "?ch=" + encodeURIComponent(String(c.id)),
+          quality: /^(HD|FHD|UHD|SD)$/i.test(String(c.quality || ""))
+            ? String(c.quality).toUpperCase() : "",
+          _channel: String(c.name || ""),
+          _channelId: String(c.id),
+          _playing: !!c.playing,
+        },
+      });
+    }
+  }
+  fx1Memo = { ts: Date.now(), out };
+  return cloneEntries(out);
+}
+async function collectFlixivo2() {
+  if (fx2Memo.out && Date.now() - fx2Memo.ts < EMBED_LEG_MEMO_MS)
+    return cloneEntries(fx2Memo.out);
+  const urls = (path) => [
+    "https://trendy448.st" + path,
+    "https://flixivo.vercel.app/api/sports?s=2&path=" +
+      encodeURIComponent(path),
+  ];
+  let live, allToday;
+  try {
+    [live, allToday] = await Promise.all([
+      fxFetchJson(urls("/api/matches/live"), 4500, 256 * 1024,
+        (d) => Array.isArray(d)),
+      fxFetchJson(urls("/api/matches/all-today"), 4500, 512 * 1024,
+        (d) => Array.isArray(d)),
+    ]);
+  } catch (e) {
+    if (fx2Memo.out && Date.now() - fx2Memo.ts < 10 * 60 * 1000)
+      return cloneEntries(fx2Memo.out);
+    throw e;
+  }
+  const liveIds = new Set(live.map((x) => String(x && x.id || "")));
+  const seen = new Set();
+  const out = [];
+  for (const ev of [...live, ...allToday]) {
+    if (!ev || !ev.id || seen.has(String(ev.id))) continue;
+    seen.add(String(ev.id));
+    const teams = splitVs(String(ev.title || ""));
+    if (!teams) continue; // session titles (WWE Raw) are not matches
+    const startTs = typeof ev.date === "number" && ev.date > 0
+      ? Math.floor(ev.date / 1000) : null;
+    const sport = String(ev.category || "").trim();
+    let status = liveIds.has(String(ev.id)) ? "live" : null;
+    if (status && startTs && !statusFor(startTs, null, sport)) status = null;
+    if (!status && startTs) status = statusFor(startTs, null, sport);
+    if (!status) continue;
+    const streams = Math.min(Math.max(Number(ev.streams) || 1, 1), 4);
+    for (let n = 1; n <= streams; n++) {
+      out.push({
+        home: teams.home, away: teams.away,
+        league: String(ev.league || "").trim(), sport, startTs, status,
+        src: {
+          kind: "fx2",
+          ref: "https://rigiy.st/event/" +
+            encodeURIComponent(String(ev.id)) +
+            "?source=manual&stream=" + n,
+          quality: "",
+        },
+      });
+    }
+  }
+  fx2Memo = { ts: Date.now(), out };
+  return cloneEntries(out);
+}
+
 // Rank order (best first): native 1080p, direct 1080p, native
 // 720p, direct DASH, direct HLS, direct HD/UHD, HD iframe,
 // unknown iframe, gated last-resort iframe. Direct native
@@ -4661,9 +5513,13 @@ const RANK = {
   cdnlivetv: 5, // native 720p
   pit: 6, // UHD; HD pitsport is 7 (see rankKey)
   ppv: 8,
+  reed: 8.1, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
   huri: 8.2, // event embed, framing allowed, links live-only
+  offside: 8.3, // event-row embeds, ad-stripped/native at resolve; aura probes tier0 native
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
+  fx1: 8.5, // event HLS via ad-stripped proxy, playing-flag verified
+  fx2: 9.8, // nested referer-locked wrappers, ads inside — last
   zico: 10, // browser-minted native, embed fallback — same slot as iframe so Server numbering is unchanged
   iframe: 10,
 };
@@ -4687,7 +5543,12 @@ function dedupeSources(list) {
   const seen = new Set();
   const out = [];
   for (const s of list) {
-    const k = s.kind + "|" + s.ref;
+    // Embed kinds dedupe by ref across kinds: reed Admin 1 IS
+    // the ppv iframe (same URL) — kind|ref listed the identical
+    // picture twice and burned a cap-6/FCFS slot.
+    const k = ["ppv", "reed", "iframe", "huri", "dami", "offside", "fx1", "fx2"].includes(s.kind)
+      ? "embed|" + String(s.ref || "").split("#")[0]
+      : s.kind + "|" + s.ref;
     if (seen.has(k)) continue;
     seen.add(k);
     out.push(s);
@@ -4707,7 +5568,7 @@ function dedupeSources(list) {
 // stream. Applies to both the single-match and list responses.
 const DIRECT_KINDS = {
   tvapp: true, footybite: true, sf: true, pit: true, taifood: true,
-  ppv: true, hls: true, dash: true,
+  ppv: true, reed: true, hls: true, dash: true,
 };
 
 function isDaddy(src) {
@@ -4749,6 +5610,7 @@ function channelNameOf(src){
 // (131 -> 84). Distinct ref = distinct stream; identical
 // ref claimed twice still conflicts.
 function conflictKey(src){
+  if(src&&src.kind==='fx1'&&src._channelId) return 'fx1ch:'+src._channelId;
   const ch=channelNameOf(src);
   if(ch&&(STAR_CRICKET_CHANNEL_RE.test(ch.trim().replace(/\s+/g,' '))||
      ['bintv','cdnlivetv','livetv'].includes(src.kind)||
@@ -4761,7 +5623,12 @@ function isChannelFeed(src) {
   // dami embeds are channel-mapped in advance (name=Willow Cricket
   // etc.), not event streams: Sydney Sixers Server 1 played the
   // wrong cricket because dami bypassed the channel gate entirely.
+  if (src.kind === "reed") return false; // event-row embed: fixture-assigned ref (dated slug / Alpha game id / Reed token), pair-match in identityOk is the proof
+  if (src.kind === "fx2") return true; // manual channel wrappers, demote+cap
+  // fx1 is event-assigned (embed/match/<fx>?ch=), not a 24/7
+  // channel feed: identityOk gates it on the playing flag.
   if (src.kind === "dami") return true;
+  if (src.kind === "offside") return true; // channel-named rows, event-row exception in identityOk
   if (src.kind === "huri" && channelNameOf(src)) return true;
   if (["livetv", "cdnlivetv", "zico", "bintv", "fly"].includes(src.kind)) return true;
   if (src.kind === "ppv" || src.kind === "taifood") {
@@ -4789,7 +5656,10 @@ function dropChannelFeeds(sources) {
   let channelKept = 0;
   const out = [];
   for (const s of sources) {
-    if (isChannelFeed(s)) {
+    // Offside exempt from the channel cap/rank-11 demotion:
+    // distinct event-row refs (up to 10/match), identity-gated
+    // above; capping at 4 would silently remove servers.
+    if (isChannelFeed(s) && s.kind !== "offside") {
       if (channelKept >= 4) continue;
       channelKept++;
       out.push({ ...s, _rankOverride: 11 });
@@ -5716,8 +6586,10 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   }
   add("streamfree", collectStreamfree);
   add("ppv", collectPpv);
+  add("reed", collectReed);
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
+  add("sportivo", collectSportivo);
   add("bintv", collectBintv);
   // s4u leg NOT collected (18 Dec 2026): its watch/resolve route
   // is gated dead (every sampled resolve 502s; client dropped
@@ -5725,12 +6597,15 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // 48 phantom matches with no playable card and shifted server
   // numbering on the rest. Do not re-add without a proven
   // resolve+playback route.
+  add("flixivo1", collectFlixivo1);
+  add("flixivo2", collectFlixivo2);
   // daddy leg not collected: every dlhd embed is captcha-hidden by hideAdServer, leg only burned 450KB + leg time
   add("livetv", collectLivetv);
   add("cdnlivetv", collectCdnlivetv);
   add("zicotv", collectZicotv);
   add("huribatas", collectHuribatas);
   add("damitv", collectDamitv);
+  add("offside", collectOffside);
 
   const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
   // Public payload carries leg timings WITHOUT leg names
