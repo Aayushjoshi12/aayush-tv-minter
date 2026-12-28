@@ -1222,6 +1222,8 @@ function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
     return false;
   } catch { return false; }
 }
+const MANIFEST_PROBE_MS = 7000; // was 4500: slow-but-good manifests timed out soft/dead; verdict memoised in dropDeadEmbedUrls
+const EMBED_PROBE_MS = 6000; // was 3500: slow shells timed out soft; verdict memoised in dropDeadEmbedUrls
 async function probeManifestPlayable(url, extras) {
   /* Browser-condition probe (24 Dec India S3/S4 MPD passed old
      probe, failed in Chrome): fetch exactly as Shaka/hls.js on
@@ -1235,7 +1237,7 @@ async function probeManifestPlayable(url, extras) {
      when a verified one exists. */
   const t0 = Date.now();
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 4500);
+  const t = setTimeout(() => ctrl.abort(), MANIFEST_PROBE_MS);
   const BH = { "User-Agent": UA, Origin: "https://balenshah.tech", Referer: "https://balenshah.tech/" };
   const corsOk = (r) => {
     const a = String(r.headers.get("access-control-allow-origin") || "").trim();
@@ -1327,7 +1329,7 @@ async function probeEmbedPlayable(url, home, away) {
   const t0 = Date.now();
   if (await probeEmbedUrl(url)) return { v: "dead", ms: Date.now() - t0 };
   const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), 3500);
+  const t = setTimeout(() => ctrl.abort(), EMBED_PROBE_MS);
   try {
     const r = await fetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
     const body = (await r.text().catch(() => "")).slice(0, 300000);
@@ -1661,8 +1663,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     const probe = withProbeSlot(runProbe);
     const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv","tvapp","footybite","taifood","cdnlivetv","livetv"].includes(s.kind);
     const raced = await Promise.race([probe,
-      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:nativeGuess?1:3}),5000))]);
-    if (raced.ms !== 5000 || raced.v !== "soft") probeMemoSet(memoKey, raced);
+      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:7500,native:nativeGuess,tier:nativeGuess?1:3}),7500))]);
+    if (raced.ms !== 7500 || raced.v !== "soft") probeMemoSet(memoKey, raced);
     else probe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
     return raced;
   });
@@ -2447,6 +2449,10 @@ function validateResolveInput(kind, ref, iframeUrl) {
     return u && domains.some((d) => hostIs(u, d)) ? iframeUrl : "";
   };
   switch (kind) {
+    case "tvapp":
+    case "footybite":
+      // Numeric minter id only; resolve mints /stream?id=<id>.
+      return /^\d{1,12}$/.test(ref) ? { ref, iframeUrl: "" } : null;
     case "sf": {
       // StreamFree stream_keys can carry dots (e.g. team.vs.team);
       // allow them inside the key, never as ".." or a leading /
@@ -3360,6 +3366,17 @@ async function resolveS4u(ref) {
 
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
+    case "tvapp":
+      // Native HLS exactly as the site race/manual path plays it;
+      // segments are PNG/WebP-prefixed TS, so the player must use
+      // its StripLoader (strip flag travels with the result).
+      return /^\d{1,12}$/.test(String(ref || ""))
+        ? { kind: "hls", url: TVAPP_API + "/stream?id=" + encodeURIComponent(ref), strip: true }
+        : null;
+    case "footybite":
+      return /^\d{1,12}$/.test(String(ref || ""))
+        ? { kind: "hls", url: FB_API + "/stream?id=" + encodeURIComponent(ref) }
+        : null;
     case "cdnlivetv":
       return resolveCdnlivetv(ref);
     case "zico":
@@ -3470,7 +3487,7 @@ function resolveTtlMs(kind, val) {
   // pass; resolve is deterministic, player HTML uncached,
   // mint+manifest forwards no-store. Inflight dedupe remains.
   if (kind === "fx1") return 0;
-  if (["huri", "dami", "hls", "dash", "offside", "fx2"].includes(kind)) return 60000;
+  if (["huri", "dami", "hls", "dash", "offside", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
   if (["iframe", "fly", "reed"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   return 5000;
 }
@@ -3486,6 +3503,14 @@ async function resolveSourceCached(kind, ref, iframeUrl) {
   const work = (async () => {
     let val = null;
     try { val = await resolveSource(kind, ref, iframeUrl); } catch { val = null; }
+    // Sandbox-warning / ad-shell embeds never reach the player raw,
+    // whichever resolver produced them (reed hls.st/streamer.st,
+    // iframe-kind ondemand/offside/matchora, sf/pit/bintv fallback
+    // shells...): keep the server, strip ads via the player proxy.
+    // Auto race and manual tap both resolve through here, so both
+    // get the identical proxied embed. Safe/direct embeds untouched.
+    if (val && val.kind === "iframe" && val.url && isAdShellEmbed(val.url))
+      val = { kind: "iframe", url: adStrippedPlayerUrl(val.url) };
     if (resolveCache.size >= 500 && !resolveCache.has(key))
       resolveCache.delete(resolveCache.keys().next().value);
     resolveCache.set(key, { ts: Date.now(), ttl: resolveTtlMs(kind, val), val });
