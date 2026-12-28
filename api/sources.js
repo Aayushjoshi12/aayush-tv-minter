@@ -1565,7 +1565,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if(s.kind==='tvapp'||s.kind==='footybite'){
       const api=s.kind==='tvapp'?TVAPP_API:FB_API;
       const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
-      return {s,i,...r,native:true,tier:r.v==='good'?0:2};
+      return {s,i,...r,native:true,tier:r.v==='good'?0:1};
     }
     if(s.kind==='fx1'){
       // Collector-verified only: minting /api/play per channel
@@ -1573,12 +1573,12 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // ~10 rapid mints, 28 Dec 2026) and burns CPU. Playing
       // flag = shell-good tier; non-playing = soft fallback.
       return s._playing
-        ? {s,i,v:'good',ms:0,native:false,tier:1}
-        : {s,i,v:'soft',ms:0,native:false,tier:2};
+        ? {s,i,v:'good',ms:0,native:true,tier:0}
+        : {s,i,v:'soft',ms:0,native:true,tier:1};
     }
     if(s.kind==='fx2'){
       const r=await probeEmbedPlayable(String(s.ref),home,away);
-      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
+      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
     }
     if(s.kind==='huri'||s.kind==='dami'){
       let inner=null; try{inner=new URL(String(s.ref)).searchParams.get('url');}catch(e){}
@@ -1589,7 +1589,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       const r=await probeEmbedPlayable(String(s.ref),home,away);
       // Shell-good only: player page loads, stream/mint/segment
       // unproven (27 Dec Santa Clara dami Server 1 black).
-      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
+      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
     }
     if(s.kind==='offside'){
       const t=offsideType(String(s.ref||''));
@@ -1600,9 +1600,9 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         const resolved=await resolveOffside(String(s.ref)).catch(()=>null);
         if(resolved&&resolved.url){
           const r=await probeManifestPlayable(resolved.url,null);
-          return {s,i,...r,native:true,tier:r.v==='good'?0:2};
+          return {s,i,...r,native:true,tier:r.v==='good'?0:1};
         }
-        return {s,i,v:'soft',ms:9999,native:true,tier:2};
+        return {s,i,v:'soft',ms:9999,native:true,tier:1};
       }
       // Shell probe (never the stripped proxy: ppv inner still
       // contains ADEX strings the dead-page regex would kill,
@@ -1618,10 +1618,10 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
           const inner=(body.match(/<iframe[^>]+src=["']([^"']+)["']/i)||[])[1]||'';
           const ih=new URL(inner).hostname.toLowerCase();
           if(ih==='hls.st'||/^[a-z0-9-]+\.ddns\.net$/.test(ih))
-            return {s,i,v:'good',ms:r.ms,native:false,tier:1};
+            return {s,i,v:'good',ms:r.ms,native:false,tier:2};
         }catch(e){}
       }
-      return {s,i,...r,native:false,tier:r.v==='good'?1:2};
+      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
     }
     const ref = String(s.ref || "").split("#")[0];
     let extras = null;
@@ -1629,8 +1629,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if (bm) { try { extras = JSON.parse(Buffer.from(bm[1], "base64url").toString("utf8")); } catch {} }
     let r = { v: "dead", ms: 9999 };
     let tier = 2;
-    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:2; }
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?1:2; }
+    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:1; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -1638,8 +1638,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
         new Promise((res)=>setTimeout(()=>res(null),4000))]);
       const u=resolved&&String(resolved.url||'');
-      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:2; }
-      else if(u&&/^https?:\/\//i.test(u)) { r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?1:2; }
+      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:1; }
+      else if(u&&/^https?:\/\//i.test(u)) { r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?2:3; }
       // Programme-proven CDNLiveTV (S4U proof + CDN event row,
       // _programme names both teams): a mint failure here is
       // egress-dependent (Worker mint 502s, Azure mint answers,
@@ -1652,13 +1652,14 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         titleHasTeam(norm(s._programme),away))
         r={v:'soft',ms:9999};
     }
-    const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv"].includes(s.kind);
+    if(tier===2) tier=1; // unresolved direct-class soft still before embed shell
+    const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv", "fx1", "tvapp", "footybite", "sf", "taifood", "pit", "cdnlivetv", "livetv"].includes(s.kind);
     return { s, i, ...r, native, tier };
     };
     const probe = withProbeSlot(runProbe);
-    const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv"].includes(s.kind);
+    const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv","fx1","tvapp","footybite","sf","taifood","pit","cdnlivetv","livetv"].includes(s.kind);
     const raced = await Promise.race([probe,
-      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:2}),5000))]);
+      new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:nativeGuess?1:3}),5000))]);
     if (raced.ms !== 5000 || raced.v !== "soft") probeMemoSet(memoKey, raced);
     else probe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
     return raced;
@@ -1702,11 +1703,11 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     // of a proven player just because its kind ranks higher
     // (27 Dec homepage Server 1). Soft fallbacks still race in
     // parallel behind the verified servers.
-    return out.sort(byRank).map((x)=>x.s);
+    return out.sort(byRank).map((x)=>({...x.s,proof:x.tier??2,native:!!x.native}));
   }
   // Nothing verified (probe timeouts/upstream blip): keep best
   // identity-proven soft servers instead of an empty/black card.
-  return soft.slice(0,6).map((x)=>x.s);
+  return soft.slice(0,6).map((x)=>({...x.s,proof:x.tier??3,native:!!x.native}));
 }
 async function probeEmbedHosts() {
   const now = Date.now();
@@ -5518,7 +5519,9 @@ const RANK = {
   offside: 8.3, // event-row embeds, ad-stripped/native at resolve; aura probes tier0 native
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
-  fx1: 8.5, // event HLS via ad-stripped proxy, playing-flag verified
+  fx1: 3.6, // event HLS direct via ad-stripped proxy, playing-flag verified
+  hls: 3.8, // direct manifest, no embed/ads
+  dash: 3.9, // direct manifest, no embed/ads
   fx2: 9.8, // nested referer-locked wrappers, ads inside — last
   zico: 10, // browser-minted native, embed fallback — same slot as iframe so Server numbering is unchanged
   iframe: 10,
