@@ -1573,8 +1573,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // ~10 rapid mints, 28 Dec 2026) and burns CPU. Playing
       // flag = shell-good tier; non-playing = soft fallback.
       return s._playing
-        ? {s,i,v:'good',ms:0,native:true,tier:0}
-        : {s,i,v:'soft',ms:0,native:true,tier:1};
+        ? {s,i,v:'good',ms:0,native:false,tier:2}
+        : {s,i,v:'soft',ms:0,native:false,tier:3};
     }
     if(s.kind==='fx2'){
       const r=await probeEmbedPlayable(String(s.ref),home,away);
@@ -1629,8 +1629,10 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if (bm) { try { extras = JSON.parse(Buffer.from(bm[1], "base64url").toString("utf8")); } catch {} }
     let r = { v: "dead", ms: 9999 };
     let tier = 2;
+    let embedShell = false;
+    let resolvedManifest = false;
     if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:1; }
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed'].includes(s.kind)) { embedShell = true; r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -1638,8 +1640,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
         new Promise((res)=>setTimeout(()=>res(null),4000))]);
       const u=resolved&&String(resolved.url||'');
-      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:1; }
-      else if(u&&/^https?:\/\//i.test(u)) { r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?2:3; }
+      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { resolvedManifest = true; r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:1; }
+      else if(u&&/^https?:\/\//i.test(u)) { embedShell = true; r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?2:3; }
       // Programme-proven CDNLiveTV (S4U proof + CDN event row,
       // _programme names both teams): a mint failure here is
       // egress-dependent (Worker mint 502s, Azure mint answers,
@@ -1652,12 +1654,12 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         titleHasTeam(norm(s._programme),away))
         r={v:'soft',ms:9999};
     }
-    if(tier===2) tier=1; // unresolved direct-class soft still before embed shell
-    const native = /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "bintv", "fx1", "tvapp", "footybite", "sf", "taifood", "pit", "cdnlivetv", "livetv"].includes(s.kind);
+    if(tier===2 && !embedShell) tier=1; // unresolved direct-class soft before embed shell; shell-good stays proof2
+    const native = resolvedManifest || /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "tvapp", "footybite"].includes(s.kind);
     return { s, i, ...r, native, tier };
     };
     const probe = withProbeSlot(runProbe);
-    const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv","fx1","tvapp","footybite","sf","taifood","pit","cdnlivetv","livetv"].includes(s.kind);
+    const nativeGuess = /\.(m3u8|mpd)(\?|$)/i.test(String(s.ref||"")) || ["hls","dash","bintv","tvapp","footybite","taifood","cdnlivetv","livetv"].includes(s.kind);
     const raced = await Promise.race([probe,
       new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:5000,native:nativeGuess,tier:nativeGuess?1:3}),5000))]);
     if (raced.ms !== 5000 || raced.v !== "soft") probeMemoSet(memoKey, raced);
@@ -6766,7 +6768,9 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         })();
         sources = m.status === "live"
           ? await dropDeadEmbedUrls(probeSet, m.home, m.away, m.sport)
-          : identityFilter(sources, m.home, m.away, m.sport, true).slice(0, 6);
+          : identityFilter(sources, m.home, m.away, m.sport, true).slice(0, 6)
+              .map((s) => ({ ...s, proof: ["tvapp","footybite","hls","dash","bintv"].includes(s.kind) ? 1 : 3,
+                             native: ["tvapp","footybite","hls","dash","bintv"].includes(s.kind) }));
         sources = stripInternal(sources);
         delete m._rank; delete m._ids;
         delete m._nh;
