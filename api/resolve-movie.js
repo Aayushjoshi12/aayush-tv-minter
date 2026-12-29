@@ -406,65 +406,80 @@ const selfUrl = () =>
 // module doing AES.decrypt(f, t) / AES.encrypt(r, t) with a
 // 64-char hex constant just above it. process.env.NEXUS_KEY wins
 // when set, so the key can move to a Vercel env var later.
-const NX_KEY =
-  process.env.NEXUS_KEY ||
-  "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120";
 const NX_BASE = "https://nxsha.space";
-
-// EVP_BytesToKey (MD5, 1 iteration) — the CryptoJS passphrase KDF.
-function nxEvpKeyIv(salt) {
-  let key = Buffer.alloc(0), iv = Buffer.alloc(0), prev = Buffer.alloc(0);
-  while (key.length < 32 || iv.length < 16) {
-    const h = crypto.createHash("md5");
-    h.update(prev); h.update(Buffer.from(NX_KEY, "utf8")); h.update(salt);
-    prev = h.digest();
-    if (key.length < 32) key = Buffer.concat([key, prev]).subarray(0, 32);
-    else iv = Buffer.concat([iv, prev]).subarray(0, 16);
+// v8 scheme (30 Dec 2026): CryptoJS AES gone; player loads a WASM
+// XChaCha20-Poly1305 cipher, wire "v8."+base64url(nonce|ct|tag).
+// Fetch+cache their wasm (filename content-hashed; env override
+// NEXUS_WASM_URL on rotation), instantiate once, glue exports
+// k0 alloc / w3 free / u8 outLen / f6 encrypt / d1 decrypt,
+// import env.z4 random fill. Payload: no _req_ts/_req_salt,
+// tmdbId string. Verified live: nitro 6, castle 15 sources Dune 2.
+let nxCipherP = null;
+function nxCipher() {
+  if (!nxCipherP) {
+    nxCipherP = (async () => {
+      const url = process.env.NEXUS_WASM_URL ||
+        "https://nxsha.space/24cf4298479ae452.wasm";
+      const r = await fetchWithTimeout(url, { "User-Agent": UA }, 10000, null, 512 * 1024);
+      if (!r.ok) throw new Error("nx wasm " + r.status);
+      const buf = await r.arrayBuffer();
+      let memory;
+      const { instance } = await WebAssembly.instantiate(buf, {
+        env: { z4(a, c) {
+          const d = new Uint8Array(memory.buffer, a, c);
+          for (let i = 0; i < d.length; i += 65536)
+            crypto.getRandomValues(d.subarray(i, i + 65536));
+        } },
+      });
+      const ex = instance.exports;
+      memory = ex.memory;
+      const enc = new TextEncoder(), dec = new TextDecoder();
+      const call = (fn, str) => {
+        const d = enc.encode(str), g = ex.k0(d.length);
+        new Uint8Array(memory.buffer, g, d.length).set(d);
+        let h = 0, j = 0;
+        try {
+          h = fn(g, d.length); j = ex.u8();
+          if (!h || !j) return null;
+          return dec.decode(new Uint8Array(memory.buffer, h, j).slice());
+        } finally { ex.w3(g, d.length); if (h) ex.w3(h, j); }
+      };
+      return {
+        encrypt: (o) => call(ex.f6, JSON.stringify(o)),
+        decrypt: (str) => { const b = call(ex.d1, str); return b ? JSON.parse(b) : null; },
+      };
+    })().catch((e) => { nxCipherP = null; throw e; });
   }
-  return { key, iv };
+  return nxCipherP;
 }
-function nxEncrypt(obj) {
-  const payload = {
-    ...obj,
-    _req_ts: Date.now(),
-    _req_salt: Array.from({ length: 10 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[Math.floor(Math.random() * 36)]).join(""),
-  };
-  const salt = crypto.randomBytes(8);
-  const { key, iv } = nxEvpKeyIv(salt);
-  const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
-  const ct = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
-  return Buffer.concat([Buffer.from("Salted__"), salt, ct])
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+async function nxEncrypt(obj) {
+  const c = await nxCipher();
+  const q = c.encrypt(obj);
+  if (!q) throw new Error("nx encrypt failed");
+  return q;
 }
-function nxDecrypt(urlSafeB64) {
-  let s = String(urlSafeB64 || "").replace(/-/g, "+").replace(/_/g, "/");
-  s += "=".repeat((4 - (s.length % 4)) % 4);
-  const raw = Buffer.from(s, "base64");
-  if (raw.subarray(0, 8).toString() !== "Salted__") throw new Error("bad nx payload");
-  const salt = raw.subarray(8, 16), ct = raw.subarray(16);
-  const { key, iv } = nxEvpKeyIv(salt);
-  const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
-  return JSON.parse(Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8"));
+async function nxDecrypt(hash) {
+  const c = await nxCipher();
+  const d = c.decrypt(String(hash || ""));
+  if (!d) throw new Error("nx decrypt failed");
+  return d;
 }
 
 // Web providers worth asking, best first. nitro is the player's
 // default but returns 0 sources for some titles (Dhindora), so
 // the order is a preference, not a guarantee — every provider is
 // asked in parallel and the best answering source wins.
-const NX_PROVIDERS = ["nitro", "rive-citadel", "castle", "vixolity", "streamflix", "purstream", "awsind", "watchout", "ophim", "mahalala"];
+const NX_PROVIDERS = ["nitro", "castle", "streamflix", "purstream", "awsind", "watchout", "mahalala", "hdplay", "zoko"]; // roster 30 Dec 2026
 
 async function nxSources(provider, tmdbId, type, season, episode) {
   try {
     // imdb_id is accepted but ignored by the API (verified: an
     // empty or dummy imdb_id returns the same sources), so the
     // resolver never needs to resolve it.
-    const q = nxEncrypt({ ex_lang: true, provider, tmdbId, imdb_id: "", type, season, episode });
-    const r = await fetchWithTimeout(`${NX_BASE}/api/sources?q=${q}`, { "User-Agent": UA }, 8000);
+    const q = await nxEncrypt({ ex_lang: true, provider, tmdbId: String(tmdbId), imdb_id: "", type, season, episode });
+    const r = await fetchWithTimeout(`${NX_BASE}/api/sources?q=${encodeURIComponent(q)}`, { "User-Agent": UA, Referer: NX_BASE + "/embed/" + type + "/" + tmdbId }, 8000);
     if (!r.ok) return { sources: [], http: r.status, err: "http " + r.status };
-    const d = nxDecrypt((await r.json())._hash || "");
+    const d = await nxDecrypt((await r.json())._hash || "");
     const srcs = (d && d.sources) || [];
     return { sources: Array.isArray(srcs) ? srcs : [], http: r.status, err: "" };
   } catch (e) { return { sources: [], http: 0, err: String((e && e.message) || e).slice(0, 80) }; }

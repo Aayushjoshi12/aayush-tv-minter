@@ -55,8 +55,8 @@ from urllib.parse import urlparse, parse_qs, urljoin
 KEY = os.environ.get("NEXUS_KEY") or "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120"
 BASE = "https://nxsha.space"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-PROVIDERS = ["nitro", "rive-citadel", "castle", "vixolity", "streamflix",
-             "purstream", "awsind", "watchout", "ophim", "mahalala"]
+PROVIDERS = ["nitro", "castle", "streamflix", "purstream", "awsind",
+             "watchout", "mahalala", "hdplay", "zoko"]  # roster 30 Dec 2026
 
 
 def _openssl(args, data):
@@ -64,20 +64,28 @@ def _openssl(args, data):
     return p.stdout
 
 
+def _cipher(op, data):
+    """v8 WASM cipher via node helper (30 Dec 2026): nxsha replaced
+    CryptoJS AES with XChaCha20-Poly1305 WASM, wire "v8."+base64url.
+    Helper sits next to this file in repo and /opt/nexus on VM."""
+    import os as _os
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    helper = _os.path.join(here, "nexus-cipher.mjs")
+    node = _os.environ.get("NODE_BIN") or "node"
+    p = subprocess.run([node, helper],
+                       input=json.dumps({"op": op, "data": data}).encode(),
+                       capture_output=True, timeout=20)
+    if p.returncode != 0:
+        raise RuntimeError("nexus cipher helper failed")
+    return p.stdout.decode()
+
+
 def enc_q(payload):
-    payload = dict(payload)
-    payload["_req_ts"] = int(time.time() * 1000)
-    payload["_req_salt"] = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(10))
-    raw = json.dumps(payload, separators=(",", ":")).encode()
-    b64 = _openssl(["enc", "-aes-256-cbc", "-md", "md5", "-pass", f"pass:{KEY}", "-base64", "-A"], raw).decode().strip()
-    return b64.replace("+", "-").replace("/", "_").rstrip("=")
+    return _cipher("enc", payload)
 
 
 def dec_hash(h):
-    s = h.replace("-", "+").replace("_", "/")
-    s += "=" * (-len(s) % 4)
-    out = _openssl(["enc", "-d", "-aes-256-cbc", "-md", "md5", "-pass", f"pass:{KEY}", "-base64", "-A"], s.encode())
-    return json.loads(out.decode())
+    return json.loads(_cipher("dec", h))
 
 
 def _fetch(url, timeout=8, headers=None):
@@ -93,9 +101,11 @@ def _fetch(url, timeout=8, headers=None):
 
 def nx_sources(provider, tmdb, type_, season, episode):
     try:
-        q = enc_q({"ex_lang": True, "provider": provider, "tmdbId": tmdb,
+        q = enc_q({"ex_lang": True, "provider": provider, "tmdbId": str(tmdb),
                    "imdb_id": "", "type": type_, "season": season, "episode": episode})
-        status, _, body = _fetch(f"{BASE}/api/sources?q={q}", timeout=8)
+        from urllib.parse import quote as _q
+        status, _, body = _fetch(f"{BASE}/api/sources?q={_q(q)}", timeout=8,
+                                 headers={"Referer": f"{BASE}/embed/{type_}/{tmdb}"})
         if status != 200:
             return []
         d = dec_hash(json.loads(body.decode())["_hash"])
@@ -238,6 +248,38 @@ class Handler(BaseHTTPRequestHandler):
                 season, episode = 1, 1
             if not tmdb.isdigit():
                 return self._send(400, json.dumps({"error": "Bad TMDB id"}), "application/json")
+            if (qs.get("list") or [""])[0] == "1":
+                # Quality-menu list (frontend nxAttachRaceMenu):
+                # every probed-working copy, one per quality tier.
+                try:
+                    with ThreadPoolExecutor(max_workers=10) as ex:
+                        results = list(ex.map(lambda p: nx_sources(p, int(tmdb), type_, season, episode), PROVIDERS))
+                    cands = candidates(results)[:12]
+                    with ThreadPoolExecutor(max_workers=6) as ex:
+                        probed = list(ex.map(lambda c: (c, probe(c)), cands))
+                    out, seen = [], set()
+                    for c, r in probed:
+                        if not r:
+                            continue
+                        q = _quality(c)
+                        if c["kind"] == "m3u8" and isinstance(r, str):
+                            hs = [int(x) for x in re.findall(r"RESOLUTION=\d+x(\d+)", r)]
+                            if hs:
+                                q = max(hs)
+                        if q in seen:
+                            continue
+                        seen.add(q)
+                        entry = {"quality": q, "kind": c["kind"],
+                                 "provider": c["provider"], "label": c["label"]}
+                        if c["kind"] == "mp4":
+                            entry["url"] = c["url"]
+                        else:
+                            entry["manifest"] = rewrite_manifest(r, c["url"])
+                        out.append(entry)
+                    out.sort(key=lambda e: -e["quality"])
+                    return self._send(200, json.dumps({"sources": out}), "application/json")
+                except Exception:
+                    return self._send(200, json.dumps({"sources": []}), "application/json")
             try:
                 res = resolve(int(tmdb), type_, season, episode)
             except Exception:
