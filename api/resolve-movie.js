@@ -1484,44 +1484,59 @@ const normWords = (s) =>
     .split(" ")
     .filter(Boolean);
 
+// Exact title identity for download slugs. A slug only belongs
+// to a title when its parsed BASE title is exactly that title
+// (season suffix aside) — a prefix lookalike is a different
+// work: "Harry Potter" (2026 series) must never adopt the
+// "Harry Potter 20th Anniversary Return to Hogwarts" (2022
+// special) slug, which sent S01E01/E02 taps to that special's
+// dead download page instead of the episode file. Wrong files
+// are worse than no files: every slug adoption below fails
+// closed on this check. A movie slug's year is part of its
+// identity too (remakes); a series slug's year is only its
+// season year, so it is not held against the show year.
+function baseTitleWords(title) {
+  const w = normWords(String(title || "").split("—")[0]);
+  while (w.length > 1) {
+    const last = w[w.length - 1];
+    const prev = w[w.length - 2];
+    if (/^s\d{1,2}$/.test(last)) { w.pop(); continue; }
+    if (prev === "season" && /^\d{1,2}$/.test(last)) { w.pop(); w.pop(); continue; }
+    if (last === "season") { w.pop(); continue; }
+    break;
+  }
+  return w;
+}
+function slugMatchesTitle(title, year, slug) {
+  if (!slug) return false;
+  const words = baseTitleWords(title);
+  if (!words.length) return false;
+  const parsed = slugToMovie(slug);
+  const tw = baseTitleWords(parsed.title);
+  if (tw.length !== words.length || !tw.every((w, i) => w === words[i])) {
+    return false;
+  }
+  if (year && parsed.year && String(year) !== parsed.year &&
+      !slugLooksSeries(slug)) return false;
+  return true;
+}
+
 async function findModlistEntry(title, year, siteCode) {
-  // Best-matching index entry for a title (+ optional year and
-  // site). Returns {s, site, p} or null.
+  // Exact-title index entry for a title (+ optional year and
+  // site). Returns {s, site, p} or null. Prefix lookalikes are
+  // rejected outright (see slugMatchesTitle): "From" the series
+  // vs "From Black" the movie, "Harry Potter" the series vs the
+  // 20th Anniversary special.
   const entries = await loadMoviesModIndex();
-  const words = normWords(title);
+  const words = baseTitleWords(title);
   if (!words.length || !entries.length) return null;
   let best = null;
   for (const e of entries) {
     if (siteCode && e.site !== siteCode) continue;
     const s = String(e.s).toLowerCase();
     if (year && !s.includes(String(year))) continue;
-    if (!words.every((w) => s.includes(w))) continue;
-    // Score: an entry whose parsed TITLE is exactly the query
-    // beats one that merely starts with it — "From" the series
-    // vs "From Black" the movie: the old shortest-slug rule
-    // picked the movie (fewer slug segments) and the series
-    // lookup then found no episode links. Then words in order,
-    // then a tighter (shorter) slug.
-    const parsed = slugToMovie(e.s);
-    const titleWords = normWords(String(parsed.title).split("—")[0]);
-    const exact =
-      titleWords.length === words.length &&
-      titleWords.every((w, i) => w === words[i]);
-    const prefix =
-      !exact &&
-      titleWords.length > words.length &&
-      words.every((w, i) => w === titleWords[i]);
-    let idx = -1;
-    let inOrder = 0;
-    for (const w of words) {
-      const i = s.indexOf(w, idx + 1);
-      if (i > idx) {
-        inOrder++;
-        idx = i;
-      }
-    }
-    const score =
-      (exact ? 10000 : prefix ? 1000 : 0) + inOrder * 100 - s.split("-").length;
+    if (!slugMatchesTitle(title, year, e.s)) continue;
+    const score = -s.split("-").length;
     if (!best || score > best.score) best = { entry: e, score };
   }
   return best ? best.entry : null;
@@ -1577,19 +1592,17 @@ async function sitesForTitle(title, year, preferSite, preferSlug) {
     seen.add(k);
     out.push({ site, slug });
   };
-  push(preferSite, preferSlug);
+  // The caller-supplied slug is adopted ONLY when it is exactly
+  // this title — a stale/wrong slug (the 20th Anniversary
+  // special carried onto the Harry Potter series) is dropped,
+  // never tried first and never attached to hub episode taps.
+  if (slugMatchesTitle(title, year, preferSlug)) push(preferSite, preferSlug);
   const entries = await loadMoviesModIndex().catch(() => []);
-  const words = normWords(String(title || "").split("—")[0]);
+  const words = baseTitleWords(title);
   if (!words.length) return out;
   for (const e of entries) {
     if (year && !String(e.s).includes(String(year))) continue;
-    const s = String(e.s).toLowerCase();
-    if (!words.every((w) => s.includes(w))) continue;
-    // Same base title (parsed), not just the same words anywhere.
-    const parsed = slugToMovie(e.s);
-    const tw = normWords(String(parsed.title).split("—")[0]);
-    if (tw.length !== words.length) continue;
-    if (!tw.every((w, i) => w === words[i])) continue;
+    if (!slugMatchesTitle(title, year, e.s)) continue;
     push(e.site, e.s);
   }
   return out.slice(0, 3);
@@ -1731,7 +1744,22 @@ function slugToMovie(slug) {
   // belong in the season suffix, not the title. So
   // "dark-s01-s03-2017-..." is just "Dark", not
   // "Dark S01 S03 2017".
-  const words = parts.slice(0, end).filter((w) => !/^s\d{1,2}$/i.test(w) && w.toLowerCase() !== "season");
+  const rawWords = parts.slice(0, end);
+  const words = rawWords.filter((w, i) => {
+    const lw = w.toLowerCase();
+    if (/^s\d{1,2}$/i.test(w) || lw === "season") return false;
+    // The season NUMBER is not a title word either:
+    // "harry-potter-season-1-2026-..." is "Harry Potter", not
+    // "Harry Potter 1" (the stray number broke exact matching
+    // and let prefix lookalikes win). Same for a range's second
+    // number ("season-1-3").
+    if (/^\d{1,2}$/.test(w) && i > 0 &&
+        rawWords[i - 1].toLowerCase() === "season") return false;
+    if (/^\d{1,2}$/.test(w) && i > 1 &&
+        /^\d{1,2}$/.test(rawWords[i - 1]) &&
+        rawWords[i - 2].toLowerCase() === "season") return false;
+    return true;
+  });
   if (!words.length) return { title: "", year };
   let title = words
     .map((w, i) =>
@@ -1948,7 +1976,8 @@ async function moviesModArchives(title, year, siteCode, slug) {
   // 1. Find the movie page.
   let pageUrl = null;
   const site = MODLIST_SITES[siteCode] || null;
-  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
+  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug) &&
+      slugMatchesTitle(title, year, slug)) {
     pageUrl = `${site.base}/download-${slug}/`;
   } else {
     const entry = await findModlistEntry(title, year, siteCode || "");
@@ -2761,6 +2790,9 @@ const greenDlUrl = (greens, mod, extra) =>
   (extra && Number.isInteger(extra.own) && extra.own > 0
     ? "&own=" + extra.own : "");
 async function hubDownload(title, year, mod) {
+  // Only an exact-title slug may ride on the tap URL; a wrong
+  // slug hijacks the tap to that title's page (see above).
+  if (mod && !slugMatchesTitle(title, year, mod.slug)) mod = null;
   const got = await hubBlocks(title, year);
   if (!got) return [];
   const movieBlocks = got.blocks.filter((x) => x.ep === null);
@@ -2785,6 +2817,7 @@ async function hubDownload(title, year, mod) {
 // exist on the page; the old fallback collapsed them into one
 // season-0 pack list, so "Show single episodes" was empty).
 async function hubSeries(title, year, mod) {
+  if (mod && !slugMatchesTitle(title, year, mod.slug)) mod = null;
   const got = await hubBlocks(title, year);
   if (!got) return null;
   const seasons = new Map();
@@ -2975,7 +3008,8 @@ function extractBlogLinks(pageHtml) {
 // Find a series page URL (same lookup as moviesModArchives).
 async function findSeriesPage(title, year, siteCode, slug) {
   const site = MODLIST_SITES[siteCode] || null;
-  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug)) {
+  if (siteCode && slug && site && /^[a-z0-9][a-z0-9-]*$/i.test(slug) &&
+      slugMatchesTitle(title, year, slug)) {
     return `${site.base}/download-${slug}/`;
   }
   const entry = await findModlistEntry(title, year, siteCode || "");
@@ -4330,7 +4364,7 @@ export default async function handler(req, res) {
       // other network sites (see sitesForTitle) — one site being
       // down or serving the wrong page must not kill the download.
       const candidates = await sitesForTitle(title, year, siteCode, slug);
-      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      const tries = candidates.length ? candidates : [{ site: "", slug: "" }];
       let info = null;
       for (const c of tries) {
         info = await seriesInfo(title, year, c.site, c.slug).catch(() => null);
@@ -4373,7 +4407,7 @@ export default async function handler(req, res) {
       const siteCode = String(q.site || "").trim();
       const slug = String(q.slug || "").trim();
       const candidates = await sitesForTitle(title, year, siteCode, slug);
-      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      const tries = candidates.length ? candidates : [{ site: "", slug: "" }];
       let got = null;
       for (const c of tries) {
         got = await seasonEpisodes(title, year, c.site, c.slug, seasonNum).catch(
@@ -4481,29 +4515,52 @@ export default async function handler(req, res) {
       // from the user's own connection, while the modlist
       // page loads fine in a real browser. No slug carried
       // (old cached links / unknown title) -> direct logic.
-      const mod = parseModParam(q.mod);
+      let mod = parseModParam(q.mod);
+      const tapSeason = parseInt(q.sn, 10) || 0;
+      const tapEp = parseInt(q.ep, 10) || 0;
+      // An episode/season tap carrying a MOVIE slug (year, no
+      // season marker) is a wrong identity — the Harry Potter
+      // S01E01 tap carried the 20th Anniversary special's slug
+      // and dead-ended on its download page. Drop the slug and
+      // resolve the episode's own green links to the direct
+      // (signed R2) file instead.
+      if (mod && (tapSeason > 0 || tapEp > 0) && !slugLooksSeries(mod.slug)) {
+        mod = null;
+      }
       const modPage = mod ? modlistPageUrl(mod.site, mod.slug) : "";
+      let modFallbackPage = "";
       if (modPage) {
         // Direct download page first (archive index -> DriveSeed
         // file page, like weeks ago); modlist page is fallback.
         let directPage = await archiveDirectFilePage(
           mod,
           String(q.qual || "").trim(),
-          parseInt(q.sn, 10) || 0,
-          parseInt(q.ep, 10) || 0
+          tapSeason,
+          tapEp
         ).catch(() => "");
         if ((!directPage || directPage.startsWith(NAUKRI_BASE)) &&
             String(q.via || "") !== "archive-fallback") {
           const viaFallback = await archiveDirectViaFallback(
             mod,
             String(q.qual || "").trim(),
-            parseInt(q.sn, 10) || 0,
-            parseInt(q.ep, 10) || 0
+            tapSeason,
+            tapEp
           ).catch(() => "");
           if (viaFallback) directPage = viaFallback;
         }
-        res.setHeader("Location", directPage || modPage);
-        return res.status(302).end();
+        if (directPage && !directPage.startsWith(NAUKRI_BASE)) {
+          res.setHeader("Location", directPage);
+          return res.status(302).end();
+        }
+        // Archive miss (or only a browser sid): the tap's own
+        // green links still resolve to a direct file below —
+        // never dead-end on the modlist page while they exist.
+        // The modlist/sid page stays as the last resort.
+        modFallbackPage = directPage || modPage;
+        if (!q.green && !q.file) {
+          res.setHeader("Location", modFallbackPage);
+          return res.status(302).end();
+        }
       }
       const deadline = Date.now() + 12000;
       let filePages = [];
@@ -4513,6 +4570,10 @@ export default async function handler(req, res) {
           .map((g) => parsePublicUrl(g.trim(), true))
           .filter((g) => g && /^greenmotors\./i.test(g.hostname));
         if (!greens.length) {
+          if (modFallbackPage) {
+            res.setHeader("Location", modFallbackPage);
+            return res.status(302).end();
+          }
           return res.status(400).json({ error: "Bad download link" });
         }
         const own = parseInt(q.own, 10) || 0;
@@ -4523,6 +4584,10 @@ export default async function handler(req, res) {
       } else {
         const f = parsePublicUrl(String(q.file), true);
         if (!f || !/^(hubcloud|hubdrive)\./i.test(f.hostname)) {
+          if (modFallbackPage) {
+            res.setHeader("Location", modFallbackPage);
+            return res.status(302).end();
+          }
           return res.status(400).json({ error: "Bad download link" });
         }
         filePages = [f.href];
@@ -4539,6 +4604,10 @@ export default async function handler(req, res) {
       const direct = filePages.length
         ? await directDownload(filePages, deadline).catch(() => null) : null;
       if (!direct) {
+        if (modFallbackPage) {
+          res.setHeader("Location", modFallbackPage);
+          return res.status(302).end();
+        }
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.status(502).send(
           "<!doctype html><title>Download unavailable</title>" +
@@ -4575,7 +4644,7 @@ export default async function handler(req, res) {
       const siteCode = String(q.site || "").trim();
       const slug = String(q.slug || "").trim();
       const candidates = await sitesForTitle(title, year, siteCode, slug);
-      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      const tries = candidates.length ? candidates : [{ site: "", slug: "" }];
       let qualities = [];
       for (const c of tries) {
         qualities = await moviesModAllQualities(title, year, c.site, c.slug).catch(
@@ -4613,7 +4682,7 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: "Title too short" });
       }
       const candidates = await sitesForTitle(title, year, siteCode, slug);
-      const tries = candidates.length ? candidates : [{ site: siteCode, slug }];
+      const tries = candidates.length ? candidates : [{ site: "", slug: "" }];
       let dl = null;
       for (const c of tries) {
         dl = await moviesModDownload(title, year, quality, c.site, c.slug).catch(
