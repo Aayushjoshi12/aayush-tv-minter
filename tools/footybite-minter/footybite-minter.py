@@ -80,7 +80,7 @@ def _client():
 def _mint_headers(match_id):
     return {
         "User-Agent": CHROME_UA,
-        "Referer": BASE + "/live-football/" + str(match_id),
+        "Referer": BASE + "/match/" + str(match_id),  # was /live-football/; site moved match pages 30 Dec 2026
         "Accept": "application/x-tss-framed, application/x-ndjson, application/json",
         "x-tsr-serverfn": "true",
         "sec-ch-ua": SEC_CH_UA,
@@ -95,7 +95,7 @@ def _seg_headers(match_id):
     # No Cookie, no Accept, no Origin.
     return {
         "User-Agent": CHROME_UA,
-        "Referer": BASE + "/live-football/" + str(match_id),
+        "Referer": BASE + "/match/" + str(match_id),  # was /live-football/; site moved match pages 30 Dec 2026
         "sec-ch-ua": SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
@@ -296,7 +296,7 @@ async def health():
 async def _fetch_matches():
     """The homepage lists the live/upcoming matches (ids + team names).
     The page is a TanStack Start shell, so parse tolerantly: anchor
-    links to /live-football/<id> carry the team names in their text."""
+    links to /match/<id> (was /live-football/<id> until 30 Dec 2026) carry the team names in their text."""
     async with _client() as client:
         r = await client.get(
             BASE + "/", headers={"User-Agent": CHROME_UA}, timeout=15)
@@ -306,15 +306,16 @@ async def _fetch_matches():
     out = []
     seen = set()
     for m in re.finditer(
-            r'href="/live-football/(\d+)"[^>]*>(.*?)</a>', html, re.S):
+            r'href="/(?:match|live-football)/(\d+)"[^>]*>(.*?)</a>', html, re.S):
         mid = m.group(1)
         if mid in seen:
             continue
         seen.add(mid)
         text = re.sub(r"<[^>]+>", " ", m.group(2))
         text = re.sub(r"\s+", " ", text).strip()
+        text = re.sub(r"^v\s+", "", text)
         home = away = None
-        for sep in (" vs ", " - ", " v "):
+        for sep in (" versus ", " vs ", " - ", " v "):
             if sep in text:
                 home, away = (p.strip() for p in text.split(sep, 1))
                 break
@@ -323,7 +324,7 @@ async def _fetch_matches():
             title = home + " vs " + away
         out.append({"id": mid, "title": title, "home": home, "away": away})
     # Fallback: ids with no readable anchor text still count as matches.
-    for m in re.finditer(r'/live-football/(\d+)', html):
+    for m in re.finditer(r'/(?:match|live-football)/(\d+)', html):
         mid = m.group(1)
         if mid not in seen:
             seen.add(mid)
