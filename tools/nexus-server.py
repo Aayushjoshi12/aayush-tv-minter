@@ -204,7 +204,22 @@ def rewrite_manifest(text, target, base=None):
     return "\n".join(lines)
 
 
+_CACHE = {}
+_CACHE_TTL = 240  # signed URLs live minutes; prefetch->tap reuse
+
+
 def resolve(tmdb, type_, season, episode, base=None):
+    key = (tmdb, type_, season, episode, base)
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < _CACHE_TTL:
+        return hit[1]
+    res = _resolve_uncached(tmdb, type_, season, episode, base)
+    if "noSource" not in res:
+        _CACHE[key] = (time.time(), res)
+    return res
+
+
+def _resolve_uncached(tmdb, type_, season, episode, base=None):
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda p: nx_sources(p, tmdb, type_, season, episode), PROVIDERS))
     cands = candidates(results)
