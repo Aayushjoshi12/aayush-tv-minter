@@ -200,6 +200,28 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
+  if (req.query.vswrap) {
+    let target = "";
+    try {
+      const t = new URL(String(req.query.vswrap));
+      if (t.protocol==="https:" && !t.username && !t.password && !t.port &&
+          (((t.hostname==="vidsrc.me"||t.hostname==="vidsrc.sh") && /^\/embed\/(movie|tv)\//.test(t.pathname)) ||
+           (t.hostname==="goodstream.cc" && t.pathname.startsWith("/embed/")) ||
+           (t.hostname==="holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play")==="1"))) target = t.href;
+    } catch {}
+    if (!target) return res.status(400).json({ error: "bad vswrap param" });
+    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe src=\"" + esc + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+      + "<script>var s=document.getElementById('s'),n=0,rearmed=false;"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();n++;if(n>=3){s.style.display='none';}});"
+      + "window.addEventListener('blur',function(){if(rearmed||n<3)return;rearmed=true;setTimeout(function(){n=2;s.style.display='block';},1200);});"
+      + "</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send(html);
+  }
   // Native mint: matchora embed page carries a pass (var PP); its
   // /api/play/<id>?pp= returns a signed HLS URL (ready=false +
   // reason=capacity when the channel is busy/not started). Mint
