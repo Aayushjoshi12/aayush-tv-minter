@@ -2164,7 +2164,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // except dami/huri whose event-row identity already passed.
   // Prefer a different kind/quality first so the fallback is
   // not a near-duplicate of the black server.
-  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||(x.s.kind==='offside'&&!x.s._sharedRef)||(x.s.kind==='falcon'&&!x.s._sharedRef)||x.s.kind==='tap4'||x.s.kind==='fx1'||x.s.kind==='fx2'||(x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away))||
+  const soft=scored.filter((x)=>x.v==='soft'&&identityOk(x.s,home,away,sport)&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||(x.s.kind==='offside'&&!x.s._sharedRef)||(x.s.kind==='falcon'&&!x.s._sharedRef)||x.s.kind==='tap4'||x.s.kind==='fx1'||x.s.kind==='fx2'||(x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away))||
     (x.s.kind==='cdnlivetv'&&x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away)))).sort(byRank);
   if (good.length) {
     const out=good.slice(0,6);
@@ -6653,6 +6653,8 @@ function dedupeSources(list) {
     }
     const copy = { ...s };
     seen.set(k, copy);
+    if (copy.iframe && /^https?:\/\//i.test(String(copy.iframe)))
+      seen.set("embed|" + String(copy.iframe).split("#")[0], copy);
     out.push(copy);
   }
   return out;
@@ -6923,7 +6925,7 @@ function coreWords(name) {
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/)
     .filter((w) => w && !CLUB_TOKENS.has(w))
-    .map((w) => CORE_ALIASES[w] || w);
+    .flatMap((w) => ({la:['los','angeles'],ny:['new','york'],gs:['golden','state'],okc:['oklahoma','city'],sf:['san','francisco'],no:['new','orleans'],sa:['san','antonio']}[w] || [CORE_ALIASES[w] || w]));
   const out = words.length ? words : [];
   if (_coreCache.size > 5000) _coreCache.clear();
   _coreCache.set(key, out);
