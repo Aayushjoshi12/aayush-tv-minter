@@ -254,9 +254,15 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with ThreadPoolExecutor(max_workers=10) as ex:
                         results = list(ex.map(lambda p: nx_sources(p, int(tmdb), type_, season, episode), PROVIDERS))
-                    cands = candidates(results)[:12]
+                    # Probe only m3u8 (manifest text needed); mp4
+                    # entries pass through — probing 12 candidates
+                    # from VM egress timed out / all failed while
+                    # resolve winner played (30 Dec 2026).
+                    cands = candidates(results)[:24]
                     with ThreadPoolExecutor(max_workers=6) as ex:
-                        probed = list(ex.map(lambda c: (c, probe(c)), cands))
+                        probed = list(ex.map(
+                            lambda c: (c, probe(c) if c["kind"] == "m3u8" else True),
+                            cands))
                     out, seen = [], set()
                     for c, r in probed:
                         if not r:
