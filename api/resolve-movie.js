@@ -4431,7 +4431,7 @@ export default async function handler(req, res) {
 
     // --- One episode: resolve a single archive to its file ---
     // ?ep=<archiveId>&blog=<host>&page=<series page url>
-    if (q.ep) {
+    if (q.ep && !q.green && !q.file) { // green taps carry ep=<episode no>
       const archiveId = String(q.ep).trim();
       const blogBase = String(q.blog || "").trim();
       // page is only echoed back as pageUrl; keep it only when it
