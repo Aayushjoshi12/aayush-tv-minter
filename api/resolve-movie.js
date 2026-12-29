@@ -4300,11 +4300,15 @@ export default async function handler(req, res) {
         2 * 1024 * 1024
       );
       if (!page.ok) {
+        if (q.debug) return res.status(200).json({ debug: "page", status: page.status });
         return res.status(200).json({ noSource: true });
       }
       const html = await page.text();
       const m = /var embedMeta = (\{[\s\S]*?\});/.exec(html);
-      if (!m) return res.status(200).json({ noSource: true });
+      if (!m) {
+        if (q.debug) return res.status(200).json({ debug: "meta", htmlLen: html.length, head: html.slice(0, 80) });
+        return res.status(200).json({ noSource: true });
+      }
       let meta;
       try {
         meta = JSON.parse(m[1]);
@@ -4329,6 +4333,7 @@ export default async function handler(req, res) {
       // Falls through to Titan/Orion when BigBang has no copy or
       // its codec needs HEVC the browser lacks.
       const bbUrl = typeof meta.bigbangUrl === "string" ? meta.bigbangUrl : "";
+      if (q.debug) return res.status(200).json({ debug: "meta-ok", keys: Object.keys(meta), codec: meta.bigbangCodec || null, hasBb: !!bbUrl, bbHost: bbUrl ? new URL(bbUrl).hostname : null });
       const bbOk = bbUrl && (hevc || meta.bigbangCodec === "h264") &&
         /^https:\/\/[a-z0-9.-]+\.darkbright6\.top\/.+\.m3u8/.test(bbUrl);
       if (bbOk) {
