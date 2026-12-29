@@ -2309,7 +2309,13 @@ function errorBody(bytes) {
   return !t || t[0] === "{" || t[0] === "[" || t[0] === "<" ||
     /download quota|quota.*exceeded|forbidden|"error"\s*:/i.test(head);
 }
-async function probeDirect(url, need) {
+const directCooldown = new Map();
+function directKey(url){try{const u=new URL(url);return u.hostname.toLowerCase()+u.pathname;}catch{return String(url);}}
+function directCooled(url){const k=directKey(url),until=directCooldown.get(k)||0;if(until>Date.now())return true;if(until)directCooldown.delete(k);return false;}
+function coolDirect(url,retryAfterSec){const wait=Math.min(300,Math.max(60,parseInt(retryAfterSec,10)||120));if(directCooldown.size>5000)directCooldown.clear();directCooldown.set(directKey(url),Date.now()+wait*1000);}
+const directHost=(url)=>{try{return new URL(url).hostname.toLowerCase();}catch{return "";}};
+const isR2Dev=(url)=>/\.r2\.dev$/.test(directHost(url));
+async function probeDirectInfo(url, need, timeoutMs) {
   // Verify LIVE before redirect. Workers load-balance Drive
   // accounts per request, so one 206 can flip to quota-403 on
   // the very next hit (measured). Require consecutive
@@ -2320,13 +2326,14 @@ async function probeDirect(url, need) {
   // content-type, and a non-error body. 401/403/429, html, json
   // and text are always rejected.
   const u = parsePublicUrl(url, true);
-  if (!u) return false;
+  if (!u) return { ok: false, status: 0 };
   const ranges = ["bytes=0-1023", "bytes=1048576-1049599", "bytes=0-1023"];
   const probeOnce = async (range) => {
     try {
       const r = await fetchGuarded(encodeURI(u.href),
         { headers: { "User-Agent": UA, Range: range, Accept: "*/*" } },
-        8000, 8192);
+        timeoutMs || 8000, 8192);
+      const retryAfter = r.headers.get("retry-after");
       const ct = String(r.headers.get("content-type") || "");
       const cl = parseInt(r.headers.get("content-length") || "0", 10);
       const total = parseInt(
@@ -2335,26 +2342,28 @@ async function probeDirect(url, need) {
       const sized = r.status === 206
         ? (!total || total > 10 * 1024 * 1024)
         : (r.status === 200 && cl > 10 * 1024 * 1024);
-      if (!binary || !sized) { await r.cancel().catch(() => {}); return false; }
+      if (!binary || !sized) { await r.cancel().catch(() => {}); return { ok: false, status: r.status, retryAfter }; }
       try {
         const bytes = new Uint8Array(await r.arrayBuffer());
-        return bytes.length > 0 && !errorBody(bytes);
+        return { ok: bytes.length > 0 && !errorBody(bytes), status: r.status, retryAfter };
       } catch (e) {
         // Range-ignoring host streaming the whole huge file:
         // headers already proved binary + huge; a quota JSON
         // body is ~295 bytes and never trips the size cap.
-        return /too large/i.test(String((e && e.message) || e)) &&
-          (cl > 10 * 1024 * 1024 || total > 10 * 1024 * 1024);
+        return { ok: /too large/i.test(String((e && e.message) || e)) &&
+          (cl > 10 * 1024 * 1024 || total > 10 * 1024 * 1024), status: r.status, retryAfter };
       }
-    } catch { return false; }
+    } catch { return { ok: false, status: 0 }; }
   };
   // Sequential, not parallel: each hit re-rolls the Drive
   // account, so back-to-back passes are the stability proof.
   for (const range of ranges.slice(0, Math.min(3, Math.max(1, need || 3)))) {
-    if (!(await probeOnce(range))) return false;
+    const r = await probeOnce(range);
+    if (!r.ok) { if (r.status === 429) coolDirect(url, r.retryAfter); return r; }
   }
-  return true;
+  return { ok: true, status: 206 };
 }
+async function probeDirect(url, need) { return (await probeDirectInfo(url, need)).ok; }
 function directCandidate(href) {
   const u = parsePublicUrl(href, true);
   if (!u) return null;
@@ -2384,8 +2393,12 @@ function directCandidates(html) {
     const cand = directCandidate(href);
     if (cand && !out.includes(cand)) out.push(cand);
   }
-  const rank = (c) => /pixeldrain\./i.test(c) ? 0
-    : /workers\.dev/i.test(c) ? 2 : 1;
+  const rank = (c) => { const h = directHost(c);
+    if (/pixeldrain\./.test(h)) return 0;
+    if (/\.r2\.cloudflarestorage\.com$/.test(h)) return 1;
+    if (/workers\.dev$/.test(h)) return 3;
+    if (/\.r2\.dev$/.test(h)) return 4;
+    return 2; };
   return out.sort((a, b) => rank(a) - rank(b));
 }
 // First non-null wins immediately — a round must not wait for
@@ -2413,8 +2426,8 @@ async function hubDirect(filePage, deadline, need) {
       const hit0 = await firstHit(Array.from({ length: 8 }, async () => {
         try {
           const cands = await hubCandidate(u.href).catch(() => []);
-          for (const cand of cands)
-            if (await probeDirect(cand, need)) return cand;
+          for (const cand of cands) { if (directCooled(cand)) continue;
+            if (await probeDirect(cand, need)) return cand; }
         } catch {}
         return null;
       }), until);
@@ -2437,8 +2450,8 @@ async function hubDirect(filePage, deadline, need) {
       { "User-Agent": UA, Referer: u.href }, 15000);
     if (!gr.ok) return null;
     const cands = directCandidates(await gr.text());
-    for (const cand of cands)
-      if (await probeDirect(cand, need)) return cand;
+    for (const cand of cands) { if (directCooled(cand)) continue;
+      if (await probeDirect(cand, need)) return cand; }
     return null;
   };
   while (Date.now() < until) {
@@ -2561,80 +2574,33 @@ async function directDownload(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
   if (!pages.length) return null;
   const probedDead = new Set();
-  // Cap batches: generation is fast (~0.5s) and hammering
-  // the generate endpoints for the full deadline gets
-  // rate-limited, leaving the fresh fallback empty
-  // (measured 19 Dec: 12s of batches -> 502, while a
-  // single batch generates fine).
+  let flaky = null;
   for (let batch = 0; batch < 3 && Date.now() < deadline; batch++) {
     const batchUntil = Math.min(deadline, Date.now() + 6000);
     const cands = (await hubCandidates(pages, 16, batchUntil)
-      .catch(() => [])).filter((c) => !probedDead.has(c));
-    if (cands.length) {
-      // Score every candidate: two parallel Range probes.
-      // Quota flips per hit (~50% live measured), so a
-      // 2/2 candidate is likelier to serve the user's
-      // navigation than a 1/2 one; 0/2 is known-dead and
-      // is NEVER redirected to. Tie-break by candidate
-      // order (tapped quality / page diversity first,
-      // non-worker hosts already ranked ahead in
-      // directCandidates).
-      const scores = await Promise.all(cands.map(async (c) => {
-        const hits = await Promise.all([
-          probeDirect(c, 1).catch(() => false),
-          probeDirect(c, 1).catch(() => false),
-        ]);
-        return hits.filter(Boolean).length;
-      }));
-      let best = null, bestScore = 0;
-      cands.forEach((c, i) => {
-        if (scores[i] === 0) probedDead.add(c);
-        if (scores[i] > bestScore) { best = c; bestScore = scores[i]; }
-      });
-      if (best && bestScore === 2) return best;
-      if (best && Date.now() + 2500 >= deadline) return best;
-      // Only flaky 1/2 candidates: one more fresh batch
-      // may mint a stable one; keep the best as fallback
-      // for this round only if time runs out.
-      if (best) {
-        const retryUntil = Math.min(deadline, Date.now() + 4000);
-        const more = (await hubCandidates(pages, 16, retryUntil)
-          .catch(() => [])).filter((c) => !probedDead.has(c) && c !== best);
-        for (const c of more) {
-          if (Date.now() >= deadline) break;
-          if (await probeDirect(c, 1).catch(() => false) &&
-              await probeDirect(c, 1).catch(() => false)) return c;
-          probedDead.add(c);
-        }
-        return best;
+      .catch(() => [])).filter((c) => !probedDead.has(directKey(c)) && !directCooled(c));
+    let r2devFallback = null;
+    const seen = new Set();
+    for (const c of cands) {
+      if (Date.now() >= deadline) break;
+      const k = directKey(c);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const r = await probeDirectInfo(c, 1, 4000).catch(() => ({ ok: false, status: 0 }));
+      if (!r.ok) { probedDead.add(k); continue; }
+      if (isR2Dev(c)) { r2devFallback = r2devFallback || c; continue; }
+      if (/workers\.dev$/i.test(directHost(c))) {
+        const r2 = await probeDirectInfo(c, 1, 4000).catch(() => ({ ok: false, status: 0 }));
+        if (!r2.ok) { probedDead.add(k); if (r2.status !== 429) flaky = flaky || c; continue; }
       }
+      return c;
     }
+    if (r2devFallback) return r2devFallback;
+    for (const p of pages) genLinkCache.delete(p);
     if (Date.now() < deadline)
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, 1200 * (batch + 1)));
   }
-  // Every probed candidate was quota-dead from Vercel's
-  // egress. Mint one fresh diverse batch; prefer a
-  // candidate never probed, else see below.
-  const fresh = await hubCandidates(pages, 16, Date.now() + 4000)
-    .catch(() => []);
-  const unprobed = fresh.filter((c) => !probedDead.has(c));
-  // Candidates are deterministic per file page, so a
-  // "fresh" batch often returns the exact URLs just
-  // probed dead FROM VERCEL'S EGRESS. Quota is
-  // IP-dependent (measured 19 Dec: same candidate 0/3
-  // from Vercel, ~50% live from another IP), so a
-  // probed-dead-from-here candidate is not known-dead
-  // for the user's residential connection. Returning
-  // null guarantees the error page; a random diverse
-  // candidate gives the user's own hit a fresh roll,
-  // and a retry tap re-rolls across files. Verified-live
-  // candidates above are always preferred — this is
-  // strictly the last resort.
-  const pool0 = unprobed.length ? unprobed : fresh;
-  if (!pool0.length) return null;
-  const nonWorker = pool0.filter((c) => !/workers\.dev/i.test(c));
-  const pool = nonWorker.length ? nonWorker : pool0;
-  return pool[Math.floor(Math.random() * pool.length)];
+  return flaky;
 }
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
@@ -2667,7 +2633,9 @@ async function hubDirectRace(filePages, deadline, greens) {
   const cacheKey = (greens && greens[0]) || filePages[0] || "";
   const cached = directCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000 &&
+      !directCooled(cached.url) &&
       await probeDirect(cached.url, 1)) return cached.url;
+  if (cached) directCache.delete(cacheKey);
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 6);
   if (!pages.length) return null;
   const race = async (group, until, need) => {
@@ -2789,7 +2757,9 @@ const greenDlUrl = (greens, mod, extra) =>
   (extra && Number.isInteger(extra.sn) && extra.sn > 0
     ? "&sn=" + extra.sn : "") +
   (extra && Number.isInteger(extra.ep) && extra.ep > 0
-    ? "&ep=" + extra.ep : "");
+    ? "&ep=" + extra.ep : "") +
+  (extra && Number.isInteger(extra.own) && extra.own > 0
+    ? "&own=" + extra.own : "");
 async function hubDownload(title, year, mod) {
   const got = await hubBlocks(title, year);
   if (!got) return [];
@@ -2808,7 +2778,7 @@ async function hubDownload(title, year, mod) {
         ...sameQ.flatMap((x) => x.greens || [x.green]),
         ...otherQ.flatMap((x) => x.greens || [x.green])];
       return { quality: b.quality, size: b.size, filename: b.filename || title,
-        downloadUrl: greenDlUrl(greens, mod, { q: b.quality }), pageUrl: got.pageUrl };
+        downloadUrl: greenDlUrl(greens, mod, { q: b.quality, own: (b.greens || [b.green]).length }), pageUrl: got.pageUrl };
     });
 }
 // Series: seasons with packs + single episodes (episode files
@@ -2847,7 +2817,7 @@ async function hubSeries(title, year, mod) {
           downloadUrl: greenDlUrl([...greens,
             ...[...s.packsByQ.values()].filter((x) => x.quality !== rest.quality)
               .flatMap((x) => x.greens)], mod,
-            { q: rest.quality, sn: s.season }),
+            { q: rest.quality, sn: s.season, own: greens.length }),
         })),
       episodes: [...s.eps.values()].sort((a, b) => a.ep - b.ep).map((e) => ({
         ep: e.ep, label: e.label,
@@ -2857,7 +2827,7 @@ async function hubSeries(title, year, mod) {
             downloadUrl: greenDlUrl([...greens,
               ...[...e.byQ.values()].filter((x) => x.quality !== rest.quality)
                 .flatMap((x) => x.greens)], mod,
-              { q: rest.quality, sn: s.season, ep: e.ep }),
+              { q: rest.quality, sn: s.season, ep: e.ep, own: greens.length }),
           })),
       })),
     }));
@@ -4545,8 +4515,10 @@ export default async function handler(req, res) {
         if (!greens.length) {
           return res.status(400).json({ error: "Bad download link" });
         }
-        greenList = greens.map((g) => g.href);
-        filePages = (await Promise.all(greens.map((g) =>
+        const own = parseInt(q.own, 10) || 0;
+        const exact = own > 0 && own <= greens.length ? greens.slice(0, own) : greens;
+        greenList = exact.map((g) => g.href);
+        filePages = (await Promise.all(exact.map((g) =>
           hubFilePage(g.href).catch(() => null)))).filter(Boolean);
       } else {
         const f = parsePublicUrl(String(q.file), true);
