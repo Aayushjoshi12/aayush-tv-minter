@@ -156,7 +156,10 @@ def candidates(results):
 
 
 def probe(c):
-    headers = {"Range": "bytes=0-2047"} if c["kind"] == "mp4" else None
+    # 30 Dec 2026: nitro/castle manifests 403 without nxsha referer.
+    headers = {"Referer": BASE + "/"}
+    if c["kind"] == "mp4":
+        headers["Range"] = "bytes=0-2047"
     status, resp_headers, body = _fetch(c["url"], timeout=6, headers=headers)
     if status not in (200, 206):
         return None
@@ -167,12 +170,13 @@ def probe(c):
     return True if (status == 206 or "video" in ct or "octet-stream" in ct) else None
 
 
-def rewrite_manifest(text, target):
+def rewrite_manifest(text, target, base=None):
     # Same as the Vercel resolver's rewriteManifestText with no
     # embedRef: nested .m3u8 links and segment names are made
     # absolute against the manifest's own URL, so hls.js can play
-    # the manifest from a blob URL. Segments still load straight
-    # from the CDN; only the tiny manifests pass through here.
+    # the manifest from a blob URL. 30 Dec 2026: variant/segment
+    # hosts 403 on foreign referer, so when base is given every
+    # nested URL routes through /proxy (referer injected there).
     lines = []
     for line in text.split("\n"):
         t = line.strip()
@@ -182,23 +186,25 @@ def rewrite_manifest(text, target):
         if t.startswith("#") and 'URI="' in t:
             def _uri(m):
                 u = m.group(1)
-                return 'URI="' + (u if u.startswith("http") else urljoin(target, u)) + '"'
-            lines.append(re.sub(r'URI="([^"]+\.m3u8[^"]*)"', _uri, line))
+                absu = u if u.startswith("http") else urljoin(target, u)
+                if base:
+                    from urllib.parse import quote as _q
+                    absu = base + "/proxy?url=" + _q(absu, safe="")
+                return 'URI="' + absu + '"'
+            lines.append(re.sub(r'URI="([^"]+)"', _uri, line))
             continue
         if t.startswith("#"):
             lines.append(line)
             continue
-        if re.search(r"\.m3u8(\?|$)", t):
-            lines.append(urljoin(target, t))
-            continue
-        if not t.startswith("http"):
-            lines.append(urljoin(target, t))
-            continue
-        lines.append(line)
+        absu = t if t.startswith("http") else urljoin(target, t)
+        if base:
+            from urllib.parse import quote as _q
+            absu = base + "/proxy?url=" + _q(absu, safe="")
+        lines.append(absu)
     return "\n".join(lines)
 
 
-def resolve(tmdb, type_, season, episode):
+def resolve(tmdb, type_, season, episode, base=None):
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(lambda p: nx_sources(p, tmdb, type_, season, episode), PROVIDERS))
     cands = candidates(results)
@@ -216,7 +222,7 @@ def resolve(tmdb, type_, season, episode):
         c, r = winner
         if kind == "mp4":
             return {"url": c["url"], "kind": "mp4", "provider": c["provider"], "label": c["label"]}
-        return {"manifest": rewrite_manifest(r, c["url"]), "provider": c["provider"], "label": c["label"]}
+        return {"manifest": rewrite_manifest(r, c["url"], base), "provider": c["provider"], "label": c["label"]}
     return {"noSource": True}
 
 
@@ -233,8 +239,34 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _base(self):
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        proto = self.headers.get("X-Forwarded-Proto") or "https"
+        prefix = self.headers.get("X-Forwarded-Prefix") or ""
+        # Caddy strips /nexus-api; public base must re-add it.
+        if host.startswith("mret."):
+            prefix = "/nexus-api"
+        return f"{proto}://{host}{prefix}" if host else None
+
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path == "/proxy":
+            qs = parse_qs(u.query)
+            target = (qs.get("url") or [""])[0]
+            if not target.startswith("https://"):
+                return self._send(400, "bad url", "text/plain")
+            headers = {"Referer": BASE + "/"}
+            rng = self.headers.get("Range")
+            if rng:
+                headers["Range"] = rng
+            status, resp_headers, body = _fetch(target, timeout=20, headers=headers)
+            if status not in (200, 206):
+                return self._send(502, "upstream " + str(status), "text/plain")
+            ctype = str(resp_headers.get("Content-Type") or "application/octet-stream")
+            if ".m3u8" in target or "mpegurl" in ctype:
+                body = rewrite_manifest(body.decode("utf-8", "ignore"), target, self._base())
+                ctype = "application/vnd.apple.mpegurl"
+            return self._send(status, body, ctype)
         if u.path == "/health":
             return self._send(200, json.dumps({"ok": True}), "application/json")
         if u.path == "/nexus":
@@ -280,14 +312,14 @@ class Handler(BaseHTTPRequestHandler):
                         if c["kind"] == "mp4":
                             entry["url"] = c["url"]
                         else:
-                            entry["manifest"] = rewrite_manifest(r, c["url"])
+                            entry["manifest"] = rewrite_manifest(r, c["url"], self._base())
                         out.append(entry)
                     out.sort(key=lambda e: -e["quality"])
                     return self._send(200, json.dumps({"sources": out}), "application/json")
                 except Exception:
                     return self._send(200, json.dumps({"sources": []}), "application/json")
             try:
-                res = resolve(int(tmdb), type_, season, episode)
+                res = resolve(int(tmdb), type_, season, episode, self._base())
             except Exception:
                 res = {"noSource": True}
             if "manifest" in res:
