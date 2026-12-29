@@ -151,7 +151,7 @@ def candidates(results):
                 continue
             out.append({"url": url, "kind": kind, "provider": s.get("provider") or PROVIDERS[pi],
                         "label": s.get("label") or s.get("quality") or "", "pi": pi})
-    out.sort(key=lambda c: (c["pi"], -_quality(c), _lang(c)))
+    out.sort(key=lambda c: (1 if ".mkv" in c["url"].lower() else 0, c["pi"], -_quality(c), _lang(c)))  # mkv last: Chrome cannot play it (30 Dec S2 browser fail)
     return out
 
 
