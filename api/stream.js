@@ -214,12 +214,19 @@ export default async function handler(req, res) {
   //    so unwrap it server-side via its own vs_src.php JSON to
   //    the inner player and sandbox that instead; the outer ad
   //    script never loads.
-  // Fallback: if the sandboxed inner sends no postMessage and
-  // the user has not clicked into it (window blur) within 9s,
-  // swap once to the original embed unsandboxed behind a
-  // 1-click shield, so an unwrap/sandbox failure is not a dead
-  // server. goodstream keeps the v1 shield (unverified sandbox
-  // behaviour, not a Server 8 path).
+  // Session refresh (29 Dec v3): NEVER swap a loaded inner to
+  // the unsandboxed original. The v2 9s swap fired whenever the
+  // inner sent no postMessage and the user had not clicked yet
+  // (abyss/vidsrc inners do neither while autoplaying muted),
+  // reloading the player black mid-start and then letting its
+  // anchor popunder (playClicks=2) fire on the next real clicks
+  // — the reported session-expired black + popunder. A loaded
+  // sandboxed inner stays sandboxed (popups blocked by the
+  // browser). Only if the inner never even loads in 9s do we
+  // reload this wrapper once, which re-mints a fresh inner
+  // session server-side, still sandboxed. goodstream keeps the
+  // v1 shield (unverified sandbox behaviour, not a Server 8
+  // path).
   if (req.query.vswrap) {
     let target = "", kind = "";
     try {
@@ -234,37 +241,42 @@ export default async function handler(req, res) {
     const esc = (u) => u.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     let inner = kind === "sandbox" ? target : "";
     if (kind === "vidsrc") {
-      try {
-        const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
-        const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
-          (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1";
-        const ctl = new AbortController();
-        const to = setTimeout(() => ctl.abort(), 6000);
-        const r = await fetch(api, { signal: ctl.signal, headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-          Referer: target, Accept: "application/json" } });
-        clearTimeout(to);
-        const d = r.ok ? await r.json().catch(() => null) : null;
-        if (d && typeof d.src === "string") {
-          const iu = new URL(d.src);
-          if (iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
-              iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
-              /^\/(embed|e)\//.test(iu.pathname)) inner = iu.href;
-        }
-      } catch { /* unwrap failed: shielded outer below */ }
+      // Two fast unwrap tries (fresh inner session each) before
+      // the shielded-outer last resort: one slow/failed vs_src
+      // call used to drop manual taps onto the popunder outer.
+      for (let attempt = 0; attempt < 2 && !inner; attempt++) {
+        try {
+          const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
+          const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
+            (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1";
+          const ctl = new AbortController();
+          const to = setTimeout(() => ctl.abort(), 4000);
+          const r = await fetch(api, { signal: ctl.signal, headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+            Referer: target, Accept: "application/json" } });
+          clearTimeout(to);
+          const d = r.ok ? await r.json().catch(() => null) : null;
+          if (d && typeof d.src === "string") {
+            const iu = new URL(d.src);
+            if (iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
+                iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
+                /^\/(embed|e)\//.test(iu.pathname)) inner = iu.href;
+          }
+        } catch { /* retry once, then shielded outer below */ }
+      }
     }
     const head = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>";
     let html;
     if (inner) {
       html = head
         + "<iframe id=\"p\" src=\"" + esc(inner) + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
-        + "<script>var p=document.getElementById('p'),alive=false,used=false,swapped=false;"
+        + "<script>var p=document.getElementById('p'),loaded=false,alive=false,used=false;"
+        + "p.addEventListener('load',function(){loaded=true;});"
         + "window.addEventListener('message',function(e){if(e.source===p.contentWindow)alive=true;});"
         + "window.addEventListener('blur',function(){used=true;});"
-        + "setTimeout(function(){if(alive||used||swapped)return;swapped=true;"
-        + "p.removeAttribute('sandbox');p.src=" + JSON.stringify(target) + ";"
-        + "var s=document.createElement('div');s.style.cssText='position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer';"
-        + "s.addEventListener('pointerdown',function(e){e.preventDefault();s.remove();});document.body.appendChild(s);},9000);"
+        + "setTimeout(function(){if(loaded||alive||used)return;"
+        + "try{if(sessionStorage.getItem('vswrapFresh'))return;sessionStorage.setItem('vswrapFresh','1');}catch(e){return;}"
+        + "location.reload();},9000);"
         + "</" + "script></body></html>";
     } else {
       html = head
