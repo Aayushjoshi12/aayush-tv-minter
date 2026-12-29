@@ -1360,17 +1360,25 @@ async function driveseedAlive(dsId) {
   DRIVESEED_ALIVE_CACHE.set(dsId, { ok, at: Date.now() });
   return ok;
 }
-async function archiveDirectFilePage(mod, quality, season, ep) {
+async function archiveDirectFilePage(mod, quality, season, ep, deadline) {
   // Returns the DriveSeed file page URL, or "" on any miss.
+  // Deadline-capped and parallel (Dark Knight 31.5s fix): the
+  // two index loads and the sid chains used to run strictly
+  // one after another (15s + 30s index timeouts, then up to
+  // 4 sids x 4 mediator hops x 12s), all BEFORE the green
+  // direct path even started.
+  const until = deadline || Date.now() + 10000;
   try {
-    const dsIndex = await loadDriveseedIndex().catch(() => ({}));
+    const [dsIndex, index] = await Promise.all([
+      loadDriveseedIndex().catch(() => ({})),
+      loadArchiveIndex().catch(() => ({})),
+    ]);
     for (const key of archiveKeys(mod.slug, quality, season, ep)) {
       const dsId = dsIndex[key];
       if (dsId && /^[A-Za-z0-9]+$/.test(dsId) && await driveseedAlive(dsId)) {
         return `https://driveseed.org/file/${dsId}`;
       }
     }
-    const index = await loadArchiveIndex();
     let archiveId = 0;
     for (const key of archiveKeys(mod.slug, quality, season, ep)) {
       if (index[key]) { archiveId = index[key]; break; }
@@ -1381,7 +1389,8 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
     }
     const r = await fetchWithTimeout(
       `${MODPRO_BASE}/archives/${archiveId}`,
-      { "User-Agent": UA }, 12000);
+      { "User-Agent": UA },
+      Math.max(1000, Math.min(8000, until - Date.now())));
     if (!r.ok) {
       console.warn("[archiveDirect] modpro HTTP", r.status, "archive", archiveId);
       return "";
@@ -1395,19 +1404,18 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
         "html", html.length,
         "challenge", /just a moment|attention required|cloudflare/i.test(html));
     }
-    for (const sid of sids.slice(0, 4)) {
-      const file = await resolveOneSid(
-        sid, { quality: quality || "" }, "").catch(() => null);
-      if (file && file.downloadUrl) return file.downloadUrl;
-    }
-    // Server-side chain above normally finishes direct to
-    // DriveSeed (generate_time fix, 20 Dec 2026). Only if it
-    // fails hand the sid to the user's browser as fallback:
-    // its auto-form/timer chain ends at the same file page.
-    if (sids.length) {
-      return `${NAUKRI_BASE}/?sid=${encodeURIComponent(sids[0])}&generate_time=6000`;
-    }
-    return "";
+    // Sids are mirrors of the same exact-quality file: race
+    // them, first live DriveSeed page wins, capped by the
+    // tap deadline. Never hand the browser a mediator sid
+    // landing (timer/ads page) — a miss is "" and the tap
+    // handler falls through to the direct file / retry page.
+    const file = await firstHit(
+      sids.slice(0, 4).map((sid) => resolveOneSid(
+        sid, { quality: quality || "" }, "")
+        .then((f) => (f && f.downloadUrl ? f : null))
+        .catch(() => null)),
+      until);
+    return file ? file.downloadUrl : "";
   } catch (e) {
     console.warn("[archiveDirect] failed", String((e && e.message) || e).slice(0, 200));
     return "";
@@ -1425,7 +1433,7 @@ async function archiveDirectFilePage(mod, quality, season, ep) {
 // for the same tap and take its DriveSeed redirect. The
 // via= marker stops the Worker from falling back to itself;
 // ARCHIVE_FALLBACK_BASE="" disables, or points elsewhere.
-async function archiveDirectViaFallback(mod, quality, season, ep) {
+async function archiveDirectViaFallback(mod, quality, season, ep, deadline) {
   // Try each other egress in turn. Live debug 23 Dec 2026:
   // VM tap 302'd to MoviesMod homepage in ~2s while the same
   // Worker URL from outside resolved DriveSeed in ~3.5s --
@@ -1442,15 +1450,20 @@ async function archiveDirectViaFallback(mod, quality, season, ep) {
       "https://minter.balenshah.tech")
       .split(",").map((b) => b.trim().replace(/\/$/, "")).filter(Boolean);
     const self = String(process.env.SELF_BASE || "").replace(/\/$/, "");
-    for (const base of bases) {
-      if (self && base === self) continue;
+    const until = deadline || Date.now() + 10000;
+    // Race the egresses in parallel under the tap deadline;
+    // sequential 25s-per-base waits were a 31.5s-tap ingredient.
+    const hit = await firstHit(bases
+      .filter((base) => !(self && base === self))
+      .map(async (base) => {
       let url = base + "/api/resolve-movie?green=x&via=archive-fallback&mod=" +
         encodeURIComponent(mod.site + "|" + mod.slug);
       if (/^(480p|720p|1080p|2160p)$/.test(quality || "")) url += "&qual=" + quality;
       if (Number.isInteger(season) && season > 0) url += "&sn=" + season;
       if (Number.isInteger(ep) && ep > 0) url += "&ep=" + ep;
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 25000);
+      const timer = setTimeout(() => ctrl.abort(),
+        Math.max(1000, Math.min(10000, until - Date.now())));
       if (timer.unref) timer.unref();
       try {
         const r = await fetch(url, {
@@ -1463,14 +1476,15 @@ async function archiveDirectViaFallback(mod, quality, season, ep) {
         console.warn("[archiveDirect] fallback", base, "HTTP", r.status,
           "loc", loc.slice(0, 80));
         if (/^https:\/\/driveseed\.org\/file\/[A-Za-z0-9]+/.test(loc)) return loc;
+        return null;
       } catch (e) {
         console.warn("[archiveDirect] fallback", base, "failed",
           String((e && e.message) || e).slice(0, 160));
       } finally {
         clearTimeout(timer);
       }
-    }
-    return "";
+      }), until);
+    return hit || "";
   } catch (e) {
     console.warn("[archiveDirect] fallback failed",
       String((e && e.message) || e).slice(0, 200));
@@ -2422,13 +2436,18 @@ function directCandidates(html) {
     const cand = directCandidate(href);
     if (cand && !out.includes(cand)) out.push(cand);
   }
-  const rank = (c) => { const h = directHost(c);
-    if (/pixeldrain\./.test(h)) return 0;
-    if (/\.r2\.cloudflarestorage\.com$/.test(h)) return 1;
-    if (/workers\.dev$/.test(h)) return 3;
-    if (/\.r2\.dev$/.test(h)) return 4;
-    return 2; };
-  return out.sort((a, b) => rank(a) - rank(b));
+  return out.sort((a, b) => directRank(a) - directRank(b));
+}
+// Candidate host rank: PixelDrain, then signed R2, then other
+// direct hosts, then workers.dev (Drive-quota roulette), then
+// r2.dev (429-prone, range-proxied) last.
+function directRank(c) {
+  const h = directHost(c);
+  if (/pixeldrain\./.test(h)) return 0;
+  if (/\.r2\.cloudflarestorage\.com$/.test(h)) return 1;
+  if (/workers\.dev$/.test(h)) return 3;
+  if (/\.r2\.dev$/.test(h)) return 4;
+  return 2;
 }
 // First non-null wins immediately — a round must not wait for
 // its slowest attempt (that made quality taps hang ~40s).
@@ -2567,7 +2586,17 @@ async function hubCandidates(filePages, want, deadline) {
   // candidates were 0/3 live while another block's were
   // 3/3. Diversity across files beats re-minting the same
   // quota-dead primary.
-  const jobs = pages.map((_, page) => ({ page }));
+  // Wide parallel minting (Dark Knight fix): one mint per
+  // page gave ONE candidate per batch for an own=2 tap
+  // (HubCloud mint + HubDrive 408), and a workers.dev
+  // candidate is only ~1-in-4 live (measured 29 Dec: 1/4
+  // Range-206, rest quota-403), so 3 batches usually minted
+  // zero live files and burned the full deadline. Mint
+  // ~10 candidates round-robin across the exact-quality
+  // pages instead; each generate rolls a fresh worker.
+  const MINTS = 10;
+  const jobs = Array.from({ length: MINTS },
+    (_, i) => ({ page: i % pages.length }));
   const byPage = pages.map(() => []);
   await Promise.race([
     Promise.all(jobs.map(async ({ page }) => {
@@ -2601,38 +2630,62 @@ async function hubCandidates(filePages, want, deadline) {
 // depends on browser fetch/CORS behaviour.
 async function directDownloadList(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
-  if (!pages.length) return null;
+  if (!pages.length) return [];
   const probedDead = new Set();
-  let flaky = null;
-  const live = [];
-  for (let batch = 0; batch < 3 && Date.now() < deadline; batch++) {
-    const batchUntil = Math.min(deadline, Date.now() + 6000);
+  let flaky = [];
+  for (let batch = 0; batch < 2 && Date.now() < deadline; batch++) {
+    const batchUntil = Math.min(deadline, Date.now() + 7000);
     const cands = (await hubCandidates(pages, 16, batchUntil)
-      .catch(() => [])).filter((c) => !probedDead.has(directKey(c)) && !directCooled(c));
-    let r2devFallback = null;
-    const seen = new Set();
-    for (const c of cands) {
-      if (Date.now() >= deadline) break;
-      const k = directKey(c);
-      if (seen.has(k)) continue;
-      seen.add(k);
-      const r = await probeDirectInfo(c, 1, 4000).catch(() => ({ ok: false, status: 0 }));
-      if (!r.ok) { probedDead.add(k); continue; }
-      if (isR2Dev(c)) { r2devFallback = r2devFallback || c; continue; }
-      if (/workers\.dev$/i.test(directHost(c))) {
-        const r2 = await probeDirectInfo(c, 1, 4000).catch(() => ({ ok: false, status: 0 }));
-        if (!r2.ok) { probedDead.add(k); if (r2.status !== 429) flaky = flaky || c; continue; }
-      }
-      live.push(c);
-      if (live.length >= 4) return live;
+      .catch(() => []))
+      .filter((c) => !probedDead.has(directKey(c)) && !directCooled(c))
+      .sort((a, b) => directRank(a) - directRank(b))
+      .slice(0, 10);
+    if (!cands.length) {
+      // No candidates at all (generate rate-limited): brief
+      // pause, then re-mint. The old 1.2s/2.4s sleeps ran
+      // even when candidates existed but were quota-dead.
+      if (Date.now() < deadline)
+        await new Promise((r) => setTimeout(r, 300));
+      continue;
     }
-    if (live.length) return live;
-    if (r2devFallback) return [r2devFallback];
+    // Probe ALL candidates in parallel (was: sequential,
+    // up to 4s each, deadline only checked between probes,
+    // so one batch could overrun by ~40s). Signed R2 /
+    // PixelDrain first by rank; r2.dev stays last-resort.
+    const probeMs = Math.max(1000,
+      Math.min(4000, deadline - Date.now()));
+    const probed = await Promise.all(cands.map(async (c) => ({
+      c,
+      r: await probeDirectInfo(c, 1, probeMs)
+        .catch(() => ({ ok: false, status: 0 })),
+    })));
+    const live = [];
+    let r2devFallback = null;
+    for (const { c, r } of probed) {
+      if (!r.ok) { probedDead.add(directKey(c)); continue; }
+      if (isR2Dev(c)) { r2devFallback = r2devFallback || c; continue; }
+      live.push(c);
+    }
+    if (live.length) {
+      // workers.dev quota flips per hit, so confirm those
+      // with a second probe — in parallel, and a flip on
+      // one candidate falls to the next live one from the
+      // SAME batch instead of discarding the batch.
+      const confirmed = await Promise.all(live.map(async (c) => {
+        if (!/workers\.dev$/i.test(directHost(c))) return c;
+        const r2 = await probeDirectInfo(c, 1, probeMs)
+          .catch(() => ({ ok: false, status: 0 }));
+        if (!r2.ok) probedDead.add(directKey(c));
+        return r2.ok ? c : null;
+      }));
+      const good = confirmed.filter(Boolean);
+      if (good.length) return good.slice(0, 4);
+      flaky = live; // live once, flipped on confirm
+    }
+    if (r2devFallback && !live.length) return [r2devFallback];
     for (const p of pages) genLinkCache.delete(p);
-    if (Date.now() < deadline)
-      await new Promise((r) => setTimeout(r, 1200 * (batch + 1)));
   }
-  return flaky ? [flaky] : [];
+  return flaky.slice(0, 4);
 }
 async function directDownload(filePages, deadline) {
   return (await directDownloadList(filePages, deadline))[0] || null;
@@ -2711,8 +2764,13 @@ async function proxyDirectRange(req, res, filePages, deadline) {
       } catch { coolDirect(c, 60); }
     }
     if (round === 0) {
+      // Re-mint only inside the tap deadline (+4s grace for
+      // the R2 range fetch itself); a fresh 12s here was
+      // half of the 26s green-only 502 measured 29 Dec.
+      if (Date.now() > deadline) break;
       for (const fp of filePages) genLinkCache.delete(fp);
-      cands = await directDownloadList(filePages, Date.now() + 12000).catch(() => []);
+      cands = await directDownloadList(
+        filePages, deadline + 4000).catch(() => []);
       if (!cands.length) break;
     }
   }
@@ -2876,6 +2934,68 @@ const greenDlUrl = (greens, mod, extra) =>
     ? "&ep=" + extra.ep : "") +
   (extra && Number.isInteger(extra.own) && extra.own > 0
     ? "&own=" + extra.own : "");
+// Greens for the tapped quality only. hubDownload packs
+// own-quality greens first, then same-quality, then OTHER
+// qualities; own= says where the tapped quality ends.
+// Without a valid own, take only the first green (the
+// tapped block's own) — never widen into other qualities.
+function exactGreens(greens, own, qual) {
+  const list = (greens || []).filter(Boolean);
+  if (own > 0 && own <= list.length) return list.slice(0, own);
+  if (/^(480p|720p|1080p|2160p)$/.test(qual || ""))
+    return list.slice(0, 1);
+  return list;
+}
+// Cross-egress direct (Dark Knight fix): greenmotors decode
+// fails from the Worker egress (green-only tap 502 in
+// ~1.1s, filePages empty) while the archive chain fails
+// from the VM egress — each host can do only half the tap.
+// When local decode yields no file pages, ask the other
+// egress for the same exact-quality green tap and take its
+// direct redirect after our own Range probe. A 200/206
+// there means it is range-proxying signed R2, so send the
+// browser to that URL (it re-mints and proxies there).
+// via=direct-fallback stops recursion. DIRECT_FALLBACK_BASE
+// overrides (comma list); "" disables.
+async function directViaFallback(greenList, own, qual, deadline) {
+  try {
+    const envBase = process.env.DIRECT_FALLBACK_BASE;
+    if (envBase === "") return null;
+    const bases = (envBase || "https://minter.balenshah.tech")
+      .split(",").map((b) => b.trim().replace(/\/$/, ""))
+      .filter(Boolean);
+    const self = String(process.env.SELF_BASE || "").replace(/\/$/, "");
+    const until = deadline || Date.now() + 12000;
+    return await firstHit(bases
+      .filter((base) => !(self && base === self))
+      .map(async (base) => {
+        let url = base + "/api/resolve-movie?via=direct-fallback&green=" +
+          encodeURIComponent(greenList.join("|"));
+        if (own > 0) url += "&own=" + own;
+        if (/^(480p|720p|1080p|2160p)$/.test(qual || ""))
+          url += "&qual=" + qual;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(),
+          Math.max(1000, until - Date.now()));
+        if (timer.unref) timer.unref();
+        try {
+          const r = await fetch(url, {
+            headers: { "User-Agent": UA },
+            redirect: "manual",
+            signal: ctrl.signal,
+          });
+          const loc = r.headers.get("location") || "";
+          try { if (r.body) await r.body.cancel(); } catch {}
+          if (r.status === 200 || r.status === 206) return url;
+          if (!loc) return null;
+          const cand = directCandidate(loc);
+          if (!cand || /^(hubcloud|hubdrive|gamerxyt|greenmotors|driveseed)\./i
+              .test(directHost(cand))) return null;
+          return await probeDirect(cand, 1) ? cand : null;
+        } catch { return null; } finally { clearTimeout(timer); }
+      }), until);
+  } catch { return null; }
+}
 async function hubDownload(title, year, mod) {
   // Only an exact-title slug may ride on the tap URL; a wrong
   // slug hijacks the tap to that title's page (see above).
@@ -4614,86 +4734,83 @@ export default async function handler(req, res) {
       if (mod && (tapSeason > 0 || tapEp > 0) && !slugLooksSeries(mod.slug)) {
         mod = null;
       }
-      const modPage = mod ? modlistPageUrl(mod.site, mod.slug) : "";
-      let modFallbackPage = "";
-      if (modPage) {
-        // Direct download page first (archive index -> DriveSeed
-        // file page, like weeks ago); modlist page is fallback.
-        let directPage = await archiveDirectFilePage(
-          mod,
-          String(q.qual || "").trim(),
-          tapSeason,
-          tapEp
-        ).catch(() => "");
-        if ((!directPage || directPage.startsWith(NAUKRI_BASE)) &&
-            String(q.via || "") !== "archive-fallback") {
-          const viaFallback = await archiveDirectViaFallback(
-            mod,
-            String(q.qual || "").trim(),
-            tapSeason,
-            tapEp
-          ).catch(() => "");
-          if (viaFallback) directPage = viaFallback;
-        }
-        if (directPage && !directPage.startsWith(NAUKRI_BASE)) {
-          res.setHeader("Location", directPage);
-          return res.status(302).end();
-        }
-        // Archive miss (or only a browser sid): the tap's own
-        // green links still resolve to a direct file below —
-        // never dead-end on the modlist page while they exist.
-        // The modlist/sid page stays as the last resort.
-        modFallbackPage = directPage || modPage;
-        if (!q.green && !q.file) {
-          res.setHeader("Location", modFallbackPage);
-          return res.status(302).end();
-        }
+      // One deadline for the WHOLE tap (Dark Knight 31.5s
+      // fix). Before: archive chain ran to completion first
+      // (indexes + modpro + sequential mediator sids, then
+      // sequential 25s-per-egress fallback), and only then
+      // did the green direct path start with a FRESH 12s
+      // (+12s proxy re-mint) — 31.5s to a mediator landing.
+      // Now archive and direct race in parallel under one
+      // 15s deadline; the direct file wins, the exact-
+      // quality DriveSeed page is only the last resort, and
+      // mediator/modlist landings are never returned.
+      const deadline = Date.now() + 15000;
+      const qual = String(q.qual || "").trim();
+      let archiveP = Promise.resolve("");
+      if (mod) {
+        archiveP = (async () => {
+          let page = await archiveDirectFilePage(
+            mod, qual, tapSeason, tapEp, deadline).catch(() => "");
+          if (!page && String(q.via || "") !== "archive-fallback" &&
+              Date.now() < deadline) {
+            page = await archiveDirectViaFallback(
+              mod, qual, tapSeason, tapEp, deadline).catch(() => "");
+          }
+          return /^https:\/\/driveseed\.org\/file\/[A-Za-z0-9]+/.test(page)
+            ? page : "";
+        })();
       }
-      const deadline = Date.now() + 12000;
       let filePages = [];
       let greenList = [];
+      let own = 0;
       if (q.green) {
         const greens = String(q.green).split("|").slice(0, 8)
           .map((g) => parsePublicUrl(g.trim(), true))
           .filter((g) => g && /^greenmotors\./i.test(g.hostname));
-        if (!greens.length) {
-          if (modFallbackPage) {
-            res.setHeader("Location", modFallbackPage);
-            return res.status(302).end();
-          }
+        if (!greens.length && !mod) {
           return res.status(400).json({ error: "Bad download link" });
         }
-        const own = parseInt(q.own, 10) || 0;
-        const exact = own > 0 && own <= greens.length ? greens.slice(0, own) : greens;
+        own = parseInt(q.own, 10) || 0;
+        const exact = exactGreens(greens, own, qual);
         greenList = exact.map((g) => g.href);
         filePages = (await Promise.all(exact.map((g) =>
           hubFilePage(g.href).catch(() => null)))).filter(Boolean);
-      } else {
+      } else if (q.file) {
         const f = parsePublicUrl(String(q.file), true);
         if (!f || !/^(hubcloud|hubdrive)\./i.test(f.hostname)) {
-          if (modFallbackPage) {
-            res.setHeader("Location", modFallbackPage);
-            return res.status(302).end();
-          }
-          return res.status(400).json({ error: "Bad download link" });
+          if (!mod)
+            return res.status(400).json({ error: "Bad download link" });
+        } else {
+          filePages = [f.href];
         }
-        filePages = [f.href];
       }
-      // Quality tap -> direct 302 to the file, like the
-      // weeks-ago flow. No intermediate page: selection
-      // happens here, server-side, and the browser tab the
-      // quality anchor opened starts the download as soon
-      // as the redirect lands. Only if every candidate in
-      // every batch is quota-dead does the user see the
-      // honest error page below.
-      // Only a Range-probe-verified live file is redirected to;
-      // quota-dead candidates are never handed to the browser.
-      const direct = filePages.length
-        ? await proxyDirectRange(req, res, filePages, deadline).catch(() => null) : null;
-      if (direct === "proxied") return;
+      // Direct file first: local mint/probe, or — when this
+      // egress cannot decode greenmotors (Worker) — the
+      // other egress's direct tap, raced against archive.
+      let direct = null;
+      if (filePages.length) {
+        direct = await proxyDirectRange(req, res, filePages, deadline)
+          .catch(() => null);
+        if (direct === "proxied") return;
+      }
+      if (!direct && greenList.length &&
+          String(q.via || "") !== "direct-fallback" &&
+          Date.now() < deadline) {
+        direct = await directViaFallback(
+          greenList, own, qual, deadline).catch(() => null);
+      }
       if (!direct) {
-        if (modFallbackPage) {
-          res.setHeader("Location", modFallbackPage);
+        // Last resort: exact-quality DriveSeed file page
+        // from the parallel archive race (already running
+        // since tap start, so this wait is short). Never a
+        // mediator sid or modlist landing page.
+        const archivePage = await Promise.race([
+          archiveP,
+          new Promise((r) => setTimeout(() => r(""),
+            Math.max(0, deadline + 3000 - Date.now()))),
+        ]).catch(() => "");
+        if (archivePage) {
+          res.setHeader("Location", archivePage);
           return res.status(302).end();
         }
         res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -4806,3 +4923,5 @@ export default async function handler(req, res) {
     return res.status(502).json({ error: "Upstream failed" });
   }
 }
+
+export { exactGreens, directRank };

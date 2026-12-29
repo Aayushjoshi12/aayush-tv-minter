@@ -218,6 +218,15 @@ const UA =
 const IS_WORKER = typeof globalThis.caches !== "undefined";
 const SUB_LIMIT = 40;
 const SUB_RESERVE = 8;
+// Peer-list rescue reserve (29 Dec 2026 offside=0 snapshot):
+// non-optional second-wave mirror walks could spend all 40
+// before the peer fetch that rescues a failed leg, so the
+// rescue threw SUB_BUDGET and a cold isolate published a
+// kind-less list (offside/sf/ppv 0, no peerMerged). Hold the
+// last 2 subrequests for the peer fetch (fetch + one hop);
+// legs/probes keep every server they had, they just cannot
+// spend the rescue slot.
+const SUB_PEER_RESERVE = 2;
 let _als = null;
 try { _als = new (require("node:async_hooks").AsyncLocalStorage)(); } catch {}
 let _subFallback = null;
@@ -237,11 +246,20 @@ function withOptionalSub(fn) {
   const prev = ctx.optional; ctx.optional = true;
   return Promise.resolve().then(fn).finally(() => { ctx.optional = prev; });
 }
+function withReserveSub(fn) {
+  const ctx = subCtx();
+  if (!ctx || !IS_WORKER) return fn();
+  if (_als) return _als.run({ ...ctx, optional: false, useReserve: true, _root: ctx._root || ctx }, fn);
+  const prevO = ctx.optional, prevR = ctx.useReserve;
+  ctx.optional = false; ctx.useReserve = true;
+  return Promise.resolve().then(fn).finally(() => { ctx.optional = prevO; ctx.useReserve = prevR; });
+}
 function spendSub() {
   const ctx = subCtx();
   if (!ctx || !IS_WORKER) return;
   const root = ctx._root || ctx;
-  const cap = ctx.optional ? root.limit - SUB_RESERVE : root.limit;
+  const cap = ctx.optional ? root.limit - SUB_RESERVE
+    : ctx.useReserve ? root.limit : root.limit - SUB_PEER_RESERVE;
   if (root.used >= cap) {
     const e = new Error("subrequest budget exhausted");
     e.code = "SUB_BUDGET"; throw e;
@@ -4034,7 +4052,8 @@ function reedBudgetLow(need) {
   const ctx = subCtx();
   if (!ctx || !IS_WORKER) return false;
   const root = ctx._root || ctx;
-  const cap = ctx.optional ? root.limit - SUB_RESERVE : root.limit;
+  const cap = ctx.optional ? root.limit - SUB_RESERVE
+    : ctx.useReserve ? root.limit : root.limit - SUB_PEER_RESERVE;
   return root.used + need > cap;
 }
 async function resolveReedAlphaFresh(ref) {
@@ -6104,7 +6123,17 @@ async function collectOffside() {
   }
   let data = null;
   try {
-    data = await fetchJson(OFFSIDE_API, 6000);
+    // One retry inside the 9s leg cap (29 Dec 2026: a single
+    // 6s fetch timeout on a cold isolate = offside 0 in the
+    // published snapshot; upstream s-maxage=30 makes the
+    // retry a CDN hit in the common case). Budget refusal is
+    // not retried: it would throw identically.
+    try {
+      data = await fetchJson(OFFSIDE_API, 4000);
+    } catch (e1) {
+      if (e1 && e1.code === "SUB_BUDGET") throw e1;
+      data = await fetchJson(OFFSIDE_API, 4000);
+    }
     if (!data || !Array.isArray(data.matches) || !data.matches.length)
       throw new Error("implausible offside payload");
   } catch (e) {
@@ -7192,6 +7221,15 @@ function cacheEntry(key) {
   return cache.get(key) || null;
 }
 function snapshotCount(d){return d&&Array.isArray(d.matches)?d.matches.length:(d&&Array.isArray(d.sources)?d.sources.length:0);}
+function snapshotKindCounts(d){
+  const counts = {};
+  const rows = d && Array.isArray(d.matches) ? d.matches
+    : d && Array.isArray(d.sources) ? [{ sources: d.sources }] : [];
+  for (const m of rows)
+    for (const s of (m && m.sources) || [])
+      if (s && s.kind) counts[s.kind] = (counts[s.kind] || 0) + 1;
+  return counts;
+}
 function cacheSet(key, data) {
   // Last-good guard: an empty/degraded build (upstream timeouts)
   // never overwrites a recent good snapshot — counts must not
@@ -7201,6 +7239,18 @@ function cacheSet(key, data) {
   if (prev && Date.now()-prev.ts < SNAPSHOT_MAX_MS) {
     const pc = snapshotCount(prev.data), nc = snapshotCount(data);
     if (pc > 0 && (nc === 0 || nc < pc * 0.6)) return false;
+    // Kind-drop guard (29 Dec 2026): total count hid a whole
+    // leg dying — 181 vs 189 matches passed while offside,
+    // sf and ppv all went 32/46/3 -> 0. A kind that carried
+    // >=8 servers in the last-good snapshot vanishing to 0
+    // is a failed leg, not a schedule change; keep last-good
+    // (serve-time revalidation still drops finished rows).
+    // The 10-min prev-age bound above lets a genuinely dead
+    // upstream expire out instead of pinning stale forever.
+    const prevKinds = snapshotKindCounts(prev.data);
+    const newKinds = snapshotKindCounts(data);
+    for (const k of Object.keys(prevKinds))
+      if (prevKinds[k] >= 8 && !newKinds[k]) return false;
   }
   if (cache.size >= CACHE_MAX_KEYS && !cache.has(key)) {
     const first = cache.keys().next().value;
@@ -7409,19 +7459,26 @@ async function peerListPayload(req) {
   if (!peerListMemo.payload && peerListMemo.ts && peerAge < 30000)
     return null;
   const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
+  let budgetErr = false;
   for (const base of PEER_LIST_HOSTS) {
     if (selfHost && base.includes(selfHost)) continue;
     try {
-      const d = await fetchJson(base + "/api/sources?list=1&nofallback=1", 9000);
+      const d = await withReserveSub(() =>
+        fetchJson(base + "/api/sources?list=1&nofallback=1", 9000));
       if (d && Array.isArray(d.matches) && d.matches.length >= 8) {
         const payload = { matches: d.matches, fetchedAt: d.fetchedAt || new Date().toISOString(),
                  buildMs: d.buildMs || {}, peerFallback: true };
         peerListMemo = { ts: Date.now(), payload };
         return payload;
       }
-    } catch { /* peer unreachable: keep local */ }
+    } catch (e) {
+      // Budget refusal proves nothing about the peer: do not
+      // arm the 30s failure backoff, next request has a fresh
+      // budget and may rescue then.
+      if (e && e.code === "SUB_BUDGET") budgetErr = true;
+    }
   }
-  peerListMemo = { ts: Date.now(), payload: null };
+  if (!budgetErr) peerListMemo = { ts: Date.now(), payload: null };
   return null;
 }
 // Union-merge the peer list into the local one (27 Dec 2026
@@ -7577,7 +7634,7 @@ async function peerSingleFill(req, home, away, qExtra) {
   for (const base of PEER_LIST_HOSTS) {
     if (selfHost && base.includes(selfHost)) continue;
     try {
-      const d = await fetchJson(base + "/api/sources?" + qs, 9000);
+      const d = await withReserveSub(() => fetchJson(base + "/api/sources?" + qs, 9000));
       if (d && Array.isArray(d.sources) && d.sources.length) return d;
     } catch { /* peer unreachable: fail honestly below */ }
   }
@@ -7750,10 +7807,10 @@ async function sourcesHandler(req, res) {
         for (const base of PEER_LIST_HOSTS) {
           if (selfHost && base.includes(selfHost)) continue;
           try {
-            const d = await fetchJson(base +
+            const d = await withReserveSub(() => fetchJson(base +
               "/api/sources?resolve=1&nopeer=1&kind=" +
               encodeURIComponent(kind) + "&ref=" +
-              encodeURIComponent(ref), 6000);
+              encodeURIComponent(ref), 6000));
             if (d && d.url && (!reedIframe ||
                 d.kind === "dash" || d.kind === "hls")) { r = d; break; }
           } catch { /* peer unreachable: fail honestly below */ }
@@ -7835,6 +7892,13 @@ async function sourcesHandler(req, res) {
       return;
     }
   }
+  // Peer list fetch starts NOW, in parallel with the local build
+  // (30 Dec: it used to run serially after the build with a 9s
+  // timeout, so a cold Azure peer stretched misses to 15-19s,
+  // past the client's 15s cap). One subrequest, inside budget.
+  const peerP = (!debug && listMode &&
+      !(q.nofallback === "1" || q.nofallback === 1))
+    ? peerListPayload(req).catch(() => null) : null;
   let built;
   try {
     if (!debug && buildsInFlight.has(cacheKey)) {
@@ -7870,7 +7934,13 @@ async function sourcesHandler(req, res) {
   }
   if (!debug && !(q.nofallback === "1" || q.nofallback === 1)) {
     if (listMode) {
-      const peer = await peerListPayload(req).catch(() => null);
+      // Serve deadline: peer merge is union/coverage, never worth
+      // holding the list past build+2.5s (same cap as single-match
+      // below). A slow peer still lands in peerListMemo for the
+      // next refresh; local servers/coverage are unchanged.
+      const peer = await Promise.race([
+        peerP || peerListPayload(req).catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 2500))]);
       if (peer) built = { ...built, out: await mergePeerList(built.out, peer) };
     } else if (!built.out.sources || built.out.sources.length < 6) {
       // Peer LIST first (60s memo, one fetch/min/host, same payload
@@ -7969,6 +8039,11 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   add("streamfree", collectStreamfree);
   add("ppv", collectPpv);
   add("reed", collectReed);
+  // Offside with the single-fetch API legs, not last: its
+  // first fetch (and retry) must spend before fanout legs'
+  // second-wave mirror walks can eat the budget (29 Dec 2026
+  // offside=0 cold-isolate snapshot).
+  add("offside", collectOffside);
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
   add("sportivo", collectSportivo);
@@ -7989,7 +8064,6 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   add("damitv", collectDamitv);
   add("falcon", collectFalcon);
   add("tap4", collectTap4);
-  add("offside", collectOffside);
 
   const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
   // Public payload carries leg timings WITHOUT leg names

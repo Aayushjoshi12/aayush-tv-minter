@@ -96,11 +96,15 @@ export function policyFor(url) {
   switch (url.pathname) {
     case "/api/sources": {
       if (has("list")) {
-        // Live list: 45s fresh + 45s SWR + 30s SIE (29 Dec CPU fix:
-        // repeat polls inside 3min never rebuild inline; one
-        // background refresh per colo, stale served meanwhile).
+        // Live list: 45s fresh + 300s SWR + 300s SIE (30 Dec: the
+        // old 45+45+30=120s physical life meant any colo not polled
+        // for 2min was cold and rebuilt inline 6-19s; caches.default
+        // is per-colo, anycast scatters polls across colos). Stale
+        // is served instantly while ONE background refresh runs, so
+        // a longer SWR costs no liveness while refresh succeeds;
+        // it only bounds how long a copy survives a refresh outage.
         // Peer nofallback builds are a separate entry, same window.
-        return pol(45, 45, { sie: 30, emptyAll: [RX.matchesEmpty], degradeShorten: true });
+        return pol(45, 300, { sie: 300, emptyAll: [RX.matchesEmpty], degradeShorten: true });
       }
       if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
       if (p.get("home") && p.get("away")) {
@@ -170,14 +174,23 @@ export function staticPolicy(pathname) {
   return null;
 }
 
+// List route: only these params change the payload. Anything else
+// (unknown/tracking/scanner params) must not split the key into a
+// fresh rebuild per variant.
+const LIST_KEY_PARAMS = new Set(["list", "limit", "offset", "nofallback"]);
+
 export function normalizeCacheKey(url) {
+  const isList = url.pathname === "/api/sources" && url.searchParams.has("list");
   const params = [];
   for (const [k, raw] of url.searchParams.entries()) {
     if (BUSTERS.has(k)) continue;
+    if (isList && !LIST_KEY_PARAMS.has(k)) continue;
     let v = raw;
     if (SEARCH_PARAMS.has(k) || TEAM_PARAMS.has(k)) v = v.trim().toLowerCase().replace(/\s+/g, " ");
     if (LIST_PARAMS.has(k)) v = [...new Set(v.split(",").map((s) => s.trim()).filter(Boolean))].sort().join(",");
-    if ((k === "offset" || k === "limit") && (v === "0" || v === "")) continue;
+    if (k === "offset" && (v === "0" || v === "")) continue;
+    // paginate() caps limit at 600: limit=600/601/9999 are one payload.
+    if (k === "limit") { const n = parseInt(v, 10); v = Number.isFinite(n) && n > 0 ? String(Math.min(600, n)) : "0"; }
     if (k === "page" && (v === "1" || v === "")) continue;
     if ((k === "nofallback" || k === "debug") && v === "0") continue;
     params.push([k, v]);
@@ -223,8 +236,11 @@ export function storeDecision(resp, policy, bytes) {
   // window; keep it only long enough to ride out the rebuild.
   const degraded = !!(policy.degradeShorten && RX.staleTrue.test(text));
   if (degraded) fresh = Math.min(fresh, 5);
-  const snap = /"snapshotAt"\s*:\s*(\d{10,13})/.exec(text);
-  if (snap) { const ageS = Date.now()/1000 - (snap[1].length>10? +snap[1]/1000 : +snap[1]); if (ageS > 30) fresh = Math.min(fresh, 5); }
+  // snapshotAt is an ISO string in the list payload (the old
+  // digits-only regex never matched, so this guard was dead).
+  const snap = /"snapshotAt"\s*:\s*"?([^",}]+)"?/.exec(text);
+  if (snap) { const t = Date.parse(snap[1]) || (+snap[1] > 1e12 ? +snap[1] : +snap[1] * 1000);
+    if (t && Date.now() - t > 30000) fresh = Math.min(fresh, 5); }
   return { fresh, degraded };
 }
 
@@ -372,4 +388,25 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
   }
 
   return { serve, _inflight: inflight };
+}
+
+// Workers Cache (tiered, in front of the Worker) gate. It caches
+// by response headers for EVERY route and heuristically caches a
+// header-less 200 for ~2h, so index.js stamps this on every
+// response: public ONLY for a stored allowlist hit/miss (the same
+// allowlist as above — signed/player/manifest/video/subtitle/
+// resolve routes can never be stored, whatever s-maxage their
+// handler sent), no-store for everything else including
+// bypass-store (empty/degraded/error) and stale serves (an old
+// copy must not be re-pinned as fresh in the upper tier; the
+// tiered SWR revalidation re-runs the Worker, which serves stale
+// cheaply until its background refresh lands, then hit/miss).
+// max-age (not s-maxage: s-maxage disables SWR in Workers Cache)
+// in the CDN-only header; browser Cache-Control is untouched.
+export function cdnCacheControl(url, resp) {
+  const policy = policyFor(url) || staticPolicy(url.pathname);
+  const mark = resp.headers.get("x-atv-cache");
+  if (!policy || resp.status !== 200 || (mark !== "hit" && mark !== "miss"))
+    return "no-store";
+  return `public, max-age=${policy.fresh}, stale-while-revalidate=${policy.swr}, stale-if-error=${policy.sie}`;
 }

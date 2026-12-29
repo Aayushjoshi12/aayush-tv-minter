@@ -10,7 +10,7 @@ import resolveMovie from "../../api/resolve-movie.js";
 import resolve from "../../api/resolve.js";
 import sources from "../../api/sources.js";
 import stream from "../../api/stream.js";
-import { createEdgeCache, policyFor, staticPolicy } from "./cache.js";
+import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
@@ -144,6 +144,17 @@ async function runHandler(handler, request, url, ctx) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    const resp = await route(request, url, ctx);
+    // Workers Cache gate (see cache.js cdnCacheControl): stamp
+    // every response, streaming bodies pass through untouched.
+    const headers = new Headers(resp.headers);
+    headers.set("cloudflare-cdn-cache-control", cdnCacheControl(url, resp));
+    const body = resp.status === 204 || resp.status === 304 ? null : resp.body;
+    return new Response(body, { status: resp.status, statusText: resp.statusText, headers });
+  },
+};
+
+async function route(request, url, ctx) {
     // Cheap early returns: no handler run for preflight, favicon,
     // unsupported methods or health HEAD. Preflight answers are
     // cacheable by the browser for a day (all handlers are
@@ -190,5 +201,4 @@ export default {
         { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } });
     return Response.json({ error: "not found" },
       { status: 404, headers: { "access-control-allow-origin": "*", "cache-control": "public, max-age=60" } });
-  },
-};
+}

@@ -8,3 +8,15 @@ SELF_BASE = "https://aayush-tv-minter.aayushjoshi592.workers.dev"
 
 [observability]
 enabled = true
+
+# Tiered cache in front of the Worker (30 Dec 2026): caches.default
+# is per-colo with no replication, so every cold colo paid a full
+# 6-19s list rebuild. Workers Cache shares an upper tier across
+# colos. Safety: index.js stamps cloudflare-cdn-cache-control=
+# no-store on EVERY non-allowlisted response (signed/player/
+# manifest/video/subtitle/resolve), public only for stored
+# allowlist hits/misses. No cross_version_cache: a deploy starts
+# empty rather than serving a superseded version's responses.
+# Requires wrangler >= 4.69 to deploy.
+[cache]
+enabled = true

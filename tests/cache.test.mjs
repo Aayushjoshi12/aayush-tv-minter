@@ -169,3 +169,50 @@ test("degraded snapshot stored with shortened fresh window", async () => {
   const stored = [...cache.store.values()][0];
   assert.equal(stored.headers.get("x-atv-fresh"), "5");
 });
+
+// --- 30 Dec: per-colo cold-miss fix ---
+import { cdnCacheControl, storeDecision } from "../worker/src/cache.js";
+
+test("list window: 45 fresh + 300 SWR + 300 SIE (physical 645s, was 120s)", () => {
+  const p = policyFor(U("/api/sources?list=1&limit=600"));
+  assert.deepEqual([p.fresh, p.swr, p.sie], [45, 300, 300]);
+});
+
+test("list key: unknown params dropped, limit clamped to paginate cap", () => {
+  assert.equal(normalizeCacheKey(U("/api/sources?list=1&limit=600&x=1&utm_source=a")),
+               normalizeCacheKey(U("/api/sources?list=1&limit=9999")));
+  assert.notEqual(normalizeCacheKey(U("/api/sources?list=1&limit=120")),
+                  normalizeCacheKey(U("/api/sources?list=1&limit=600")));
+  assert.notEqual(normalizeCacheKey(U("/api/sources?list=1&limit=600&offset=120")),
+                  normalizeCacheKey(U("/api/sources?list=1&limit=600")));
+});
+
+test("workers-cache gate: public only for stored allowlist hit/miss", () => {
+  const r = (mark, status = 200) => new Response("{}", { status,
+    headers: mark ? { "x-atv-cache": mark } : {} });
+  assert.match(cdnCacheControl(U("/api/sources?list=1&limit=600"), r("miss")),
+               /^public, max-age=45, stale-while-revalidate=300, stale-if-error=300$/);
+  assert.match(cdnCacheControl(U("/api/sources?list=1"), r("hit")), /^public,/);
+  for (const [url, resp] of [
+    ["/api/sources?list=1", r("bypass-store")],   // empty/degraded/error
+    ["/api/sources?list=1", r("stale")],          // old copy not re-pinned
+    ["/api/sources?list=1", r("miss", 502)],
+    ["/api/sources?player=1&u=https://x", r("miss")],
+    ["/api/sources?hls=1&mu=https://x", r("hit")],
+    ["/api/stream?id=12", r("miss")],             // manifest s-maxage=600 handler
+    ["/api/entertainment?video=https://x", r("miss")],
+    ["/api/entertainment?sub=https://x", r("miss")],
+    ["/api/resolve?ch=bein1", r("miss")],
+    ["/health", r(null)],
+  ]) assert.equal(cdnCacheControl(U(url), resp), "no-store", url);
+});
+
+test("ISO snapshotAt older than 30s shortens fresh (guard was dead)", () => {
+  const p = policyFor(U("/api/sources?list=1"));
+  const body = (iso) => new TextEncoder().encode(JSON.stringify(
+    { matches: [{ home: "A" }], snapshotAt: iso, stale: false }));
+  const resp = new Response("{}", { headers: { "content-type": "application/json" } });
+  assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 45);
+  assert.equal(storeDecision(resp, p,
+    body(new Date(Date.now() - 120000).toISOString())).fresh, 5);
+});
