@@ -314,6 +314,9 @@ function isAdShellEmbed(url) {
     // referer-locked; keep the server, play via ad-strip proxy.
     if (/(^|\.)(rigiy\.st|trendy448\.st|kingdome\.top|streamec\.st)$/.test(h))
       return true;
+    // LiveTV t=ifr direct embeds (30 Dec 2026): ad-heavy cast
+    // pages; only ever served through the ad-strip proxy.
+    if (h === "dlstreams.pk" || h === "emb.apl126.xyz") return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -602,9 +605,9 @@ async function serveStrippedPlayer(req, res, rawUrl) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -3035,6 +3038,7 @@ function validateResolveInput(kind, ref, iframeUrl) {
     case "falcon": {
       const u = parsePublicUrl(ref, true);
       return u && (["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) ||
+        (u.hostname === "rigiy.st" && /^\/event\/[A-Za-z0-9_-]{1,160}$/.test(u.pathname)) ||
         (hostIs(u,"falconstreams.st") && /^\/live\/[^/]+\/match\/[^/]+\/[0-9a-f]{24}$/.test(u.pathname))) &&
         !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
     }
@@ -3492,7 +3496,7 @@ async function resolveLivetv(ref) {
         // carries c=<channel> and, later in the query, lid=<link>;
         // the webplayer is fetched from the winning host.
         const links = await firstOk(
-          ["livetv.sx", "livetv-924.me"].map((h) => "https://" + h + "/player/links/ru/" + eid),
+          ["livetv954.me", "livetv.sx", "livetv-924.me"].map((h) => "https://" + h + "/player/links/ru/" + eid),
           3000
         );
         if (links) {
@@ -3535,6 +3539,16 @@ async function resolveLivetv(ref) {
           const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
           if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
           collectP2p(webHtml);
+          // t=ifr era (30 Dec 2026 census): gowm now embeds
+          // dlstreams.pk/cast/stream-N.php (or emb.apl126.xyz)
+          // instead of tvope. The gowm wrapper stays banned
+          // (wrong-match/ad gates, 7 Dec), but the DIRECT embed
+          // through the ad-strip player proxy is a different
+          // surface: CSP blocks its ad hosts, window.open stubbed.
+          if (!p2pHosts.length) {
+            const ifrM = webHtml.match(/https:\/\/(?:dlstreams\.pk\/cast\/[A-Za-z0-9._-]+\.php|emb\.apl126\.xyz\/[A-Za-z0-9._\/-]+)/);
+            if (ifrM) return { kind: "iframe", url: adStrippedPlayerUrl(ifrM[0]) };
+          }
         }
       }
       if (p2pHosts.length && eid) livetvP2pMemo.set(eid, { ts: Date.now(), hosts: p2pHosts });
@@ -4973,8 +4987,12 @@ async function collectFalcon() {
       const k = norm(home) + "|" + norm(away) + "|" + ref;
       if (seenRow.has(k)) continue;
       seenRow.add(k);
+      // rigiy.st/event refs arrive inside falcon iframeStreams but
+      // are the fx2 shape; labelling them falcon made resolve 400
+      // (validator rejects rigiy) — 30 Dec census, 3/66 refs.
+      const kind = /^https:\/\/rigiy\.st\/event\//.test(ref) ? "fx2" : "falcon";
       rows.push({ home, away, league, sport: league, startTs, status,
-        src: { kind: "falcon", ref, quality: "HD" } });
+        src: { kind, ref, quality: "HD" } });
       if (rows.length >= 300) break;
     }
     if (rows.length >= 300) break;
