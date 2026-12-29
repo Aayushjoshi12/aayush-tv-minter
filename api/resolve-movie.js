@@ -4291,7 +4291,13 @@ export default async function handler(req, res) {
           : `https://embed.vidrift.net/embed/movie/${tmdbId}`;
       const page = await fetchWithTimeout(
         embedUrl,
-        { "User-Agent": UA, Referer: "https://aayushlife.live/" },
+        // Embed page gates on fetch metadata (30 Dec 2026): plain
+        // script fetch 403s from worker AND VM egress; browser
+        // iframe navigation headers pass (verified).
+        { "User-Agent": UA, Referer: "https://balenshah.tech/",
+          "Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate",
+          "Sec-Fetch-Site": "cross-site",
+          Accept: "text/html,application/xhtml+xml" },
         8000,
         // VidRift's embed page 403s script fetches ("Embed this page
         // in an iframe"): undici sends sec-fetch-mode: cors, which
