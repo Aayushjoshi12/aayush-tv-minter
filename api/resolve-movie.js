@@ -2599,11 +2599,12 @@ async function hubCandidates(filePages, want, deadline) {
 // is another hit), then return it for a direct 302. Fresh
 // batches re-mint workers until the deadline. Nothing here
 // depends on browser fetch/CORS behaviour.
-async function directDownload(filePages, deadline) {
+async function directDownloadList(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
   if (!pages.length) return null;
   const probedDead = new Set();
   let flaky = null;
+  const live = [];
   for (let batch = 0; batch < 3 && Date.now() < deadline; batch++) {
     const batchUntil = Math.min(deadline, Date.now() + 6000);
     const cands = (await hubCandidates(pages, 16, batchUntil)
@@ -2622,14 +2623,100 @@ async function directDownload(filePages, deadline) {
         const r2 = await probeDirectInfo(c, 1, 4000).catch(() => ({ ok: false, status: 0 }));
         if (!r2.ok) { probedDead.add(k); if (r2.status !== 429) flaky = flaky || c; continue; }
       }
-      return c;
+      live.push(c);
+      if (live.length >= 4) return live;
     }
-    if (r2devFallback) return r2devFallback;
+    if (live.length) return live;
+    if (r2devFallback) return [r2devFallback];
     for (const p of pages) genLinkCache.delete(p);
     if (Date.now() < deadline)
       await new Promise((r) => setTimeout(r, 1200 * (batch + 1)));
   }
-  return flaky;
+  return flaky ? [flaky] : [];
+}
+async function directDownload(filePages, deadline) {
+  return (await directDownloadList(filePages, deadline))[0] || null;
+}
+const isR2Host = (url) => /\.(r2\.dev|r2\.cloudflarestorage\.com)$/.test(directHost(url));
+// Range proxy (29 Dec): R2 answered 429 to the browser even after
+// a live probe (rate limit trips between probe and redirect).
+// Never 302 to R2 again: stream the client's Range through here,
+// trying each alternate mirror in order; a 429/403/5xx before any
+// byte cools that mirror and falls to the next, then re-mints.
+// Non-R2 mirrors keep the fast direct 302.
+async function fetchDirectStream(url, range) {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const u = parsePublicUrl(current, true);
+    if (!u) throw new Error("blocked");
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 15000);
+    if (to.unref) to.unref();
+    let r;
+    try {
+      r = await fetch(u.href, { redirect: "manual", signal: ctl.signal,
+        headers: { "User-Agent": UA, Accept: "*/*",
+          ...(range ? { Range: range } : {}) } });
+    } finally { clearTimeout(to); }
+    if ([301,302,303,307,308].includes(r.status)) {
+      const loc = r.headers.get("location");
+      try { if (r.body) await r.body.cancel(); } catch {}
+      if (!loc) throw new Error("redirect");
+      current = new URL(loc, u).href;
+      continue;
+    }
+    return r;
+  }
+  throw new Error("redirects");
+}
+async function proxyDirectRange(req, res, filePages, deadline) {
+  const range = String((req.headers && req.headers.range) || "").trim();
+  const safeRange = /^bytes=\d*-\d*(,\s*bytes=\d*-\d*)*$/.test(range) ? range : "";
+  let cands = await directDownloadList(filePages, deadline).catch(() => []);
+  for (let round = 0; round < 2; round++) {
+    for (const c of cands) {
+      if (!isR2Host(c)) return c; // caller 302s non-R2
+      try {
+        const up = await fetchDirectStream(c, safeRange);
+        if (up.status === 429 || up.status === 403 || up.status >= 500) {
+          coolDirect(c, up.headers.get("retry-after"));
+          try { if (up.body) await up.body.cancel(); } catch {}
+          continue;
+        }
+        if (up.status !== 200 && up.status !== 206) {
+          try { if (up.body) await up.body.cancel(); } catch {}
+          continue;
+        }
+        const name = decodeURIComponent(c.split("/").pop().split("?")[0] || "download");
+        res.status(up.status);
+        for (const h of ["content-type","content-length","content-range","accept-ranges","etag","last-modified"]) {
+          const v = up.headers.get(h); if (v) res.setHeader(h, v);
+        }
+        if (!up.headers.get("accept-ranges")) res.setHeader("accept-ranges", "bytes");
+        res.setHeader("Content-Disposition",
+          "attachment; filename*=UTF-8''" + encodeURIComponent(name));
+        res.setHeader("Cache-Control", "no-store");
+        if (req.method === "HEAD" || !up.body) {
+          try { if (up.body) await up.body.cancel(); } catch {}
+          res.end(); return "proxied";
+        }
+        const reader = up.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) res.write(Buffer.from(value));
+        }
+        res.end();
+        return "proxied";
+      } catch { coolDirect(c, 60); }
+    }
+    if (round === 0) {
+      for (const fp of filePages) genLinkCache.delete(fp);
+      cands = await directDownloadList(filePages, Date.now() + 12000).catch(() => []);
+      if (!cands.length) break;
+    }
+  }
+  return null;
 }
 // Race several file pages (primary + alternate source/quality)
 // in parallel; first verified-live direct wins. Phases keep
@@ -4602,7 +4689,8 @@ export default async function handler(req, res) {
       // Only a Range-probe-verified live file is redirected to;
       // quota-dead candidates are never handed to the browser.
       const direct = filePages.length
-        ? await directDownload(filePages, deadline).catch(() => null) : null;
+        ? await proxyDirectRange(req, res, filePages, deadline).catch(() => null) : null;
+      if (direct === "proxied") return;
       if (!direct) {
         if (modFallbackPage) {
           res.setHeader("Location", modFallbackPage);

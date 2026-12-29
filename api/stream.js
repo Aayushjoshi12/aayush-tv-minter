@@ -244,11 +244,11 @@ export default async function handler(req, res) {
       // Two fast unwrap tries (fresh inner session each) before
       // the shielded-outer last resort: one slow/failed vs_src
       // call used to drop manual taps onto the popunder outer.
-      for (let attempt = 0; attempt < 2 && !inner; attempt++) {
+      for (let attempt = 0; attempt < 3 && !inner; attempt++) {
         try {
           const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
           const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
-            (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1";
+            (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1&_=" + Date.now() + attempt;
           const ctl = new AbortController();
           const to = setTimeout(() => ctl.abort(), 4000);
           const r = await fetch(api, { signal: ctl.signal, headers: {
@@ -260,7 +260,23 @@ export default async function handler(req, res) {
             const iu = new URL(d.src);
             if (iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
                 iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
-                /^\/(embed|e)\//.test(iu.pathname)) inner = iu.href;
+                /^\/(embed|e)\//.test(iu.pathname)) {
+              // Fresh-mint fallback: an expired-session inner
+              // still loads (black), so probe its HTML and
+              // re-mint instead of handing it to the browser.
+              let expired = false;
+              try {
+                const pc = new AbortController();
+                const pt = setTimeout(() => pc.abort(), 3500);
+                const pr = await fetch(iu.href, { signal: pc.signal, headers: {
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                  Referer: target } });
+                clearTimeout(pt);
+                const txt = pr.ok ? (await pr.text()).slice(0, 200000) : "";
+                expired = !pr.ok || /session[^<]{0,40}expired|expired[^<]{0,40}session|invalid session|session invalid/i.test(txt);
+              } catch { expired = false; }
+              if (!expired) inner = iu.href;
+            }
           }
         } catch { /* retry once, then shielded outer below */ }
       }
@@ -271,12 +287,12 @@ export default async function handler(req, res) {
       html = head
         + "<iframe id=\"p\" src=\"" + esc(inner) + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
         + "<script>var p=document.getElementById('p'),loaded=false,alive=false,used=false;"
-        + "p.addEventListener('load',function(){loaded=true;});"
-        + "window.addEventListener('message',function(e){if(e.source===p.contentWindow)alive=true;});"
+        + "p.addEventListener('load',function(){loaded=true;try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
+        + "window.addEventListener('message',function(e){if(e.source===p.contentWindow){alive=true;try{parent.postMessage({vswrap:'alive'},'*')}catch(x){}}});"
         + "window.addEventListener('blur',function(){used=true;});"
-        + "setTimeout(function(){if(loaded||alive||used)return;"
-        + "try{if(sessionStorage.getItem('vswrapFresh'))return;sessionStorage.setItem('vswrapFresh','1');}catch(e){return;}"
-        + "location.reload();},9000);"
+        + "setTimeout(function(){if(alive||used)return;"
+        + "try{if(sessionStorage.getItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40)))return;sessionStorage.setItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40),'1');}catch(e){return;}"
+        + "location.reload();},8000);"
         + "</" + "script></body></html>";
     } else {
       html = head
