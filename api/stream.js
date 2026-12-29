@@ -200,24 +200,79 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
+  // Movies Server 8 / Server 7 embed ad-strip (29 Dec v2): the
+  // 3-click shield v1 ate the clicks needed to START picture
+  // (player-side popunder counters never saw shield clicks, so
+  // ads still fired on the first real click) and Server 8 felt
+  // dead. v2: play the INNER player in a sandboxed iframe
+  // (allow-scripts+same-origin+presentation, NO allow-popups /
+  // top-navigation, so popup/popunder ads are blocked by the
+  // browser) with no shield — clicks reach the player at once.
+  //  - catalogue play page: sandboxed directly (its popup config
+  //    is anchor-method; sandbox blocks it; no sandbox detector).
+  //  - vidsrc outer page DOES detect sandbox (sbx.js redirects),
+  //    so unwrap it server-side via its own vs_src.php JSON to
+  //    the inner player and sandbox that instead; the outer ad
+  //    script never loads.
+  // Fallback: if the sandboxed inner sends no postMessage and
+  // the user has not clicked into it (window blur) within 9s,
+  // swap once to the original embed unsandboxed behind a
+  // 1-click shield, so an unwrap/sandbox failure is not a dead
+  // server. goodstream keeps the v1 shield (unverified sandbox
+  // behaviour, not a Server 8 path).
   if (req.query.vswrap) {
-    let target = "";
+    let target = "", kind = "";
     try {
       const t = new URL(String(req.query.vswrap));
-      if (t.protocol==="https:" && !t.username && !t.password && !t.port &&
-          (((t.hostname==="vidsrc.me"||t.hostname==="vidsrc.sh") && /^\/embed\/(movie|tv)\//.test(t.pathname)) ||
-           (t.hostname==="goodstream.cc" && t.pathname.startsWith("/embed/")) ||
-           (t.hostname==="holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play")==="1"))) target = t.href;
+      if (t.protocol === "https:" && !t.username && !t.password && !t.port) {
+        if ((t.hostname === "vidsrc.me" || t.hostname === "vidsrc.sh") && /^\/embed\/(movie|tv)\/\d+(\/\d+\/\d+)?$/.test(t.pathname)) { target = t.href; kind = "vidsrc"; }
+        else if (t.hostname === "goodstream.cc" && t.pathname.startsWith("/embed/")) { target = t.href; kind = "shield"; }
+        else if (t.hostname === "holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play") === "1") { target = t.href; kind = "sandbox"; }
+      }
     } catch {}
     if (!target) return res.status(400).json({ error: "bad vswrap param" });
-    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
-      + "<iframe src=\"" + esc + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
-      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-      + "<script>var s=document.getElementById('s'),n=0,rearmed=false;"
-      + "s.addEventListener('pointerdown',function(e){e.preventDefault();n++;if(n>=3){s.style.display='none';}});"
-      + "window.addEventListener('blur',function(){if(rearmed||n<3)return;rearmed=true;setTimeout(function(){n=2;s.style.display='block';},1200);});"
-      + "</" + "script></body></html>";
+    const esc = (u) => u.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    let inner = kind === "sandbox" ? target : "";
+    if (kind === "vidsrc") {
+      try {
+        const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
+        const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
+          (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1";
+        const ctl = new AbortController();
+        const to = setTimeout(() => ctl.abort(), 6000);
+        const r = await fetch(api, { signal: ctl.signal, headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+          Referer: target, Accept: "application/json" } });
+        clearTimeout(to);
+        const d = r.ok ? await r.json().catch(() => null) : null;
+        if (d && typeof d.src === "string") {
+          const iu = new URL(d.src);
+          if (iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
+              iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
+              /^\/(embed|e)\//.test(iu.pathname)) inner = iu.href;
+        }
+      } catch { /* unwrap failed: shielded outer below */ }
+    }
+    const head = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>";
+    let html;
+    if (inner) {
+      html = head
+        + "<iframe id=\"p\" src=\"" + esc(inner) + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+        + "<script>var p=document.getElementById('p'),alive=false,used=false,swapped=false;"
+        + "window.addEventListener('message',function(e){if(e.source===p.contentWindow)alive=true;});"
+        + "window.addEventListener('blur',function(){used=true;});"
+        + "setTimeout(function(){if(alive||used||swapped)return;swapped=true;"
+        + "p.removeAttribute('sandbox');p.src=" + JSON.stringify(target) + ";"
+        + "var s=document.createElement('div');s.style.cssText='position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer';"
+        + "s.addEventListener('pointerdown',function(e){e.preventDefault();s.remove();});document.body.appendChild(s);},9000);"
+        + "</" + "script></body></html>";
+    } else {
+      html = head
+        + "<iframe src=\"" + esc(target) + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+        + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+        + "<script>var s=document.getElementById('s');s.addEventListener('pointerdown',function(e){e.preventDefault();s.remove();});"
+        + "</" + "script></body></html>";
+    }
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
