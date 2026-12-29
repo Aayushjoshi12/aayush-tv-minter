@@ -598,6 +598,8 @@ function watchCacheGet(key) {
   }
   return hit.text;
 }
+const astraCache = new Map();
+const astraInflight = new Map();
 function watchCacheSet(key, text) {
   if (WATCH_MASTER_CACHE.size >= WATCH_MASTER_MAX) {
     const first = WATCH_MASTER_CACHE.keys().next().value;
@@ -3590,10 +3592,21 @@ function rewriteManifestText(text, target, embedRef) {
   const toProxy = (u) =>
     `${self}?manifest=${encodeURIComponent(u)}` +
     (embedRef ? `&ref=${encodeURIComponent(embedRef)}` : "");
+  // BigBang (VidRift's baked H.264 copy, 30 Dec 2026): master +
+  // variants on *.darkbright6.top, segments/init on
+  // *.vyrnex836.site, ALL referer-gated to embed.vidrift.net
+  // (403 no-referer, 404 site referer — verified 30 Dec). So
+  // nested manifests go through ?manifest= AND segments through
+  // ?bbseg=, both re-adding the embed Referer server-side.
+  const bigbang = !!embedRef &&
+    /(^|\.)(darkbright6\.top|vyrnex836\.site)$/.test(base.hostname);
+  const toSegProxy = (u) =>
+    `${self}?bbseg=${encodeURIComponent(u)}&ref=${encodeURIComponent(embedRef)}`;
   const needsProxy = (u) =>
     /^https:\/\/[a-z0-9.-]+\.(freecdn4\.top|nm-cdn2\.top)\/.+\.m3u8/.test(u) ||
     (embedRef &&
-      /^https:\/\/embed\.vidrift\.net\/api\/orion\/.+\.m3u8/.test(u));
+      /^https:\/\/embed\.vidrift\.net\/api\/orion\/.+\.m3u8/.test(u)) ||
+    (bigbang && /^https:\/\/[a-z0-9.-]+\.darkbright6\.top\/.+\.m3u8/.test(u));
   clean = clean
     .split("\n")
     .map((line) => {
@@ -3601,9 +3614,13 @@ function rewriteManifestText(text, target, embedRef) {
       if (!t) return line;
       // URI="..." attributes (EXT-X-MEDIA audio links, EXT-X-KEY).
       if (t.startsWith("#") && t.includes('URI="')) {
-        return line.replace(/URI="([^"]+\.m3u8[^"]*)"/g, (m, u) => {
+        return line.replace(/URI="([^"]+)"/g, (m, u) => {
           const abs = /^https?:\/\//.test(u) ? u : new URL(u, base).href;
-          return needsProxy(abs) ? `URI="${toProxy(abs)}"` : `URI="${abs}"`;
+          if (/\.m3u8(\?|$)/.test(abs))
+            return needsProxy(abs) ? `URI="${toProxy(abs)}"` : `URI="${abs}"`;
+          // EXT-X-MAP init segment / EXT-X-KEY: BigBang's are
+          // referer-gated like its segments.
+          return bigbang ? `URI="${toSegProxy(abs)}"` : m;
         });
       }
       if (t.startsWith("#")) return line;
@@ -3612,9 +3629,10 @@ function rewriteManifestText(text, target, embedRef) {
         const abs = new URL(t, base).href;
         return needsProxy(abs) ? toProxy(abs) : abs;
       }
-      // A segment: make relative names absolute on the CDN host.
-      if (!/^https?:\/\//.test(t)) return new URL(t, base).href;
-      return line;
+      // A segment: BigBang's must proxy (referer gate above);
+      // others just make relative names absolute on the CDN host.
+      const absSeg = /^https?:\/\//.test(t) ? t : new URL(t, base).href;
+      return bigbang ? toSegProxy(absSeg) : absSeg;
     })
     .join("\n");
   return clean;
@@ -3878,20 +3896,23 @@ export default async function handler(req, res) {
       // VidRift Orion manifests: the Referer must be the embed page
       // the manifest was baked for (?watch= passes it as &ref=).
       const orion = /^https:\/\/embed\.vidrift\.net\/api\/orion\/[A-Za-z0-9]+\/.+\.m3u8/.exec(target);
+      // BigBang nested manifests (30 Dec 2026): same embed-referer
+      // gate as Orion, different CDN family.
+      const bigbang = /^https:\/\/[a-z0-9.-]+\.darkbright6\.top\/.+\.m3u8/.exec(target);
       const embedRef =
-        orion &&
+        (orion || bigbang) &&
         /^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(
           String(q.ref || "")
         )
           ? String(q.ref)
           : "";
-      if (!net52 && !cdn && !orion) {
+      if (!net52 && !cdn && !orion && !bigbang) {
         return res.status(400).json({ error: "Bad manifest URL" });
       }
-      if (orion && !embedRef) {
+      if ((orion || bigbang) && !embedRef) {
         return res.status(400).json({ error: "Missing embed referer" });
       }
-      const referer = orion
+      const referer = (orion || bigbang)
         ? embedRef
         : net52
           ? `https://${net52[1]}/pv/`
@@ -3918,6 +3939,64 @@ export default async function handler(req, res) {
         .send(rewriteManifestText(text, target, embedRef));
     } catch {
       return res.status(502).json({ error: "Manifest fetch failed" });
+    }
+  }
+
+  // --- BigBang segment proxy (30 Dec 2026): segments/init/subtitle
+  // files are referer-gated to embed.vidrift.net, which a browser
+  // on the site cannot send. Stream them through here with the
+  // embed Referer re-added. Allowlisted CDN family + media
+  // extensions only; Range passed through for hls.js seeks.
+  if (q.bbseg) {
+    try {
+      const target = String(q.bbseg);
+      const u = parsePublicUrl(target, true);
+      const ref = String(q.ref || "");
+      // Segment hosts rotate per title (vyrnex836.site,
+      // getupindo.top, t6ks2wz.top seen 30 Dec), so the allowlist
+      // is the path shape: /hls/<hash>/<ver>/<track>/<file> with a
+      // media extension (often disguised .m4s.jpg/.png).
+      if (!u ||
+          !/^[a-z0-9-]+\.[a-z0-9-]+\.(top|site)$/.test(u.hostname) ||
+          !/^\/hls\/[0-9a-f]+\/[^/]+\/[^/]+\/[A-Za-z0-9._-]+\.(m4s|mp4|ts|m4a|aac|vtt)(\.(jpe?g|png))?$/i.test(u.pathname) ||
+          !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(ref)) {
+        return res.status(400).json({ error: "Bad segment URL" });
+      }
+      const range = String((req.headers && req.headers.range) || "").trim();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 30000);
+      if (timer.unref) timer.unref();
+      const up = await fetch(u.href, {
+        headers: { "User-Agent": UA, Referer: ref,
+          ...(range && /^bytes=\d*-\d*$/.test(range) ? { Range: range } : {}) },
+        redirect: "follow",
+        signal: ctrl.signal,
+      });
+      if (up.status !== 200 && up.status !== 206) {
+        clearTimeout(timer);
+        try { if (up.body) await up.body.cancel(); } catch {}
+        return res.status(502).json({ error: "Segment fetch failed", upstream: up.status });
+      }
+      res.status(up.status);
+      for (const h of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+        const v = up.headers.get(h); if (v) res.setHeader(h, v);
+      }
+      res.setHeader("Cache-Control", "public, max-age=3600");
+      if (req.method === "HEAD" || !up.body) {
+        clearTimeout(timer);
+        try { if (up.body) await up.body.cancel(); } catch {}
+        return res.end();
+      }
+      const reader = up.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) res.write(Buffer.from(value));
+      }
+      clearTimeout(timer);
+      return res.end();
+    } catch {
+      return res.status(502).json({ error: "Segment fetch failed" });
     }
   }
 
@@ -4114,6 +4193,19 @@ export default async function handler(req, res) {
   // source and plays its direct link (no proxy in the play path).
   if (q.astra) {
     try {
+      // 30 Dec 2026: upstream answers Cloudflare Error 1027
+      // ("website temporarily rate limited" — the zone's plan
+      // quota, not our headers/IP; bare request 403s, correct
+      // Referer/Origin gets 429/1027 from every egress incl.
+      // api.* mirror). Hammering it only burns the quota when it
+      // resets, so: cache successes 10 min, dedupe in-flight,
+      // negative-cache 429 for 5 min and answer {sources:[]}
+      // fast (page falls back at once instead of eating a 502).
+      const astraKey = [q.astra, q.type, q.se, q.ep].join("|");
+      const astraHit = astraCache.get(astraKey);
+      if (astraHit && Date.now() - astraHit.at < astraHit.ttl) {
+        return res.status(200).json({ sources: astraHit.sources });
+      }
       const tmdbId = String(q.astra).trim();
       const type = q.type === "tv" ? "tv" : "movie";
       const season = Math.max(1, parseInt(String(q.se || "1"), 10) || 1);
@@ -4124,19 +4216,35 @@ export default async function handler(req, res) {
       const url =
         "https://astra0.thatis3word.dev/api/resolve?type=" + type + "&id=" + tmdbId +
         (type === "tv" ? "&season=" + season + "&episode=" + episode + "&s=" + season + "&e=" + episode : "");
-      const r = await fetchWithTimeout(
-        url,
-        { "User-Agent": UA, Referer: "https://player-4aq.pages.dev/", Origin: "https://player-4aq.pages.dev" },
-        8000
-      );
-      if (!r.ok) {
-        return res.status(502).json({ error: "Astra fetch failed", upstream: r.status });
+      let pending = astraInflight.get(astraKey);
+      if (!pending) {
+        pending = (async () => {
+          const r = await fetchWithTimeout(
+            url,
+            { "User-Agent": UA, Referer: "https://player-4aq.pages.dev/", Origin: "https://player-4aq.pages.dev", Accept: "application/json" },
+            8000
+          );
+          if (r.status === 429) return { limited: true, sources: [] };
+          if (!r.ok) return { error: r.status, sources: [] };
+          const d = await r.json().catch(() => null);
+          const srcs = ((d && d.success && Array.isArray(d.sources)) ? d.sources : [])
+            .filter((s) => s && s.url && /\.m3u8(\?|$)/i.test(s.url))
+            .map((s) => ({ quality: String(s.quality || ""), url: s.url, provider: String(s.provider || "") }));
+          return { sources: srcs };
+        })().finally(() => astraInflight.delete(astraKey));
+        astraInflight.set(astraKey, pending);
       }
-      const d = await r.json();
-      const srcs = ((d && d.success && Array.isArray(d.sources)) ? d.sources : [])
-        .filter((s) => s && s.url && /\.m3u8(\?|$)/i.test(s.url))
-        .map((s) => ({ quality: String(s.quality || ""), url: s.url, provider: String(s.provider || "") }));
-      return res.status(200).json({ sources: srcs });
+      const out = await pending;
+      if (out.error) {
+        return res.status(502).json({ error: "Astra fetch failed", upstream: out.error });
+      }
+      if (astraCache.size > 200) astraCache.clear();
+      astraCache.set(astraKey, {
+        at: Date.now(),
+        ttl: out.limited ? 5 * 60 * 1000 : 10 * 60 * 1000,
+        sources: out.sources,
+      });
+      return res.status(200).json({ sources: out.sources });
     } catch {
       return res.status(502).json({ error: "Astra fetch failed" });
     }
@@ -4207,6 +4315,37 @@ export default async function handler(req, res) {
         type === "tv"
           ? `tv/${tmdbId}/${season}/${episode}`
           : `movie/${tmdbId}`;
+      // BigBang lead (30 Dec 2026): the embed page now bakes a
+      // direct H.264 copy (meta.bigbangUrl, multi-audio + subs,
+      // 1080p) — the same copy the embed player itself plays.
+      // Titan's /api/source/ is Cloudflare-bot-checked from every
+      // datacentre egress (403 from this VM and the worker) and
+      // the browser-side titanUrl hand-off no longer plays, which
+      // is why Server 1 returned noSource/fallback for every
+      // title in the 30 Dec census. BigBang's manifests/segments
+      // are referer-gated to the embed page, so the master is
+      // rewritten through ?manifest=/?bbseg= (see
+      // rewriteManifestText). Not cached: the baked URL is signed.
+      // Falls through to Titan/Orion when BigBang has no copy or
+      // its codec needs HEVC the browser lacks.
+      const bbUrl = typeof meta.bigbangUrl === "string" ? meta.bigbangUrl : "";
+      const bbOk = bbUrl && (hevc || meta.bigbangCodec === "h264") &&
+        /^https:\/\/[a-z0-9.-]+\.darkbright6\.top\/.+\.m3u8/.test(bbUrl);
+      if (bbOk) {
+        for (const cand of [bbUrl, meta.bigbangFallback, meta.bigbangLast]) {
+          if (typeof cand !== "string" ||
+              !/^https:\/\/[a-z0-9.-]+\.darkbright6\.top\/.+\.m3u8/.test(cand)) continue;
+          try {
+            const mr = await fetchWithTimeout(
+              cand, { "User-Agent": UA, Referer: embedUrl }, 8000, null, 1024 * 1024);
+            if (!mr.ok) continue;
+            const mtext = await mr.text();
+            if (!mtext.startsWith("#EXTM3U")) continue;
+            res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+            return res.status(200).send(rewriteManifestText(mtext, cand, embedUrl));
+          } catch { /* next BigBang route, then Titan/Orion */ }
+        }
+      }
       // H.264 path (Titan): a direct signed .m3u8, no Referer gate,
       // CORS * — the resolver fetches the manifest text and hands it
       // to the page (its segment URLs are already absolute).
