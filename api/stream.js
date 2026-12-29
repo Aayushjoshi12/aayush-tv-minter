@@ -200,40 +200,41 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
-  // Movies Server 8 / Server 7 embed ad-strip (29 Dec v2): the
-  // 3-click shield v1 ate the clicks needed to START picture
-  // (player-side popunder counters never saw shield clicks, so
-  // ads still fired on the first real click) and Server 8 felt
-  // dead. v2: play the INNER player in a sandboxed iframe
+  // Movies Server 8 / Server 7 embed ad-strip (30 Dec v4):
+  // EVERY inner player plays in a sandboxed iframe
   // (allow-scripts+same-origin+presentation, NO allow-popups /
-  // top-navigation, so popup/popunder ads are blocked by the
-  // browser) with no shield — clicks reach the player at once.
-  //  - catalogue play page: sandboxed directly (its popup config
-  //    is anchor-method; sandbox blocks it; no sandbox detector).
-  //  - vidsrc outer page DOES detect sandbox (sbx.js redirects),
-  //    so unwrap it server-side via its own vs_src.php JSON to
-  //    the inner player and sandbox that instead; the outer ad
-  //    script never loads.
-  // Session refresh (29 Dec v3): NEVER swap a loaded inner to
-  // the unsandboxed original. The v2 9s swap fired whenever the
-  // inner sent no postMessage and the user had not clicked yet
-  // (abyss/vidsrc inners do neither while autoplaying muted),
-  // reloading the player black mid-start and then letting its
-  // anchor popunder (playClicks=2) fire on the next real clicks
-  // — the reported session-expired black + popunder. A loaded
-  // sandboxed inner stays sandboxed (popups blocked by the
-  // browser). Only if the inner never even loads in 9s do we
-  // reload this wrapper once, which re-mints a fresh inner
-  // session server-side, still sandboxed. goodstream keeps the
-  // v1 shield (unverified sandbox behaviour, not a Server 8
-  // path).
+  // allow-top-navigation), so the browser blocks popup/popunder
+  // ads on EVERY control click — play, seek, subtitle, audio,
+  // settings, fullscreen — while the click still reaches the
+  // control. A transparent click shield cannot do this: shield
+  // clicks never reach the player's popunder counter, so the
+  // first real clicks (e.g. the subtitle button) still fired it
+  // (reported: subtitle click opened an AliExpress popunder).
+  //  - catalogue embed (goodstream) IS a Server 8 path — the
+  //    resolver returns it as the catalogue copy — so it is
+  //    sandboxed directly now, not shielded/unsandboxed.
+  //  - catalogue play page: sandboxed directly.
+  //  - vidsrc outer page detects sandbox (sbx.js redirects), so
+  //    unwrap it server-side via its vs_src.php JSON to the
+  //    inner player and sandbox that; the outer ad script never
+  //    loads. Unwrap attempts race IN PARALLEL (30 Dec speed):
+  //    sequential 3x (4s vs_src + 3.5s inner probe) could hold
+  //    the wrapper ~20s before the iframe was even served — the
+  //    reported 20s buffering. Parallel first-good-inner wins,
+  //    worst case ~2.5s. If every unwrap fails, the outer still
+  //    loads SANDBOXED (never unsandboxed/shielded) and the
+  //    wrapper reloads once for a fresh mint: no popunder path
+  //    exists in this wrapper at all.
+  // Session refresh (29 Dec v3, kept): never swap a loaded
+  // inner to an unsandboxed original; only a never-alive inner
+  // reloads the wrapper once for a fresh sandboxed session.
   if (req.query.vswrap) {
     let target = "", kind = "";
     try {
       const t = new URL(String(req.query.vswrap));
       if (t.protocol === "https:" && !t.username && !t.password && !t.port) {
         if ((t.hostname === "vidsrc.me" || t.hostname === "vidsrc.sh") && /^\/embed\/(movie|tv)\/\d+(\/\d+\/\d+)?$/.test(t.pathname)) { target = t.href; kind = "vidsrc"; }
-        else if (t.hostname === "goodstream.cc" && t.pathname.startsWith("/embed/")) { target = t.href; kind = "shield"; }
+        else if (t.hostname === "goodstream.cc" && /^\/embed\/[A-Za-z0-9_-]+$/.test(t.pathname)) { target = t.href; kind = "sandbox"; }
         else if (t.hostname === "holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play") === "1") { target = t.href; kind = "sandbox"; }
       }
     } catch {}
@@ -241,68 +242,72 @@ export default async function handler(req, res) {
     const esc = (u) => u.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     let inner = kind === "sandbox" ? target : "";
     if (kind === "vidsrc") {
-      // Two fast unwrap tries (fresh inner session each) before
-      // the shielded-outer last resort: one slow/failed vs_src
-      // call used to drop manual taps onto the popunder outer.
-      for (let attempt = 0; attempt < 3 && !inner; attempt++) {
+      const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
+      const ctls = [];
+      const attempt = async (n) => {
+        const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
+          (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1&_=" + Date.now() + n;
+        const ctl = new AbortController(); ctls.push(ctl);
+        const to = setTimeout(() => ctl.abort(), 2500);
         try {
-          const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
-          const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
-            (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1&_=" + Date.now() + attempt;
-          const ctl = new AbortController();
-          const to = setTimeout(() => ctl.abort(), 4000);
           const r = await fetch(api, { signal: ctl.signal, headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
             Referer: target, Accept: "application/json" } });
-          clearTimeout(to);
           const d = r.ok ? await r.json().catch(() => null) : null;
-          if (d && typeof d.src === "string") {
-            const iu = new URL(d.src);
-            if (iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
-                iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
-                /^\/(embed|e)\//.test(iu.pathname)) {
-              // Fresh-mint fallback: an expired-session inner
-              // still loads (black), so probe its HTML and
-              // re-mint instead of handing it to the browser.
-              let expired = false;
-              try {
-                const pc = new AbortController();
-                const pt = setTimeout(() => pc.abort(), 3500);
-                const pr = await fetch(iu.href, { signal: pc.signal, headers: {
-                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-                  Referer: target } });
-                clearTimeout(pt);
-                const txt = pr.ok ? (await pr.text()).slice(0, 200000) : "";
-                expired = !pr.ok || /session[^<]{0,40}expired|expired[^<]{0,40}session|invalid session|session invalid/i.test(txt);
-              } catch { expired = false; }
-              if (!expired) inner = iu.href;
-            }
-          }
-        } catch { /* retry once, then shielded outer below */ }
-      }
+          if (!d || typeof d.src !== "string") return "";
+          const iu = new URL(d.src);
+          if (!(iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
+              iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
+              /^\/(embed|e)\//.test(iu.pathname))) return "";
+          // Expired-session inner still loads (black): probe only
+          // the first chunk (1.5s cap) and re-mint instead of
+          // handing it to the browser. Probe failure = keep it.
+          try {
+            const pc = new AbortController(); ctls.push(pc);
+            const pt = setTimeout(() => pc.abort(), 1500);
+            const pr = await fetch(iu.href, { signal: pc.signal, headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+              Referer: target } });
+            clearTimeout(pt);
+            if (!pr.ok) return "";
+            let txt = "";
+            if (pr.body && pr.body.getReader) {
+              const rd = pr.body.getReader();
+              const first = await rd.read().catch(() => null);
+              if (first && first.value) txt = new TextDecoder().decode(first.value).slice(0, 65536);
+              try { await rd.cancel(); } catch {}
+            } else txt = (await pr.text()).slice(0, 65536);
+            if (/session[^<]{0,40}expired|expired[^<]{0,40}session|invalid session|session invalid/i.test(txt)) return "";
+          } catch (e) { if (e && e.name === "AbortError" && ctl.signal.aborted) return ""; }
+          return iu.href;
+        } catch { return ""; }
+        finally { clearTimeout(to); }
+      };
+      inner = await new Promise((resolve) => {
+        let left = 3, done = false;
+        for (let n = 0; n < 3; n++) attempt(n).then((u) => {
+          if (done) return;
+          if (u) { done = true; ctls.forEach((c) => { try { c.abort(); } catch {} }); resolve(u); }
+          else if (--left === 0) resolve("");
+        }).catch(() => { if (!done && --left === 0) resolve(""); });
+      });
     }
-    const head = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>";
-    let html;
-    if (inner) {
-      html = head
-        + "<iframe id=\"p\" src=\"" + esc(inner) + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
-        + "<script>var p=document.getElementById('p'),loaded=false,alive=false,used=false;"
-        + "p.addEventListener('load',function(){loaded=true;try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
-        + "window.addEventListener('message',function(e){if(e.source===p.contentWindow){alive=true;try{parent.postMessage({vswrap:'alive'},'*')}catch(x){}}});"
-        + "window.addEventListener('blur',function(){used=true;});"
-        + "setTimeout(function(){if(alive||used)return;"
-        + "try{if(sessionStorage.getItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40)))return;sessionStorage.setItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40),'1');}catch(e){return;}"
-        + "location.reload();},8000);"
-        + "</" + "script></body></html>";
-    } else {
-      html = head
-        + "<iframe src=\"" + esc(target) + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
-        + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-        + "<script>var s=document.getElementById('s');s.addEventListener('pointerdown',function(e){e.preventDefault();s.remove();});"
-        + "</" + "script></body></html>";
-    }
+    const frameSrc = inner || target; // unwrap failed: outer, still sandboxed, reload-once below
+    let preconnect = "";
+    try { preconnect = "<link rel=\"preconnect\" href=\"" + esc(new URL(frameSrc).origin) + "\"><link rel=\"dns-prefetch\" href=\"" + esc(new URL(frameSrc).origin) + "\">"; } catch {}
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>" + preconnect + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe id=\"p\" src=\"" + esc(frameSrc) + "\" loading=\"eager\" fetchpriority=\"high\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+      + "<script>var p=document.getElementById('p'),alive=false,used=false;"
+      + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
+      + "window.addEventListener('message',function(e){if(e.source===p.contentWindow){alive=true;try{parent.postMessage({vswrap:'alive'},'*')}catch(x){}}});"
+      + "window.addEventListener('blur',function(){used=true;});"
+      + "setTimeout(function(){if(alive||used)return;"
+      + "try{if(sessionStorage.getItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40)))return;sessionStorage.setItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40),'1');}catch(e){return;}"
+      + "location.reload();}," + (inner ? 8000 : 2500) + ");"
+      + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-src https:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
     return res.status(200).send(html);
   }
   // Native mint: matchora embed page carries a pass (var PP); its
