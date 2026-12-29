@@ -335,6 +335,7 @@ function isAdShellEmbed(url) {
     // LiveTV t=ifr direct embeds (30 Dec 2026): ad-heavy cast
     // pages; only ever served through the ad-strip proxy.
     if (h === "dlstreams.pk" || h === "emb.apl126.xyz") return true;
+    if (/(^|\.)falconstreams\.st$/.test(h)) return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -623,9 +624,9 @@ async function serveStrippedPlayer(req, res, rawUrl) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -4249,7 +4250,12 @@ async function resolveSource(kind, ref, iframeUrl) {
           if (srcs.length) { const u = srcs[0];
             return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
         } catch (e) {}
-        return null; // streams not filled yet; FCFS fails over, server kept
+        // Streams not filled in page data yet (30 Dec 2026: live
+        // Illinois falcon-only match failed outright). Their own
+        // match page player fills client-side, so hand the browser
+        // the match page through the ad-strip proxy instead of
+        // failing the only server. Fix, never hide.
+        return { kind: "iframe", url: adStrippedPlayerUrl(String(ref)) };
       }
       return { kind: "iframe", url: isAdShellEmbed(ref) ? adStrippedPlayerUrl(ref) : String(ref) };
     }
