@@ -5,7 +5,7 @@ import { policyFor, staticPolicy, normalizeCacheKey, createEdgeCache } from "../
 const U = (s) => new URL(s, "https://worker.example");
 
 test("allowlist: safe routes cached, signed/player/proxy never", () => {
-  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 90);
+  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 45);
   assert.equal(policyFor(U("/api/sources?home=A&away=B")).fresh, 12);
   assert.equal(policyFor(U("/api/onexbet?mode=scoreboard")).fresh, 5);
   assert.ok(policyFor(U("/api/entertainment?latest=1")));
@@ -88,7 +88,7 @@ test("miss stores, hit serves without produce, dedupe shares one run", async () 
   const c = await edge.serve({ request: req(), url, ctx: null, produce });
   assert.equal(runs, 1);
   assert.equal(c.headers.get("x-atv-cache"), "hit");
-  assert.match(c.headers.get("cache-control"), /s-maxage=90/);
+  assert.match(c.headers.get("cache-control"), /s-maxage=45/);
 });
 
 test("stale hit serves immediately and refreshes once in background", async () => {
@@ -102,7 +102,7 @@ test("stale hit serves immediately and refreshes once in background", async () =
   const ctx = { waitUntil: (p) => waits.push(p) };
   await edge.serve({ request: new Request(url), url, ctx, produce });
   await Promise.all(waits.splice(0));
-  now += 100_000; // past 90s fresh, inside SWR
+  now += 50_000; // past 45s fresh, inside 45s SWR
   const stale = await edge.serve({ request: new Request(url), url, ctx, produce });
   assert.equal(stale.headers.get("x-atv-cache"), "stale");
   assert.equal((await stale.json()).matches[0].home, "A1");
@@ -167,5 +167,5 @@ test("degraded snapshot stored with shortened fresh window", async () => {
   const produce = async () => jsonResp({ matches: [{ home: "A" }], stale: true });
   await edge.serve({ request: new Request(url), url, ctx: null, produce });
   const stored = [...cache.store.values()][0];
-  assert.equal(stored.headers.get("x-atv-fresh"), "15");
+  assert.equal(stored.headers.get("x-atv-fresh"), "5");
 });

@@ -309,6 +309,11 @@ function isAdShellEmbed(url) {
         h === "frame.embedme.cfd" || h === "streamer.st" ||
         /^[a-z0-9-]+\.ddns\.net$/.test(h)) return true;
     if (/(^|\.)matchora\.(pro|st)$/.test(h)) return true;
+    // fx2 rigiy wrapper + falcon unknown embeds (kingdome/
+    // streamec): raw they carry ads and the rigiy inner 403s
+    // referer-locked; keep the server, play via ad-strip proxy.
+    if (/(^|\.)(rigiy\.st|trendy448\.st|kingdome\.top|streamec\.st)$/.test(h))
+      return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -362,7 +367,13 @@ function stripPlayerAds(html, pageUrl) {
   // Remove ad/verify loader scripts (ef-loader = ADEX stack).
   // Offside family: aclib (acscdn) popunder on every shell/inner,
   // aura scatteramarth, tim plum/sand/reliedhounder/disable-devtool.
-  out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|popunder|popads|exoclick|propeller|adsterra|hilltopads|clickadu|aclib|acscdn|al5sm|clearonclick|googletagmanager|analytics\.boredflix|scatteramarth|reliedhounder|\/plum\.js|\/sand\.js|disable-devtool)[^"']*["'][^>]*>\s*<\/script>/gi, "");
+  out = out.replace(/<script[^>]+src=["'][^"']*(ef-loader|adex|pop[-_]?under|popads|exoclick|propeller|adsterra|hilltopads|clickadu|aclib|acscdn|al5sm|clearonclick|googletagmanager|analytics\.boredflix|scatteramarth|reliedhounder|\/plum\.js|\/sand\.js|disable-devtool)[^"']*["'][^>]*>\s*<\/script>/gi, "");
+  // PopUnder lib (streamer/ppv shells): the library itself is
+  // an inline block defining PopUnder/aclib — the window.open
+  // shim alone left the code in the page. Remove any inline
+  // script carrying the lib, whatever its size; player scripts
+  // do not define PopUnder/runPop.
+  out = out.replace(/<script(?![^>]+src=)[^>]*>(?:(?!<\/script>)[\s\S])*?(\bPopUnder\b|pop[-_]?under|aclib|runPop)(?:(?!<\/script>)[\s\S])*?<\/script>/gi, "");
   // Matchora inline ad stack: click-gated aclib runPop, al5sm
   // tag loader, clearonclick pop burst — remove whole inline
   // block, keep player script (CH/FX/PP stamps + hls.js).
@@ -499,7 +510,7 @@ const PLAYER_STALE_MS = 600000;
 function playerCacheable(html) {
   return html.length > 1000 &&
     !/<script[^>]+src=["'][^"']*ef-loader/i.test(html) &&
-    !/acscdn|runPop/i.test(html) &&
+    !/acscdn|runPop|\bPopUnder\b|pop[-_]?under/i.test(html) &&
     !/verify you are human/i.test(html);
 }
 async function fetchStrippedPlayer(u) {
@@ -591,9 +602,9 @@ async function serveStrippedPlayer(req, res, rawUrl) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -1399,7 +1410,7 @@ function verifyClearKeyDecrypt(initBuf, mediaBuf, keyHex) {
   // to nonsense (wrong key/corrupt), null = unprovable shape
   // (raw AAC, truncated sample, no senc) — caller decides.
   try {
-    const crypto = require("crypto");
+    const crypto = (() => { try { return require("node:crypto"); } catch { return require("crypto"); } })();
     // tenc: size+type+version/flags, reserved, crypt/skip,
     // isProtected, per-sample IV size at +11, then KID.
     let ivSize = 8;
@@ -1851,6 +1862,8 @@ function identityOk(src,home,away,sport,upcoming){
   if(src.kind==='fx1') return !!src._playing;
   if(src.kind==='fx2') return true;
  if(src.kind==='offside'&&!src._sharedRef) return true;
+ if(src.kind==='falcon'&&!src._sharedRef) return true;
+ if(src.kind==='tap4') return true;
  return false;
 }
 function identityFilter(sources,home,away,sport,upcoming){
@@ -2013,6 +2026,25 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       }
       return {s,i,...r,native:false,tier:r.v==='good'?2:3};
     }
+    if(s.kind==='tap4'){
+      // Resolve mints HLS/embed from the event API; a 403/null
+      // from this egress is unknown, not dead (browser/Azure
+      // may answer) — soft tier3, identity-gated, race decides.
+      const t0=Date.now();
+      const resolved=await Promise.race([
+        resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
+        new Promise((res)=>setTimeout(()=>res(null),4000))]);
+      const u=resolved&&String(resolved.url||'');
+      if(u&&/\.m3u8(\?|$)/i.test(u)){
+        const r=await probeManifestPlayable(u,null);
+        return {s,i,...r,native:true,tier:r.v==='good'?0:1};
+      }
+      if(u&&/^https?:\/\//i.test(u)){
+        const r=await probeEmbedPlayable(u,home,away);
+        return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+      }
+      return {s,i,v:'soft',ms:Date.now()-t0,native:false,tier:3};
+    }
     if(s.kind==='reed'&&isReedAlphaRef(s.ref)){
       // Direct route: the resolver already probed manifest +
       // ClearKey decrypt before returning dash, so a dash here
@@ -2101,7 +2133,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // except dami/huri whose event-row identity already passed.
   // Prefer a different kind/quality first so the fallback is
   // not a near-duplicate of the black server.
-  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||(x.s.kind==='offside'&&!x.s._sharedRef)||x.s.kind==='fx1'||x.s.kind==='fx2'||(x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away))||
+  const soft=scored.filter((x)=>x.v==='soft'&&(!isChannelFeed(x.s)||x.s.kind==='dami'||x.s.kind==='huri'||(x.s.kind==='offside'&&!x.s._sharedRef)||(x.s.kind==='falcon'&&!x.s._sharedRef)||x.s.kind==='tap4'||x.s.kind==='fx1'||x.s.kind==='fx2'||(x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away))||
     (x.s.kind==='cdnlivetv'&&x.s._programme&&titleHasTeam(norm(x.s._programme),home)&&titleHasTeam(norm(x.s._programme),away)))).sort(byRank);
   if (good.length) {
     const out=good.slice(0,6);
@@ -2974,7 +3006,7 @@ function validateResolveInput(kind, ref, iframeUrl) {
       return u && ["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) && !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
     }
     case "tap4": {
-      return /^[a-z0-9-]{3,120}$/.test(String(ref||"")) ? {ref, iframeUrl:""} : null;
+      return /^[A-Za-z0-9][A-Za-z0-9._-]{2,159}$/.test(String(ref||"")) ? {ref, iframeUrl:""} : null;
     }
     case "fx1": {
       const u = parsePublicUrl(ref, true);
@@ -3804,9 +3836,9 @@ function isReedAlphaRef(ref) {
 function reedB64(value, maxChars, maxBytes) {
   const t = String(value || "");
   if (!t || t.length > maxChars || t.length % 4 === 1 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(t)) return null;
+      !/^[A-Za-z0-9+/\-_]+={0,2}$/.test(t)) return null;
   try {
-    const b = Buffer.from(t, "base64");
+    const b = Buffer.from(t.replace(/-/g, "+").replace(/_/g, "/"), "base64");
     return b.length && b.length <= maxBytes ? b : null;
   } catch { return null; }
 }
@@ -3845,8 +3877,8 @@ function reedWasmModule(origin, version) {
   const promise = (async () => {
     try {
       const r = await fetchGuarded(
-        origin + "/embed/_assets/player_gate.wasm?v=" +
-          encodeURIComponent(version),
+        origin + "/embed/_assets/player_gate.wasm" +
+          (version ? "?v=" + encodeURIComponent(version) : ""),
         { headers: { "User-Agent": UA, Referer: origin + "/" } },
         3000, 65536,
         (u) => u.protocol === "https:" && hostIs(u, "reedstreams.pk"));
@@ -3886,7 +3918,7 @@ async function unwrapReedCandidates(packed, origin) {
   if (!packed || !Array.isArray(packed.items) || !packed.items.length)
     return null;
   const version = String(packed.v == null ? "" : packed.v);
-  if (!/^[A-Za-z0-9._-]{1,32}$/.test(version)) return null;
+  if (version && !/^[A-Za-z0-9._-]{1,32}$/.test(version)) return null;
   const salt = reedB64(packed.s, 128, 64);
   if (!salt || salt.length < 8) return null;
   const mod = await reedWasmModule(origin, version);
@@ -3932,18 +3964,22 @@ async function unwrapReedCandidates(packed, origin) {
             .toString("hex");
       }
     } catch { continue; }
-    if (item.kind !== "dash" || !url) continue;
+    const itemKind = String(item.kind || "").toLowerCase();
+    if (!url || (itemKind && itemKind !== "dash" && itemKind !== "hls")) continue;
     const kid = String(item.kid || "").replace(/-/g, "").toLowerCase();
     if (kid && !/^[0-9a-f]{32}$/.test(kid)) continue;
     if (!!kid !== !!keyHex) continue; // ClearKey pair or neither
     const u = parsePublicUrl(url, true);
-    if (!u || !/\.mpd($|\?)/i.test(u.pathname + u.search)) continue;
+    const isDash = u && /\.mpd($|\?)/i.test(u.pathname + u.search);
+    const isHls = u && /\.m3u8($|\?)/i.test(u.pathname + u.search);
+    if (!u || (!isDash && !isHls)) continue;
     const source = String(item.source || "").slice(0, 80);
     const provider = String(item.provider || "").slice(0, 80);
     const identity = source + "|" + provider + "|" + kid + "|" + u.href;
     if (seen.has(identity)) continue;
     seen.add(identity);
-    out.push({ url: u.href, kid, keyHex, source, provider });
+    out.push({ url: u.href, kid, keyHex, source, provider,
+      kind: isDash ? "dash" : "hls" });
   }
   return out.length ? out : null;
 }
@@ -3981,8 +4017,9 @@ async function resolveReedAlphaFresh(ref) {
       const p = await probeManifestPlayable(cand.url,
         { k: cand.kid, s: cand.keyHex }).catch(() => null);
       if (p && p.v === "good")
-        return { cache: true, val: { kind: "dash", url: cand.url,
-          key: cand.kid ? [cand.kid, cand.keyHex] : null } };
+        return { cache: true, val: { kind: cand.kind || "dash", url: cand.url,
+          ...(cand.kind === "dash"
+            ? { key: cand.kid ? [cand.kid, cand.keyHex] : null } : {}) } };
     }
     return { val: fallback, cache: !reedBudgetLow(1) };
   } catch (e) {
@@ -4094,8 +4131,10 @@ async function resolveSource(kind, ref, iframeUrl) {
       return url ? { kind: "hls", url } : null;
     }
     case "fx2":
+      // Raw rigiy wrapper: ads inside + inner 403 referer-locked.
+      // Keep the server, play through the ad-strip proxy.
       if (!ref || isLandingEmbedUrl(ref)) return null;
-      return { kind: "iframe", url: String(ref) };
+      return { kind: "iframe", url: adStrippedPlayerUrl(String(ref)) };
     case "ppv": {
       if (isLandingEmbedUrl(ref)) return null; // homepage, fail over
       // A ppv entry whose ref is the taifood partner player is
@@ -4197,7 +4236,7 @@ function resolveTtlMs(kind, val) {
   // memoised there only) — cacheable like offside; no token,
   // pass or manifest ever enters this cache.
   if (["huri", "dami", "hls", "dash", "offside", "fx1", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
-  if (kind === "reed") return val.kind === "dash" ? 30000 : 15000; // Alpha direct vs negative-cached embed fallback
+  if (kind === "reed") return (val.kind === "dash" || val.kind === "hls") ? 30000 : 15000; // Alpha direct vs negative-cached embed fallback
   if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   return 5000;
 }
@@ -4796,41 +4835,180 @@ async function collectReed() {
 
 
 async function collectFalcon() {
-  const html = await fetchText("https://falconstreams.st/home1", 6000).catch(() => "");
-  if (!html) return [];
-  const un = html.replace(/\\"/g, '"');
-  const out = []; const seen = new Set();
-  const re = /"category":"([^"]*)"[\s\S]{0,400}?"details":\{"text1":"([^"]*)","text2":"([^"]+)","text3":"([^"]+)"[^}]*\}[\s\S]{0,200}?"iframeStreams":\[([^\]]*)\][\s\S]{0,200}?"status":"([^"]*)"/g;
-  let m;
-  while ((m = re.exec(un)) && out.length < 300) {
-    const srcs = [...m[5].matchAll(/"src":"(https:[^"]+)"/g)].map(x => x[1]);
-    const startTs = Date.parse(m[2]) ? Math.floor(Date.parse(m[2]) / 1000) : null;
-    for (const ref of srcs.slice(0, 3)) {
-      if (seen.has(ref) || isLandingEmbedUrl(ref)) continue;
-      seen.add(ref);
-      out.push({ home: m[3].trim(), away: m[4].trim(), league: m[1], sport: m[1],
-        startTs, status: m[6] === "live" ? "live" : "upcoming",
-        src: { kind: "falcon", ref, quality: "HD" } });
-    }
+  // FalconStreams home RSC (29 Dec 2026 zero-server audit):
+  // the old single regex demanded category->details(text1/2/3)
+  // ->iframeStreams->status within 400/200 chars in that exact
+  // order, and src as plain https: — the live payload escapes
+  // slashes/quotes and reorders/grows fields, so it matched
+  // nothing while the page listed ~70 fixtures. Parse loosely:
+  // unescape, anchor on each details block, read category/
+  // status/iframe srcs from a window around it. A ref assigned
+  // to 2+ fixtures is a shared channel slot: emit it for every
+  // fixture tagged _sharedRef (identity/conflict then judge it)
+  // instead of first-fixture-wins stealing the server.
+  let html = "";
+  for (const url of ["https://falconstreams.st/home1",
+                     "https://www.falconstreams.st/home1",
+                     "https://falconstreams.st/"]) {
+    html = await fetchText(url, 6000).catch(() => "");
+    if (html && /iframeStreams|details/.test(html)) break;
+    html = html || "";
   }
-  return out;
+  if (!html) return [];
+  const un = html.replace(/\\"/g, '"').replace(/\\\//g, "/")
+    .replace(/\\u0026/gi, "&").replace(/&quot;/g, '"');
+  const rows = [];
+  const seenRow = new Set();
+  const field = (win, name) => {
+    const m = win.match(new RegExp('"' + name + '"\\s*:\\s*"([^"]*)"'));
+    return m ? m[1].trim() : "";
+  };
+  for (const dm of un.matchAll(/"details"\s*:\s*\{([^}]*)\}/g)) {
+    const at = dm.index;
+    const win = un.slice(Math.max(0, at - 1200), at + 2400);
+    const home = field(dm[1], "text2") || field(win, "home") || field(win, "team1");
+    const away = field(dm[1], "text3") || field(win, "away") || field(win, "team2");
+    if (!home || !away || norm(home) === norm(away)) continue;
+    // iframeStreams may sit before or after details in the row.
+    const dmAt = at - Math.max(0, at - 1200);
+    const segPositions = [...win.matchAll(/"iframeStreams"/g)]
+      .map((x) => x.index);
+    // Row order is details -> iframeStreams: first after this
+    // details block (closest-before bled the previous row when
+    // details carried a long note); before only as fallback.
+    const segAt = segPositions.find((x) => x >= dmAt) ??
+      (segPositions.length ? segPositions[segPositions.length - 1] : -1);
+    // Bound to this row's array close: an unbounded window
+    // bled the NEXT fixture's srcs onto this card (wrong match
+    // + every ref read shared/conflicted).
+    const segEnd = segAt >= 0 ? win.indexOf("]", segAt) : -1;
+    const seg = segAt >= 0
+      ? win.slice(segAt, segEnd > segAt ? segEnd : segAt + 1600) : win;
+    const srcs = [...seg.matchAll(/"src"\s*:\s*"(https:[^"]+)"/g)]
+      .map((x) => x[1]).filter((r) => !isLandingEmbedUrl(r));
+    if (!srcs.length) continue;
+    const before = un.slice(Math.max(0, at - 1200), at);
+    const catMatches = [...before.matchAll(/"category"\s*:\s*"([^"]*)"/g)];
+    const league = (catMatches.length
+      ? catMatches[catMatches.length - 1][1].trim() : "") ||
+      field(win, "league");
+    const rawStart = field(dm[1], "text1") || field(win, "startTime") ||
+      field(win, "kickoff") || field(win, "date");
+    let startTs = null;
+    const parsed = rawStart ? Date.parse(rawStart) : NaN;
+    if (Number.isFinite(parsed)) startTs = Math.floor(parsed / 1000);
+    else if (/^\d{10,13}$/.test(rawStart))
+      startTs = Math.floor(Number(rawStart) / (rawStart.length > 10 ? 1000 : 1));
+    const statusRaw = field(un.slice(at, at + 2400), "status").toLowerCase();
+    let status = statusRaw === "live" ? "live" : null;
+    if (startTs) {
+      const byClock = statusFor(startTs, null, league);
+      if (!byClock) continue; // finished / >24h out: same window as ppv/reed
+      status = status === "live" && byClock === "live" ? "live" : byClock;
+    } else if (!status) status = "upcoming";
+    for (const ref of [...new Set(srcs)].slice(0, 3)) {
+      const k = norm(home) + "|" + norm(away) + "|" + ref;
+      if (seenRow.has(k)) continue;
+      seenRow.add(k);
+      rows.push({ home, away, league, sport: league, startTs, status,
+        src: { kind: "falcon", ref, quality: "HD" } });
+      if (rows.length >= 300) break;
+    }
+    if (rows.length >= 300) break;
+  }
+  const refFixtures = new Map();
+  for (const r of rows) {
+    const id = fixtureClaimId(r.home, r.away);
+    if (!refFixtures.has(r.src.ref)) refFixtures.set(r.src.ref, new Set());
+    refFixtures.get(r.src.ref).add(id);
+  }
+  for (const r of rows)
+    if (refFixtures.get(r.src.ref).size > 1) r.src._sharedRef = true;
+  return rows;
 }
 async function collectTap4() {
-  // Tap4Sport events-proxy (CF 403 from some egress = empty leg,
-  // legMemo keeps last-good; resolve mints fresh at click).
-  const data = await fetchJson("https://tap4sport.st/api/events-proxy", 6000).catch(() => null);
-  const rows = Array.isArray(data) ? data : (data && (data.events || data.data || data.matches)) || [];
+  // Tap4Sport events-proxy (29 Dec 2026 zero-server audit):
+  // bare fetchJson (UA only) 403s from Worker/crawler egress
+  // and the shape guard only knew array|events|data|matches
+  // with slug/title/home/away — either failure silently
+  // emptied the leg while the site listed 126 fixtures. Send
+  // site Referer/Origin, walk every plausible container/field
+  // shape, parse start times, and fall back to the home page
+  // RSC (slug/title pairs) when the API refuses this egress.
+  // Resolve mints fresh at click; legMemo keeps last-good.
+  const headers = { "User-Agent": UA, Accept: "application/json",
+    Referer: "https://tap4sport.st/", Origin: "https://tap4sport.st" };
+  let data = null;
+  for (const url of ["https://tap4sport.st/api/events-proxy",
+                     "https://www.tap4sport.st/api/events-proxy"]) {
+    try {
+      const r = await fetchGuarded(url, { headers }, 6000, 2 * 1024 * 1024);
+      if (r.ok) { data = JSON.parse(await r.text()); break; }
+    } catch (e) { /* next mirror / HTML fallback */ }
+  }
+  const containers = [];
+  const walk = (v, depth) => {
+    if (!v || depth > 3) return;
+    if (Array.isArray(v)) { containers.push(v); return; }
+    if (typeof v === "object")
+      for (const k of ["events", "data", "matches", "items", "results", "live", "upcoming"])
+        if (v[k]) walk(v[k], depth + 1);
+  };
+  walk(data, 0);
+  let rows = containers.sort((a, b) => b.length - a.length)[0] || [];
+  if (!rows.length) {
+    const html = await fetchText("https://tap4sport.st/", 6000).catch(() => "");
+    const un = html.replace(/\\"/g, '"').replace(/\\\//g, "/");
+    const seenSlug = new Set();
+    for (const m of un.matchAll(/"(?:slug|id)"\s*:\s*"([a-z0-9][a-z0-9._-]{2,159})"[\s\S]{0,300}?"(?:title|name)"\s*:\s*"([^"]+)"/gi)) {
+      if (seenSlug.has(m[1])) continue;
+      seenSlug.add(m[1]);
+      rows.push({ slug: m[1], title: m[2] });
+    }
+    for (const m of un.matchAll(/href="\/+(?:watch|event|match)\/+([a-z0-9][a-z0-9._-]{2,159})"[^>]*>([^<]{3,120})</gi)) {
+      if (seenSlug.has(m[1])) continue;
+      seenSlug.add(m[1]);
+      rows.push({ slug: m[1], title: m[2] });
+    }
+  }
   const out = [];
-  for (const r of rows.slice(0, 200)) {
-    const slug = String((r && (r.slug || r.id)) || "");
-    const title = String((r && (r.title || r.name)) || "");
+  const seen = new Set();
+  const nameOf = (v) => typeof v === "string" ? v
+    : (v && (v.name || v.title)) ? String(v.name || v.title) : "";
+  for (const r of rows.slice(0, 300)) {
+    if (!r || typeof r !== "object") continue;
+    const slug = String(r.slug || r.id || r.eventId || r.event_id || "");
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,159}$/.test(slug) || seen.has(slug)) continue;
+    const title = String(r.title || r.name || r.match || "");
     const teams = splitVs(title.replace(/\s+vs\.\s+/i, " vs ")) ||
-      (r && r.home && r.away ? { home: r.home, away: r.away } : null);
-    if (!teams || !/^[a-z0-9-]{3,120}$/.test(slug)) continue;
-    out.push({ home: teams.home, away: teams.away, league: String(r.league || ""),
-      sport: String(r.sport || r.category || ""), startTs: null,
-      status: r.live || r.isLive ? "live" : "upcoming",
-      src: { kind: "tap4", ref: slug, quality: "HD" } });
+      ((nameOf(r.home || r.homeTeam || (r.teams && r.teams.home)) &&
+        nameOf(r.away || r.awayTeam || (r.teams && r.teams.away)))
+        ? { home: nameOf(r.home || r.homeTeam || (r.teams && r.teams.home)),
+            away: nameOf(r.away || r.awayTeam || (r.teams && r.teams.away)) }
+        : null);
+    if (!teams || norm(teams.home) === norm(teams.away)) continue;
+    const rawStart = r.startTs || r.startTime || r.start || r.kickoff ||
+      r.date || r.time || null;
+    let startTs = null;
+    if (typeof rawStart === "number" && rawStart > 0)
+      startTs = Math.floor(rawStart > 1e12 ? rawStart / 1000 : rawStart);
+    else if (typeof rawStart === "string" && rawStart) {
+      const parsed = Date.parse(rawStart);
+      if (Number.isFinite(parsed)) startTs = Math.floor(parsed / 1000);
+    }
+    const league = String(r.league || r.competition || r.tournament || "");
+    const sport = String(r.sport || r.category || "");
+    const liveFlag = !!(r.live || r.isLive || r.is_live ||
+      /^(live|inplay|in-play)$/i.test(String(r.status || "")));
+    let status = liveFlag ? "live" : null;
+    if (startTs) {
+      const byClock = statusFor(startTs, null, sport + " " + league);
+      if (!byClock) continue;
+      status = status === "live" && byClock === "live" ? "live" : byClock;
+    } else if (!status) status = "upcoming";
+    seen.add(slug);
+    out.push({ home: teams.home, away: teams.away, league, sport,
+      startTs, status, src: { kind: "tap4", ref: slug, quality: "HD" } });
   }
   return out;
 }
@@ -6345,18 +6523,44 @@ function stripInternal(list) {
 function dedupeSources(list) {
   const seen = new Map();
   const out = [];
+  const qRank = (q) => ({ "4K": 6, UHD: 6, FHD: 5, "1080p": 5, HD: 4,
+    "720p": 3, SD: 1 }[String(q || "").trim()] || (q ? 2 : 0));
   for (const s of list) {
     // Embed kinds dedupe by ref across kinds: reed Admin 1 IS
     // the ppv iframe (same URL) — kind|ref listed the identical
-    // picture twice and burned a cap-6/FCFS slot.
-    const k = /^https?:\/\//i.test(String(s.ref || ""))
-      ? "embed|" + String(s.ref || "").split("#")[0]
-      : s.kind + "|" + s.ref;
-    const kept = seen.get(k);
+    // picture twice and burned a cap-6/FCFS slot. Exact-URL
+    // identity also covers a duplicate carried only as iframe.
+    const refUrl = /^https?:\/\//i.test(String(s.ref || ""))
+      ? String(s.ref).split("#")[0] : "";
+    const k = refUrl ? "embed|" + refUrl : s.kind + "|" + s.ref;
+    const kept = seen.get(k) ||
+      (s.iframe && /^https?:\/\//i.test(String(s.iframe))
+        ? seen.get("embed|" + String(s.iframe).split("#")[0]) : null);
     if (kept) {
+      // Merge, never lose identity proof carried by only one
+      // copy: programme/proof window, playing flag, channel,
+      // entry identity; shared/conflict are OR (one leg knowing
+      // the ref is shared/conflicted is the truth for both).
       if (!kept.iframe && s.iframe) kept.iframe = s.iframe;
       if (!kept.key && s.key) kept.key = s.key;
-      if (!kept.quality && s.quality) kept.quality = s.quality;
+      if (qRank(s.quality) > qRank(kept.quality)) kept.quality = s.quality;
+      for (const f of ["_programme", "_programmeProof", "_proofStart",
+          "_proofUntil", "_channel", "_channelId",
+          "_eh", "_ea", "_esport", "_eleague", "_cardLeague"])
+        if ((kept[f] == null || kept[f] === "") && s[f] != null && s[f] !== "")
+          kept[f] = s[f];
+      if (s._playing) kept._playing = true;
+      if (s._sharedRef) kept._sharedRef = true;
+      if (s._conflict) kept._conflict = true;
+      if (s._keepChannel) kept._keepChannel = true;
+      if (typeof s._rankOverride === "number" &&
+          (typeof kept._rankOverride !== "number" ||
+           s._rankOverride < kept._rankOverride))
+        kept._rankOverride = s._rankOverride;
+      if (typeof s.proof === "number" &&
+          (typeof kept.proof !== "number" || s.proof < kept.proof))
+        kept.proof = s.proof;
+      if (s.native === true) kept.native = true;
       continue;
     }
     const copy = { ...s };
@@ -6523,6 +6727,7 @@ function isChannelFeed(src) {
   // channel feed: identityOk gates it on the playing flag.
   if (src.kind === "dami") return true;
   if (src.kind === "offside") return true; // channel-named rows, event-row exception in identityOk
+  if (src.kind === "falcon") return true; // embed may be a shared channel slot (_sharedRef); unique ref = event-row exception
   if (src.kind === "huri" && channelNameOf(src)) return true;
   if (["livetv", "cdnlivetv", "zico", "bintv", "fly"].includes(src.kind)) return true;
   if (src.kind === "ppv" || src.kind === "taifood") {
@@ -6553,7 +6758,7 @@ function dropChannelFeeds(sources) {
     // Offside exempt from the channel cap/rank-11 demotion:
     // distinct event-row refs (up to 10/match), identity-gated
     // above; capping at 4 would silently remove servers.
-    if (isChannelFeed(s) && s.kind !== "offside") {
+    if (isChannelFeed(s) && s.kind !== "offside" && s.kind !== "falcon") {
       if (channelKept >= 4) continue;
       channelKept++;
       out.push({ ...s, _rankOverride: 11 });
@@ -7152,28 +7357,35 @@ async function mergePeerList(local, peer) {
   for (const pm of peer.matches) {
     if (!pm || !pm.home || !pm.away) continue;
     const key = pairKey(pm);
-    const hit = (byPair.get(key) || []).find((m) =>
-      (!m.startTs || !pm.startTs ||
-       Math.abs(m.startTs - pm.startTs) < 3 * 3600));
+    const startOk = (m) => !m.startTs || !pm.startTs ||
+      Math.abs(m.startTs - pm.startTs) < 3 * 3600;
+    // Exact pair key first, then tolerant identity (title
+    // variants "SC Cambuur"/"Cambuur" split one fixture into
+    // two cards and hid the peer servers from the tapped card).
+    const hit = (byPair.get(key) || []).find(startOk) ||
+      matches.find((m) => startOk(m) &&
+        !sportsConflict(m.sport, m.league, pm.sport, pm.league) &&
+        ((namesMatch(m.home, pm.home) && namesMatch(m.away, pm.away)) ||
+         (namesMatch(m.home, pm.away) && namesMatch(m.away, pm.home))));
     if (!hit) {
-      const nm = { ...pm, sources: (pm.sources || []).map((x) => ({ ...x, _keepChannel: 1,
-        ...(x.kind === "cdnlivetv" ? { _programme: pm.home + " vs " + pm.away } : {}) })) };
+      const nm = { ...pm, sources: dedupeSources((pm.sources || []).map((x) => ({ ...x, _keepChannel: 1,
+        ...(x.kind === "cdnlivetv" ? { _programme: pm.home + " vs " + pm.away } : {}) }))) };
       matches.push(nm); added++;
       if (!byPair.has(key)) byPair.set(key, []);
       byPair.get(key).push(nm);
       if (nm.status === "live") touched.add(nm);
       continue;
     }
-    const seen = new Set(hit.sources.map((s) => s.kind + "|" + s.ref));
-    for (const s of pm.sources || [])
-      if (!seen.has(s.kind + "|" + s.ref)) {
-        // Peer identity already proven on other egress; local
-        // re-probe below checks playability on THIS egress.
-        hit.sources.push({ ...s, _keepChannel: 1,
-          ...(s.kind === "cdnlivetv" ? { _programme: hit.home + " vs " + hit.away } : {}) });
-        seen.add(s.kind + "|" + s.ref);
-        if (hit.status === "live" || pm.status === "live") touched.add(hit);
-      }
+    // Exact-URL cross-kind dedupe (reed Admin == ppv iframe):
+    // kind|ref union listed the identical picture twice and
+    // burned a cap-6 slot. dedupeSources merges proof/native/
+    // identity fields from the peer copy into the local one.
+    const before = hit.sources.length;
+    hit.sources = dedupeSources([...hit.sources,
+      ...(pm.sources || []).map((s) => ({ ...s, _keepChannel: 1,
+        ...(s.kind === "cdnlivetv" ? { _programme: hit.home + " vs " + hit.away } : {}) }))]);
+    if (hit.sources.length > before &&
+        (hit.status === "live" || pm.status === "live")) touched.add(hit);
     if (pm.status === "live" && hit.status !== "live") {
       hit.status = "live";
       if (pm.startTs) hit.startTs = pm.startTs;
@@ -7371,16 +7583,25 @@ async function sourcesHandler(req, res) {
       // (same code, other egress) before failing the tap.
       // nopeer=1 stops recursion; minted URL is short-lived and
       // replays from any IP, so a peer mint plays here.
-      if (!r && kind === "cdnlivetv" &&
+      // Reed Alpha on Worker: dynamic WebAssembly.compile of
+      // the fetched gate is disallowed there, so local resolve
+      // falls back to iframe while Azure Node unwraps to DASH.
+      // Ask the peer egress before serving the embed; accept
+      // only a direct dash/hls answer for reed.
+      const reedIframe = kind === "reed" && r && r.kind === "iframe" &&
+        isReedAlphaRef(ref);
+      if ((!r && kind === "cdnlivetv" || reedIframe) &&
           !(q.nopeer === "1" || q.nopeer === 1)) {
         const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
         for (const base of PEER_LIST_HOSTS) {
           if (selfHost && base.includes(selfHost)) continue;
           try {
             const d = await fetchJson(base +
-              "/api/sources?resolve=1&nopeer=1&kind=cdnlivetv&ref=" +
+              "/api/sources?resolve=1&nopeer=1&kind=" +
+              encodeURIComponent(kind) + "&ref=" +
               encodeURIComponent(ref), 6000);
-            if (d && d.url) { r = d; break; }
+            if (d && d.url && (!reedIframe ||
+                d.kind === "dash" || d.kind === "hls")) { r = d; break; }
           } catch { /* peer unreachable: fail honestly below */ }
         }
       }

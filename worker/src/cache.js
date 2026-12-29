@@ -96,7 +96,7 @@ export function policyFor(url) {
   switch (url.pathname) {
     case "/api/sources": {
       if (has("list")) {
-        // Live list: 60s fresh + 120s SWR (29 Dec CPU fix:
+        // Live list: 45s fresh + 45s SWR + 30s SIE (29 Dec CPU fix:
         // repeat polls inside 3min never rebuild inline; one
         // background refresh per colo, stale served meanwhile).
         // Peer nofallback builds are a separate entry, same window.
