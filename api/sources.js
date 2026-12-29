@@ -1794,6 +1794,32 @@ function starCricketProofFields(channel,home,away,sportText,startTs,endsAt){
  if(until*1000<Date.now()-30*60*1000) return null; // stale row
  return {_programme:home+' vs '+away,_programmeProof:'star-cricket-event',_proofStart:startTs,_proofUntil:until};
 }
+// Slug identity (29 Dec 2026 Barys/Shanghai + hou-gs on
+// Oklahoma State): an event slug naming BOTH sides is proof
+// only when both sides pair-match this fixture; a slug naming
+// a different pair is wrong feed however playable. Dated code
+// pairs (hou-ore) must code-match both teams (prefix/initials).
+function slugIdentityOk(src,home,away){
+ const ref=String((src&&src.ref)||'').toLowerCase();
+ const vs=ref.match(/\/([a-z0-9-]+)-vs-([a-z0-9-]+?)(?:\/|\?|#|$)/)||
+   (/^(?:sf|tap4)$/.test(src.kind||'')?ref.match(/^([a-z0-9-]+)-vs-([a-z0-9-]+)$/):null);
+ if(vs){
+  const a=vs[1].replace(/-/g,' '),b=vs[2].replace(/-/g,' ');
+  return (namesMatch(a,home)&&namesMatch(b,away))||
+         (namesMatch(a,away)&&namesMatch(b,home));
+ }
+ const code=ref.match(/\/\d{4}-\d{2}-\d{2}\/([a-z]{2,4})-([a-z]{2,4})(?:_540p|\/away|_away)?(?:\/|\?|#|$)/);
+ if(code){
+  const matchCode=(c,team)=>{
+   const w=coreWords(team); if(!w.length) return false;
+   if(w.some((x)=>x.startsWith(c)||c.startsWith(x))) return true;
+   return w.map((x)=>x[0]).join('')===c;
+  };
+  return (matchCode(code[1],home)&&matchCode(code[2],away))||
+         (matchCode(code[1],away)&&matchCode(code[2],home));
+ }
+ return true;
+}
 function identityOk(src,home,away,sport,upcoming){
  // Upcoming (26 Dec 2026): a channel feed assigned to this exact
  // fixture row by the upstream schedule IS the programme proof
@@ -1812,6 +1838,11 @@ function identityOk(src,home,away,sport,upcoming){
    !((namesMatch(src._eh,home)&&namesMatch(src._ea,away))||
      (namesMatch(src._eh,away)&&namesMatch(src._ea,home)))) return false;
  if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||'')) return false;
+ if(home&&away&&!slugIdentityOk(src,home,away)) return false;
+ const progPair=String(src._programme||'').match(/^(.+?)\s+vs\.?\s+(.+)$/i);
+ if(progPair&&home&&away&&
+   !((namesMatch(progPair[1],home)&&namesMatch(progPair[2],away))||
+     (namesMatch(progPair[1],away)&&namesMatch(progPair[2],home)))) return false;
  if(upcoming) return true;
  if(src._keepChannel) return true;
  if(src.kind==='fx1') return !!src._playing; // live fx1: playing flag is the proof
@@ -6864,7 +6895,7 @@ function dropSameFeedEmbed(sources) {
 // AND vs SC Cambuur, 6 Dec 2026 tap-test).
 const CLUB_TOKENS = new Set([
   "sc", "fc", "afc", "cf", "ac", "as", "ss", "us", "cd", "sd",
-  "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk",
+  "rc", "ca", "sv", "vfl", "vfb", "tsg", "rb", "nk", "fk", "sk", "and",
   "ifk", "bk", "de", "club", "stade",
 ]);
 // Name variants upstreams use for the SAME team that no prefix
@@ -6960,7 +6991,7 @@ function sportFamily(sport, league) {
     t = String(league || "").toLowerCase();
   if (!t) return "";
   if (/basket|euroleague|\bnba\b|\bwnba\b/.test(t)) return "basketball";
-  if (/american[- ]football|\bnfl\b|ncaa football/.test(t)) return "american-football";
+  if (/american[- ]football|\bnfl\b|ncaa[^a-z]*football|college football|\bcfb\b|division 1 football/.test(t)) return "american-football";
   if (/basket/.test(t)) return "basketball";
   if (/soccer|football|futsal/.test(t)) return "football";
   if (/ice[- ]hockey|\bhockey\b|\bnhl\b/.test(t)) return "hockey";
@@ -7387,6 +7418,52 @@ async function peerListPayload(req) {
 // matches ran on every list rebuild even when neither the
 // local snapshot nor the peer payload had changed. Keyed by
 // both snapshots' timestamps/counts, 75s TTL.
+// Final fixture dedupe (29 Dec Houston/Oregon split 6+2,
+// Texas A&M variants): local list itself can carry one fixture
+// twice under sport/title variants; peer merge only merged
+// peer->local. Merge same pair (either order, start <6h, no
+// sport conflict), union sources deduped, live wins, cap 6.
+// Event-specific refs (offside ppv/aura, sf/falcon/tap4/reed
+// slug) claimed by 2 fixtures: owner = slug/programme pair
+// match, else live/earliest; other copies dropped. Channel
+// refs (dami name=, bintv m3u) are schedules, kept.
+function dedupeMatchList(input) {
+  const out = [];
+  for (const m of input || []) {
+    if (!m || !m.home || !m.away) continue;
+    const hit = out.find((x) =>
+      (!x.startTs || !m.startTs || Math.abs(x.startTs - m.startTs) < 6 * 3600) &&
+      !sportsConflict(x.sport, x.league, m.sport, m.league) &&
+      ((namesMatch(x.home, m.home) && namesMatch(x.away, m.away)) ||
+       (namesMatch(x.home, m.away) && namesMatch(x.away, m.home))));
+    if (!hit) { out.push({ ...m, sources: dedupeSources(m.sources || []) }); continue; }
+    hit.sources = dedupeSources([...hit.sources, ...(m.sources || [])]);
+    if (m.status === "live") hit.status = "live";
+    if (!hit.startTs && m.startTs) hit.startTs = m.startTs;
+    if (!hit.league && m.league) hit.league = m.league;
+  }
+  const EVENT_KINDS = new Set(["offside","falcon","tap4","sf","reed","ppv","fx1"]);
+  const owners = new Map();
+  out.forEach((m, mi) => (m.sources || []).forEach((s) => {
+    if (!EVENT_KINDS.has(s.kind) || !s.ref) return;
+    const k = s.kind + "|" + String(s.ref).split("#")[0];
+    const score = (slugIdentityOk(s, m.home, m.away) ? 2 : 0) +
+      (m.status === "live" ? 1 : 0);
+    const cur = owners.get(k);
+    if (!cur || score > cur.score ||
+        (score === cur.score && (m.startTs || 9e12) < cur.startTs))
+      owners.set(k, { mi, score, startTs: m.startTs || 9e12 });
+  }));
+  for (let mi = 0; mi < out.length; mi++) {
+    const m = out[mi];
+    m.sources = sortProofRank((m.sources || []).filter((s) => {
+      if (!EVENT_KINDS.has(s.kind) || !s.ref) return true;
+      const o = owners.get(s.kind + "|" + String(s.ref).split("#")[0]);
+      return !o || o.mi === mi;
+    })).slice(0, 6);
+  }
+  return out.filter((m) => m.sources.length);
+}
 let peerMergeMemo = { key: "", ts: 0, out: null };
 async function mergePeerList(local, peer) {
   if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
@@ -7463,7 +7540,7 @@ async function mergePeerList(local, peer) {
         : sortProofRank(stripInternal(m.sources)).slice(0, 6);
     } catch { m.sources = sortProofRank(stripInternal(m.sources)).slice(0, 6); }
   });
-  const merged = { ...local, matches, peerMerged: added };
+  const merged = { ...local, matches: dedupeMatchList(matches), peerMerged: added };
   peerMergeMemo = { key: memoKey, ts: Date.now(), out: merged };
   return merged;
 }
@@ -8027,7 +8104,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       .filter((m) => m.sources.length > 0 && m.status !== "finished")
       .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
     _ph.mergeVerify = Date.now() - _t0;
-    out = { matches: outMatches, fetchedAt: new Date().toISOString(), buildMs: _ph };
+    out = { matches: dedupeMatchList(outMatches), fetchedAt: new Date().toISOString(), buildMs: _ph };
   } else {
     const qMs = motorsportInfo(home, away, "", "");
     const qSport = (qExtra && qExtra.sport) || "";
