@@ -3003,7 +3003,9 @@ function validateResolveInput(kind, ref, iframeUrl) {
     }
     case "falcon": {
       const u = parsePublicUrl(ref, true);
-      return u && ["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) && !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
+      return u && (["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) ||
+        (hostIs(u,"falconstreams.st") && /^\/live\/[^/]+\/match\/[^/]+\/[0-9a-f]{24}$/.test(u.pathname))) &&
+        !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
     }
     case "tap4": {
       return /^[A-Za-z0-9][A-Za-z0-9._-]{2,159}$/.test(String(ref||"")) ? {ref, iframeUrl:""} : null;
@@ -4169,9 +4171,24 @@ async function resolveSource(kind, ref, iframeUrl) {
       if (isReedAlphaRef(ref)) return resolveReedAlpha(ref);
       return { kind: "iframe",
         url: /\/\/reedstreams\.pk\/embed\//i.test(String(ref)) ? adStrippedPlayerUrl(ref) : String(ref) };
-    case "falcon":
+    case "falcon": {
       if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
+      if (/^https:\/\/(www\.)?falconstreams\.st\/live\//.test(String(ref))) {
+        try {
+          const html = await fetchText(String(ref), 6000, 1024 * 1024);
+          const un = html.replace(/\\"/g, '"').replace(/\\\//g, "/");
+          const hls = un.match(/https:[^" ]+\.m3u8[^" ]*/);
+          if (hls) return { kind: "hls", url: hls[0] };
+          const srcs = [...un.matchAll(/"(?:iframeStreams|directStreams)"\s*:\s*\[([^\]]*)\]/g)]
+            .flatMap((m) => [...m[1].matchAll(/"src"\s*:\s*"(https:[^"]+)"/g)].map((x) => x[1]))
+            .filter((r) => !isLandingEmbedUrl(r));
+          if (srcs.length) { const u = srcs[0];
+            return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
+        } catch (e) {}
+        return null; // streams not filled yet; FCFS fails over, server kept
+      }
       return { kind: "iframe", url: isAdShellEmbed(ref) ? adStrippedPlayerUrl(ref) : String(ref) };
+    }
     case "tap4": {
       // Tap4Sport event API (CF may 403 datacentre; then null and
       // FCFS fails over, server kept in list). Parse streamer/
@@ -4184,6 +4201,10 @@ async function resolveSource(kind, ref, iframeUrl) {
         const emb = /https:\/\/(?:streamer\.st|hls\.st)[^" ]*/.exec(txt.replace(/\\//g, "/"));
         if (emb) { const u = emb[0]; return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
       } catch (e) {}
+      // Server egress CF-403s; browser passes (Chrome-proven
+      // picture, no ads/popunder). Match page plays in-site.
+      if (/^[a-z0-9][a-z0-9-]{2,159}$/.test(String(ref || "")))
+        return { kind: "iframe", url: "https://tap4sport.st/match/" + ref };
       return null;
     }
     case "huri":
@@ -4859,6 +4880,8 @@ async function collectFalcon() {
     .replace(/\\u0026/gi, "&").replace(/&quot;/g, '"');
   const rows = [];
   const seenRow = new Set();
+  const hrefById = new Map([...un.matchAll(/href="(\/live\/[^"]+\/([0-9a-f]{24}))"/g)]
+    .map((m) => [m[2], m[1]]));
   const field = (win, name) => {
     const m = win.match(new RegExp('"' + name + '"\\s*:\\s*"([^"]*)"'));
     return m ? m[1].trim() : "";
@@ -4886,7 +4909,16 @@ async function collectFalcon() {
       ? win.slice(segAt, segEnd > segAt ? segEnd : segAt + 1600) : win;
     const srcs = [...seg.matchAll(/"src"\s*:\s*"(https:[^"]+)"/g)]
       .map((x) => x[1]).filter((r) => !isLandingEmbedUrl(r));
-    if (!srcs.length) continue;
+    // Upcoming rows ship iframeStreams:[] — streams fill on the
+    // match page at kickoff (proven 29 Dec: 100 upcoming, 0 srcs,
+    // collector returned 0). Attach the fixture by its match-page
+    // ref; resolve extracts iframe/direct streams at click.
+    if (!srcs.length) {
+      const idm = win.slice(0, dmAt).match(/"_id"\s*:\s*"([0-9a-f]{24})"(?![\s\S]*"_id"\s*:)/);
+      const href = idm && hrefById.get(idm[1]);
+      if (href) srcs.push("https://falconstreams.st" + href);
+      else continue;
+    }
     const before = un.slice(Math.max(0, at - 1200), at);
     const catMatches = [...before.matchAll(/"category"\s*:\s*"([^"]*)"/g)];
     const league = (catMatches.length
@@ -4956,6 +4988,31 @@ async function collectTap4() {
   };
   walk(data, 0);
   let rows = containers.sort((a, b) => b.length - a.length)[0] || [];
+  if (!rows.length) {
+    // CF 403s every server egress (Worker/Azure/dev, proven
+    // 29 Dec) while the browser passes. Attach by exact
+    // home-vs-away slug from the public fixtures feed (same
+    // fixture universe Tap4 lists); resolve returns the
+    // match-page iframe, which plays in the user's browser.
+    try {
+      const fx = await fetchJson("https://fixtures.st/api/streams", 6000);
+      const slugify = (t) => String(t || "").toLowerCase()
+        .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/&/g, "and").replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+      for (const cat of (fx && fx.streams) || [])
+        for (const m of (cat && cat.streams) || []) {
+          const home = m.teams && m.teams.home && m.teams.home.name;
+          const away = m.teams && m.teams.away && m.teams.away.name;
+          if (!home || !away) continue;
+          rows.push({ slug: slugify(home) + "-vs-" + slugify(away),
+            title: home + " vs " + away,
+            category: m.category_name || cat.category || "",
+            league: m.tag || "", startTime: (m.starts_at || 0) * 1000,
+            status: m.live ? "live" : "upcoming" });
+        }
+    } catch (e) { /* HTML fallback below */ }
+  }
   if (!rows.length) {
     const html = await fetchText("https://tap4sport.st/", 6000).catch(() => "");
     const un = html.replace(/\\"/g, '"').replace(/\\\//g, "/");
@@ -7833,9 +7890,9 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   add("zicotv", collectZicotv);
   add("huribatas", collectHuribatas);
   add("damitv", collectDamitv);
-  add("offside", collectOffside);
   add("falcon", collectFalcon);
   add("tap4", collectTap4);
+  add("offside", collectOffside);
 
   const rawResults = await Promise.all(jobs); _ph.legs = Date.now() - _t0;
   // Public payload carries leg timings WITHOUT leg names
