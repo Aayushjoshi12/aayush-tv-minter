@@ -2335,9 +2335,15 @@ function rot13(s) {
     return String.fromCharCode(((c.charCodeAt(0) - b + 13) % 26) + b);
   });
 }
+// Green -> file page is stable; caching it saves ~2s of
+// mediator decode on every repeat tap (Harry S01E01 measured
+// 1.8s per green, 29 Dec) and avoids re-hitting the mediator.
+const filePageCache = new Map();
 async function hubFilePage(greenUrl) {
+  const hit = filePageCache.get(greenUrl);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.file;
   try {
-    const r = await fetchWithTimeout(greenUrl, { "User-Agent": UA }, 12000);
+    const r = await fetchWithTimeout(greenUrl, { "User-Agent": UA }, 6000);
     if (!r.ok) return null;
     const html = await r.text();
     const m = html.match(/s\('o','([^']+)'/);
@@ -2347,7 +2353,10 @@ async function hubFilePage(greenUrl) {
     const j = JSON.parse(Buffer.from(rot13(b), "base64").toString("utf8"));
     if (!j || !j.o) return null;
     const file = Buffer.from(j.o, "base64").toString("utf8");
-    return /^https:\/\/(hubdrive|hubcloud)\.[a-z]+\//i.test(file) ? file : null;
+    if (!/^https:\/\/(hubdrive|hubcloud)\.[a-z]+\//i.test(file)) return null;
+    if (filePageCache.size > 2000) filePageCache.clear();
+    filePageCache.set(greenUrl, { file, at: Date.now() });
+    return file;
   } catch { return null; }
 }
 // Direct-file generation (19 Dec 2026): HubCloud file page ->
@@ -2372,9 +2381,10 @@ function errorBody(bytes) {
 const directCooldown = new Map();
 function directKey(url){try{const u=new URL(url);return u.hostname.toLowerCase()+u.pathname;}catch{return String(url);}}
 function directCooled(url){const k=directKey(url),until=directCooldown.get(k)||0;if(until>Date.now())return true;if(until)directCooldown.delete(k);return false;}
-function coolDirect(url,retryAfterSec){const wait=Math.min(300,Math.max(60,parseInt(retryAfterSec,10)||120));if(directCooldown.size>5000)directCooldown.clear();directCooldown.set(directKey(url),Date.now()+wait*1000);}
+function coolDirect(url,retryAfterSec){const wait=Math.min(120,Math.max(30,parseInt(retryAfterSec,10)||60));if(directCooldown.size>5000)directCooldown.clear();directCooldown.set(directKey(url),Date.now()+wait*1000);}
 const directHost=(url)=>{try{return new URL(url).hostname.toLowerCase();}catch{return "";}};
 const isR2Dev=(url)=>/\.r2\.dev$/.test(directHost(url));
+const isSignedR2=(url)=>/\.r2\.cloudflarestorage\.com$/.test(directHost(url));
 async function probeDirectInfo(url, need, timeoutMs) {
   // Verify LIVE before redirect. Workers load-balance Drive
   // accounts per request, so one 206 can flip to quota-403 on
@@ -2455,13 +2465,16 @@ function directCandidates(html) {
   }
   return out.sort((a, b) => directRank(a) - directRank(b));
 }
-// Candidate host rank: PixelDrain, then signed R2, then other
-// direct hosts, then workers.dev (Drive-quota roulette), then
-// r2.dev (429-prone, range-proxied) last.
+// Candidate host rank: signed R2 first (the exact file, no
+// Drive quota; range-proxied below so the browser never sees
+// its 429), then PixelDrain, other direct hosts, workers.dev
+// (Drive-quota roulette), r2.dev (429-prone) last. PixelDrain
+// led before and its dead 404 (~2s, Harry S01E01) delayed the
+// live signed-R2 mirror behind it.
 function directRank(c) {
   const h = directHost(c);
-  if (/pixeldrain\./.test(h)) return 0;
-  if (/\.r2\.cloudflarestorage\.com$/.test(h)) return 1;
+  if (/\.r2\.cloudflarestorage\.com$/.test(h)) return 0;
+  if (/pixeldrain\./.test(h)) return 1;
   if (/workers\.dev$/.test(h)) return 3;
   if (/\.r2\.dev$/.test(h)) return 4;
   return 2;
@@ -2615,14 +2628,41 @@ async function hubCandidates(filePages, want, deadline) {
   const jobs = Array.from({ length: MINTS },
     (_, i) => ({ page: i % pages.length }));
   const byPage = pages.map(() => []);
-  await Promise.race([
-    Promise.all(jobs.map(async ({ page }) => {
-      const list = await hubCandidate(pages[page]).catch(() => []);
-      for (const c of list)
-        if (c && !byPage[page].includes(c)) byPage[page].push(c);
-    })),
-    new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now()))),
-  ]);
+  // Early exit: as soon as any mint yields a signed-R2 mirror
+  // (the fast direct file), stop waiting for the remaining
+  // mints. Waiting for all 10 (slowest HubDrive mint up to its
+  // 6s timeout) while signed R2 was ready in ~1.4s was half
+  // the Harry S01E01 busy/no-start. No-R2 titles (Dark Knight)
+  // still mint wide until every job settles or the deadline.
+  await new Promise((resolve) => {
+    let left = jobs.length, done = false, grace = null;
+    const finish = () => {
+      if (!done) {
+        done = true; clearTimeout(timer);
+        if (grace) clearTimeout(grace);
+        resolve();
+      }
+    };
+    const timer = setTimeout(finish, Math.max(0, deadline - Date.now()));
+    if (timer.unref) timer.unref();
+    if (!left) return finish();
+    for (const { page } of jobs) {
+      hubCandidate(pages[page]).catch(() => []).then((list) => {
+        for (const c of list)
+          if (c && !byPage[page].includes(c)) byPage[page].push(c);
+        // 1s grace after signed R2 appears so slower mints
+        // (HubDrive workers) still land in the same batch as
+        // fallback mirrors if the R2 stream itself 429s.
+        if (list.some((c) => isSignedR2(c) && !directCooled(c))) {
+          if (!grace) {
+            grace = setTimeout(finish, 1000);
+            if (grace.unref) grace.unref();
+          }
+          if (--left === 0) finish();
+        } else if (--left === 0) finish();
+      });
+    }
+  });
   // Interleave round-robin by page (primary first each
   // round) so probing/selection sees every file early
   // instead of a batch filled from one quota-dead file.
@@ -2638,71 +2678,67 @@ async function hubCandidates(filePages, want, deadline) {
   }
   return out.slice(0, want);
 }
-// Server-side selection for a quality tap: generate a fresh
-// candidate batch, Range-probe all candidates in parallel,
-// confirm a live one with a second hit (quota flips per
-// request, so one 206 is not proof and the redirect itself
-// is another hit), then return it for a direct 302. Fresh
-// batches re-mint workers until the deadline. Nothing here
-// depends on browser fetch/CORS behaviour.
+// Ranked, deduped (host+path: re-mints of the same signed R2
+// file differ only by signature), cooled mirrors removed.
+function rankedDirect(cands) {
+  const seen = new Set(), out = [];
+  for (const c of [...cands].sort((a, b) => directRank(a) - directRank(b))) {
+    const k = directKey(c);
+    if (seen.has(k) || directCooled(c)) continue;
+    seen.add(k); out.push(c);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+// FCFS race over non-R2 mirrors: every candidate probes in
+// parallel and the FIRST confirmed live one wins immediately
+// (workers.dev needs a second consecutive probe inside its
+// own leg — quota flips per hit). The old Promise.all waited
+// for the slowest dead mirror (buzz/gofile/workers, up to 4s
+// each) even when a live file was already known.
+async function raceFirstLive(cands, deadline) {
+  const list = cands.filter((c) => !isR2Host(c));
+  if (!list.length || Date.now() >= deadline) return null;
+  const probeMs = Math.max(800, Math.min(3000, deadline - Date.now()));
+  return firstHit(list.map(async (c) => {
+    const r = await probeDirectInfo(c, 1, probeMs)
+      .catch(() => ({ ok: false, status: 0 }));
+    if (!r.ok) return null;
+    if (/workers\.dev$/i.test(directHost(c))) {
+      const r2 = await probeDirectInfo(c, 1, probeMs)
+        .catch(() => ({ ok: false, status: 0 }));
+      if (!r2.ok) return null;
+    }
+    return c;
+  }), deadline);
+}
+// Server-side selection for a quality tap. Signed R2 is
+// returned UNPROBED and first: proxyDirectRange streams it
+// straight to the browser, and that fetch is the validation.
+// Probing it first was a second hit on a rate-limited host —
+// a probe 429 cooled the best mirror for minutes and the tap
+// fell to quota-dead workers or the busy page (Harry S01E01,
+// 29 Dec: signed R2 live 206/2.33GB, tap still busy/workers).
+// Without signed R2, non-R2 mirrors race FCFS; r2.dev is the
+// unprobed last resort (also range-proxied, never 302'd).
 async function directDownloadList(filePages, deadline) {
   const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
   if (!pages.length) return [];
-  const probedDead = new Set();
-  let flaky = [];
   for (let batch = 0; batch < 2 && Date.now() < deadline; batch++) {
-    const batchUntil = Math.min(deadline, Date.now() + 7000);
-    const cands = (await hubCandidates(pages, 16, batchUntil)
-      .catch(() => []))
-      .filter((c) => !probedDead.has(directKey(c)) && !directCooled(c))
-      .sort((a, b) => directRank(a) - directRank(b))
-      .slice(0, 10);
-    if (!cands.length) {
-      // No candidates at all (generate rate-limited): brief
-      // pause, then re-mint. The old 1.2s/2.4s sleeps ran
-      // even when candidates existed but were quota-dead.
-      if (Date.now() < deadline)
-        await new Promise((r) => setTimeout(r, 300));
-      continue;
-    }
-    // Probe ALL candidates in parallel (was: sequential,
-    // up to 4s each, deadline only checked between probes,
-    // so one batch could overrun by ~40s). Signed R2 /
-    // PixelDrain first by rank; r2.dev stays last-resort.
-    const probeMs = Math.max(1000,
-      Math.min(4000, deadline - Date.now()));
-    const probed = await Promise.all(cands.map(async (c) => ({
-      c,
-      r: await probeDirectInfo(c, 1, probeMs)
-        .catch(() => ({ ok: false, status: 0 })),
-    })));
-    const live = [];
-    let r2devFallback = null;
-    for (const { c, r } of probed) {
-      if (!r.ok) { probedDead.add(directKey(c)); continue; }
-      if (isR2Dev(c)) { r2devFallback = r2devFallback || c; continue; }
-      live.push(c);
-    }
-    if (live.length) {
-      // workers.dev quota flips per hit, so confirm those
-      // with a second probe — in parallel, and a flip on
-      // one candidate falls to the next live one from the
-      // SAME batch instead of discarding the batch.
-      const confirmed = await Promise.all(live.map(async (c) => {
-        if (!/workers\.dev$/i.test(directHost(c))) return c;
-        const r2 = await probeDirectInfo(c, 1, probeMs)
-          .catch(() => ({ ok: false, status: 0 }));
-        if (!r2.ok) probedDead.add(directKey(c));
-        return r2.ok ? c : null;
-      }));
-      const good = confirmed.filter(Boolean);
-      if (good.length) return good.slice(0, 4);
-      flaky = live; // live once, flipped on confirm
-    }
-    if (r2devFallback && !live.length) return [r2devFallback];
+    const batchUntil = Math.min(deadline, Date.now() + 6000);
+    const cands = rankedDirect(await hubCandidates(pages, 16, batchUntil)
+      .catch(() => []));
+    const signed = cands.filter(isSignedR2);
+    if (signed.length) return signed;
+    const winner = await raceFirstLive(cands, deadline).catch(() => null);
+    if (winner) return [winner];
+    const r2dev = cands.filter(isR2Dev);
+    if (r2dev.length) return r2dev.slice(0, 1);
     for (const p of pages) genLinkCache.delete(p);
+    if (Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 300));
   }
-  return flaky.slice(0, 4);
+  return [];
 }
 async function directDownload(filePages, deadline) {
   return (await directDownloadList(filePages, deadline))[0] || null;
@@ -2714,13 +2750,18 @@ const isR2Host = (url) => /\.(r2\.dev|r2\.cloudflarestorage\.com)$/.test(directH
 // trying each alternate mirror in order; a 429/403/5xx before any
 // byte cools that mirror and falls to the next, then re-mints.
 // Non-R2 mirrors keep the fast direct 302.
-async function fetchDirectStream(url, range) {
+async function fetchDirectStream(url, range, until) {
   let current = url;
   for (let hop = 0; hop <= 3; hop++) {
     const u = parsePublicUrl(current, true);
     if (!u) throw new Error("blocked");
     const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), 15000);
+    // First-byte deadline: a mirror that sends no headers in
+    // 8s (or by the tap deadline) is skipped for the next
+    // mirror instead of leaving the download never starting.
+    const waitMs = Math.max(1000,
+      Math.min(8000, (until || Date.now() + 8000) - Date.now()));
+    const to = setTimeout(() => ctl.abort(), waitMs);
     if (to.unref) to.unref();
     let r;
     try {
@@ -2739,57 +2780,89 @@ async function fetchDirectStream(url, range) {
   }
   throw new Error("redirects");
 }
+// Stream one R2 mirror to the browser. Returns true once
+// bytes/headers are committed; false (before any byte) lets
+// the caller fall to the next mirror. Never 302s to R2.
+async function streamDirectCandidate(req, res, c, safeRange, until) {
+  try {
+    const up = await fetchDirectStream(c, safeRange, until);
+    const ct = String(up.headers.get("content-type") || "");
+    const total = parseInt(
+      (String(up.headers.get("content-range") || "")
+        .match(/\/(\d+)\s*$/) || [])[1] || "0", 10);
+    const cl = parseInt(up.headers.get("content-length") || "0", 10);
+    const badBody = /^(text\/|application\/(json|xml|xhtml))/i.test(ct) ||
+      (total > 0 && total <= 10 * 1024 * 1024) ||
+      (up.status === 200 && cl > 0 && cl <= 10 * 1024 * 1024);
+    if (up.status === 429 || up.status === 403 || up.status >= 500) {
+      coolDirect(c, up.headers.get("retry-after"));
+      try { if (up.body) await up.body.cancel(); } catch {}
+      return false;
+    }
+    if ((up.status !== 200 && up.status !== 206) || badBody) {
+      try { if (up.body) await up.body.cancel(); } catch {}
+      return false;
+    }
+    let name = "download";
+    try {
+      name = decodeURIComponent(
+        c.split("/").pop().split("?")[0] || "download");
+    } catch {}
+    res.status(up.status);
+    for (const h of ["content-type", "content-length", "content-range",
+      "accept-ranges", "etag", "last-modified"]) {
+      const v = up.headers.get(h); if (v) res.setHeader(h, v);
+    }
+    if (!up.headers.get("accept-ranges")) res.setHeader("accept-ranges", "bytes");
+    res.setHeader("Content-Disposition",
+      "attachment; filename*=UTF-8''" + encodeURIComponent(name));
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method === "HEAD" || !up.body) {
+      try { if (up.body) await up.body.cancel(); } catch {}
+      res.end(); return true;
+    }
+    const reader = up.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) res.write(Buffer.from(value));
+      }
+    } catch { /* headers already sent; end what we have */ }
+    res.end();
+    return true;
+  } catch { coolDirect(c, 30); return false; }
+}
 async function proxyDirectRange(req, res, filePages, deadline) {
   const range = String((req.headers && req.headers.range) || "").trim();
   const safeRange = /^bytes=\d*-\d*(,\s*bytes=\d*-\d*)*$/.test(range) ? range : "";
-  let cands = await directDownloadList(filePages, deadline).catch(() => []);
-  for (let round = 0; round < 2; round++) {
-    for (const c of cands) {
-      if (!isR2Host(c)) return c; // caller 302s non-R2
-      try {
-        const up = await fetchDirectStream(c, safeRange);
-        if (up.status === 429 || up.status === 403 || up.status >= 500) {
-          coolDirect(c, up.headers.get("retry-after"));
-          try { if (up.body) await up.body.cancel(); } catch {}
-          continue;
-        }
-        if (up.status !== 200 && up.status !== 206) {
-          try { if (up.body) await up.body.cancel(); } catch {}
-          continue;
-        }
-        const name = decodeURIComponent(c.split("/").pop().split("?")[0] || "download");
-        res.status(up.status);
-        for (const h of ["content-type","content-length","content-range","accept-ranges","etag","last-modified"]) {
-          const v = up.headers.get(h); if (v) res.setHeader(h, v);
-        }
-        if (!up.headers.get("accept-ranges")) res.setHeader("accept-ranges", "bytes");
-        res.setHeader("Content-Disposition",
-          "attachment; filename*=UTF-8''" + encodeURIComponent(name));
-        res.setHeader("Cache-Control", "no-store");
-        if (req.method === "HEAD" || !up.body) {
-          try { if (up.body) await up.body.cancel(); } catch {}
-          res.end(); return "proxied";
-        }
-        const reader = up.body.getReader();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength) res.write(Buffer.from(value));
-        }
-        res.end();
+  const pages = [...new Set(filePages.filter(Boolean))].slice(0, 8);
+  if (!pages.length) return null;
+  // Rounds re-mint fresh mirrors inside the tap deadline
+  // (+4s grace for the R2 first byte). Per round, in order:
+  // signed R2 streamed immediately (no probe hit), then the
+  // same batch's non-R2 mirrors raced FCFS for a direct 302,
+  // then r2.dev streamed as last resort. Exact quality is
+  // preserved: candidates only come from the tap's own
+  // (own=) file pages, never alternate-quality greens.
+  for (let round = 0; round < 3 && Date.now() < deadline; round++) {
+    const batchUntil = Math.min(deadline, Date.now() + 6000);
+    const cands = rankedDirect(await hubCandidates(pages, 16, batchUntil)
+      .catch(() => []));
+    for (const c of cands.filter(isSignedR2)) {
+      if (await streamDirectCandidate(req, res, c, safeRange, deadline + 4000))
         return "proxied";
-      } catch { coolDirect(c, 60); }
     }
-    if (round === 0) {
-      // Re-mint only inside the tap deadline (+4s grace for
-      // the R2 range fetch itself); a fresh 12s here was
-      // half of the 26s green-only 502 measured 29 Dec.
-      if (Date.now() > deadline) break;
-      for (const fp of filePages) genLinkCache.delete(fp);
-      cands = await directDownloadList(
-        filePages, deadline + 4000).catch(() => []);
-      if (!cands.length) break;
+    const winner = await raceFirstLive(
+      cands, Math.min(deadline + 4000, Date.now() + 6000)).catch(() => null);
+    if (winner) return winner; // caller 302s non-R2 direct file
+    for (const c of cands.filter(isR2Dev)) {
+      if (await streamDirectCandidate(req, res, c, safeRange, deadline + 4000))
+        return "proxied";
     }
+    for (const fp of pages) genLinkCache.delete(fp);
+    if (Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 300));
   }
   return null;
 }
