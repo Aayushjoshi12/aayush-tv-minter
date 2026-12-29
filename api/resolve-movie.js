@@ -4089,6 +4089,7 @@ export default async function handler(req, res) {
       if (
         !/^https:\/\/nxsha\.space\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/embedwave\.cc\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/vidfast\.vc\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/cinesrc\.st\/embed\/(movie\/\d+|tv\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
@@ -4111,6 +4112,7 @@ export default async function handler(req, res) {
           Referer: {
             "nxsha.space": "https://skyflix.me/",
             "embedwave.cc": "https://embedwave.cc/",
+            "vidfast.vc": "https://vidfast.vc/",
             "cinesrc.st": "https://cinesrc.st/",
             "embed.vidrift.net": "https://embed.vidrift.net/",
             "vidgod.site": "https://skyflix.me/",
