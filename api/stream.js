@@ -169,28 +169,24 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // Movies Server 5 ad-strip v2 (30 Dec 2026): picture click
-  // still fired a popunder and playback stayed paused with the
-  // v1 first-click shield: it dropped on the first click / on
-  // PLAYER_EVENT playing, so every later picture, subtitle and
-  // settings click reached the cross-origin player and its ad
-  // layer opened the popunder; and a click absorbed while the
-  // player was paused left it paused forever (the real Play
-  // click never arrived). v2 shields ALL clicks permanently:
-  // the shield never drops, so no click ever reaches the
-  // player and no popunder can fire. Picture + subtitles come
-  // from forced autoPlay=true&sub=en on the player origin
-  // (unsandboxed: the player refuses sandboxed frames and
-  // stays paused). A shield click while PLAYER_EVENT says
-  // paused / interaction_required / autoplayblocked restarts
-  // the player at the last known position with autoPlay=true
-  // (throttled, and never during the first seconds of loading),
-  // which is the no-popunder path back to playing; a click
-  // while playing is absorbed so playback is never interrupted.
-  // Double-click toggles fullscreen on this wrapper (the site
-  // outer iframe allows fullscreen *), replacing the player's
-  // own unreachable fullscreen button. CSP pins framing to the
-  // player origin only. Usage: /api/stream?vfwrap=<player url>
+  // Movies Server 5 ad-strip v3 (30 Dec 2026): v2 shielded
+  // ALL clicks permanently and restarted the player on a
+  // shield click while paused. Regression in Chrome: stayed
+  // paused (autoPlay with sound is blocked, and a reload is
+  // blocked again; the real Play click never reached the
+  // player) and a popunder still fired. v3 mirrors the
+  // Server 8 fallback shield (vsShieldedOuter, verified ok):
+  // absorb 1 click, then controls are reachable so the real
+  // Play/CC/settings click reaches the player and unpauses;
+  // EVERY focus loss (popunder tab stealing focus) re-arms
+  // the shield unlimited times after 800ms, so the return
+  // click is always absorbed instead of firing the next
+  // popunder. autoPlay=true&sub=en stays forced on the
+  // player origin (picture + CC when autoplay is allowed),
+  // unsandboxed (the player refuses sandboxed frames and
+  // stays paused). PLAYER_EVENTs are forwarded to the site.
+  // CSP pins framing to the player origin only.
+  // Usage: /api/stream?vfwrap=<player url>
   if (req.query.vfwrap) {
     let target = "";
     try {
@@ -205,31 +201,19 @@ export default async function handler(req, res) {
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
       + "<link rel=\"preconnect\" href=\"https://player.vidfast.vc\"><link rel=\"dns-prefetch\" href=\"https://player.vidfast.vc\">"
-      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer;touch-action:manipulation;outline:none}</style></head><body>"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer}</style></head><body>"
       + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
-      + "<div id=\"s\" tabindex=\"0\" aria-label=\"Play\"></div>"
-      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),base=" + JSON.stringify(target) + ";"
-      + "var playing=false,paused=true,needTap=false,lastT=0,loadAt=Date.now(),lastRestart=0;"
-      + "function restart(){var now=Date.now();if(playing||now-lastRestart<5000||now-loadAt<4000)return;"
-      + "lastRestart=now;loadAt=now;needTap=false;"
-      + "p.src=base+(lastT>5?'&startAt='+Math.floor(lastT):'')+'&r='+now;}"
-      + "function tap(e){e.preventDefault();e.stopPropagation();if(!playing&&(paused||needTap))restart();}"
-      + "s.addEventListener('pointerdown',tap);"
-      + "s.addEventListener('click',function(e){e.preventDefault();e.stopPropagation()});"
-      + "s.addEventListener('touchstart',function(e){e.preventDefault()},{passive:false});"
-      + "s.addEventListener('wheel',function(e){e.preventDefault()},{passive:false});"
-      + "s.addEventListener('contextmenu',function(e){e.preventDefault()});"
-      + "s.addEventListener('keydown',function(e){if(e.key===' '||e.key==='Enter')tap(e)});"
-      + "s.addEventListener('dblclick',function(e){e.preventDefault();"
-      + "try{if(document.fullscreenElement)document.exitFullscreen();"
-      + "else document.documentElement.requestFullscreen()}catch(x){}});"
+      + "<div id=\"s\"></div>"
+      // Same shield as the Server 8 fallback (vsShieldedOuter):
+      // absorb 1 click, then controls reachable; every blur /
+      // visibility loss re-arms unlimited, return click absorbed.
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s');"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
+      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "window.addEventListener('blur',rearm);"
+      + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "window.addEventListener('message',function(e){"
       + "if(e.origin!=='https://player.vidfast.vc'||e.source!==p.contentWindow)return;"
-      + "var d=e.data&&e.data.data;var ev=d&&d.event;"
-      + "if(d&&isFinite(d.currentTime)&&d.currentTime>0)lastT=d.currentTime;"
-      + "if(ev==='play'||ev==='playing'||ev==='timeupdate'||(d&&d.playing===true)){playing=true;paused=false;needTap=false}"
-      + "if(ev==='pause'||ev==='ended'||(d&&d.paused===true&&ev!=='timeupdate')){playing=false;paused=true}"
-      + "if(ev==='autoplayblocked'||(d&&(d.controlState==='interaction_required'||d.controlState==='ad_pending'))){playing=false;needTap=true}"
       + "try{parent.postMessage(e.data,'*')}catch(x){}});"
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
@@ -237,7 +221,6 @@ export default async function handler(req, res) {
     res.setHeader("Content-Security-Policy", "default-src 'none'; frame-src https://player.vidfast.vc; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
     return res.status(200).send(html);
   }
-
 
   // Premium wrapper + native mint (6 Dec 2026, Eurosport ads):
   // matchora.st/cdnlivetv.tv detect ANY ancestor sandbox (PDF-plugin
@@ -396,8 +379,8 @@ export default async function handler(req, res) {
   // text check + sessionStorage cap left it stuck there.
   // When the player CONFIG says turnstile:true the proxied
   // path can never verify, so Server 8 falls back at once to
-  // the vfwrap player (autoPlay + sub=en CC forced on, shield
-  // absorbs every click = no popunder, unsandboxed) keyed by
+  // the vfwrap player (autoPlay + sub=en CC forced on, Server 8
+  // fallback shield absorb-1 + blur re-arm, unsandboxed) keyed by
   // the same TMDB id/season/episode. Server kept, picture+CC.
   const vsFallbackPlayer = (m) => {
     const path = m[1] === "tv" ? "/tv/" + m[2] + "/" + (m[3] || 1) + "/" + (m[4] || 1) : "/movie/" + m[2];
