@@ -3884,7 +3884,7 @@ export default async function handler(req, res) {
       globalThis.__hollyManCache = globalThis.__hollyManCache || new Map();
       const cache = globalThis.__hollyManCache;
       const hit = cache.get(key);
-      if (hit && Date.now() - hit.at < 240000) {
+      if (hit && Date.now() - hit.at < 90000) {
         res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
         return res.status(200).send(hit.text);
       }
@@ -3896,6 +3896,14 @@ export default async function handler(req, res) {
         { "User-Agent": UA }, 45000, null, 4 * 1024 * 1024);
       const text = r.ok ? await r.text() : "";
       if (!text.startsWith("#EXTM3U")) return res.status(502).send("no manifest");
+      // Validate first segment answers; dead session -> no cache.
+      const seg = text.split("\n").map((l) => l.trim()).find((l) => /^https?:\/\//.test(l));
+      if (seg) {
+        try {
+          const sr = await fetchWithTimeout(seg, { "User-Agent": UA, Range: "bytes=0-1023" }, 15000, null, 1024 * 1024);
+          if (!sr.ok && sr.status !== 206) return res.status(502).send("no manifest");
+        } catch { return res.status(502).send("no manifest"); }
+      }
       cache.set(key, { at: Date.now(), text });
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       return res.status(200).send(text);
