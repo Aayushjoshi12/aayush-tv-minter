@@ -2,15 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import handler from "../api/stream.js";
 
-// Server 5 vfwrap v3 (30 Dec): v2 shield-all-clicks regressed
-// in Chrome (stayed paused: autoPlay with sound blocked and
-// the real Play click never reached the player; popunder
-// still fired). v3 mirrors the Server 8 fallback shield
-// (vsShieldedOuter, verified ok): absorb 1 click, then
-// controls reachable; every blur/visibility loss re-arms
-// unlimited after 800ms so the return click is absorbed.
-// autoPlay=true&amp;sub=en forced, unsandboxed (player refuses
-// sandboxed frames and stays paused).
+// vfwrap v4 (30 Dec, sv72: Server 8 picture ok but CC click
+// popunder): v3 absorb-1 shield only ate the first click, so
+// CC/seek/settings clicks fired the popunder. v4 sandboxes
+// the player (allow-scripts+same-origin+presentation, NO
+// allow-popups/top-navigation, Server 5/9 tokens): browser
+// blocks popunder on EVERY click, controls reachable, no
+// shield double-click. Self-heal: click reached player but
+// no playing/timeupdate in 6s (or error event) -> one swap
+// to v3 unsandboxed absorb-1 shield, picture never lost.
+// autoPlay=true&sub=en forced.
 
 function mockRes() {
   const res = { headers: {}, code: 0, body: "" };
@@ -27,16 +28,20 @@ async function wrap(vfwrap) {
   return res;
 }
 
-test("movie: player origin, autoPlay+sub forced, unsandboxed, Server8 fallback shield", async () => {
+test("movie: player origin, autoPlay+sub forced, sandboxed all-clicks, self-heal shield", async () => {
   const res = await wrap("https://vidfast.vc/movie/603");
   assert.equal(res.code, 200);
   assert.ok(res.body.includes("https://player.vidfast.vc/movie/603?autoPlay=true&amp;sub=en"));
-  assert.ok(!/sandbox=/.test(res.body), "sandboxed player stays paused");
+  assert.match(res.body, /sandbox="allow-scripts allow-same-origin allow-presentation"/, "sandbox blocks popunder every click");
+  assert.ok(!/allow-popups|allow-top-navigation|allow-downloads/.test(res.body), "no popup/top-nav escape");
+  assert.ok(res.body.indexOf("sandbox=") < res.body.indexOf("src="), "sandbox before src");
   assert.match(res.body, /id="s"/);
-  // absorb-1 shield, identical to vsShieldedOuter
-  assert.match(res.body, /s\.addEventListener\('pointerdown',function\(e\)\{e\.preventDefault\(\);e\.stopPropagation\(\);s\.style\.display='none';\}\)/);
-  assert.match(res.body, /function rearm\(\)\{setTimeout\(function\(\)\{s\.style\.display='block';\},800\);\}/);
-  assert.match(res.body, /window\.addEventListener\('blur',rearm\)/);
+  // shield hidden while sandboxed; only self-heal shows it
+  assert.match(res.body, /#s\{[^}]*display:none/);
+  assert.match(res.body, /function heal\(\)\{if\(alive\|\|healed\)return;healed=true;p\.removeAttribute\('sandbox'\);s\.style\.display='block';p\.src=p\.src;\}/);
+  assert.match(res.body, /alive=true/);
+  assert.match(res.body, /setTimeout\(heal,6000\)/, "heal only after a click with no playback");
+  assert.match(res.body, /s\.addEventListener\('pointerdown'/);
   assert.match(res.body, /visibilitychange/);
   // v2 shield-all/restart must be gone (paused regression)
   assert.ok(!/restart|startAt=|interaction_required|autoplayblocked/.test(res.body));

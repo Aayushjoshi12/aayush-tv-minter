@@ -173,3 +173,26 @@ test("non-allowlisted targets are rejected", async () => {
     assert.equal(res.code, 400, bad);
   }
 });
+
+test("v8: slow proxied mint caps at 4.5s to vfwrap fallback, never ~20s waves", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = () => new Promise(() => {}); // mint hangs
+  try {
+    const t0 = Date.now();
+    const res = await wrap({ vswrap: "https://vidsrc.me/embed/movie/603?autoplay=1" });
+    assert.ok(Date.now() - t0 < 9000, "capped mint, got " + (Date.now() - t0) + "ms");
+    assert.match(res.body, /vfwrap=https%3A%2F%2Fplayer\.vidfast\.vc%2Fmovie%2F603/, "fallback player starts instead of waiting");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("v8: holly proxy failure retries proxied once before shielded outer", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: false, text: async () => "" });
+  try {
+    const res = await wrap({ vswrap: "https://holly-resolver.aayushjoshi592.workers.dev/?play=1&title=X" });
+    assert.match(res.body, /vsretry=1/, "fresh proxied retry first");
+    assert.ok(!/id="s"/.test(res.body), "shielded outer is last resort only");
+    const res2 = await wrap({ vswrap: "https://holly-resolver.aayushjoshi592.workers.dev/?play=1&title=X", vsretry: "1" });
+    assert.match(res2.body, /id="s"/, "second failure lands on shielded outer");
+  } finally { globalThis.fetch = realFetch; }
+});

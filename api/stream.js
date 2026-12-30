@@ -169,7 +169,25 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // Movies Server 5 ad-strip v3 (30 Dec 2026): v2 shielded
+  // Movies Server 8 fallback / vfwrap ad-strip v4 (30 Dec
+  // 2026, sv72 Chrome: Server 8 opened, picture ok, but a
+  // CC/settings click fired a popunder): v3's absorb-1 shield
+  // only eats the FIRST click; every later click (CC, seek,
+  // pause, settings) reaches the cross-origin player and its
+  // popunder handler fires — blur re-arm just makes it every
+  // other click. v4 sandboxes the player iframe
+  // (allow-scripts + allow-same-origin + allow-presentation,
+  // NO allow-popups / allow-top-navigation / allow-downloads,
+  // the same tokens Server 5/9 embeds play under): the browser
+  // itself blocks window.open / target=_blank / top navigation
+  // on EVERY click, while Play/CC/seek/fullscreen clicks reach
+  // the controls directly — no shield to double-click through.
+  // Self-heal: if the player truly refuses a sandboxed frame
+  // (no playing/timeupdate event even after a user click, or an
+  // explicit error event), swap once to the v3 unsandboxed
+  // absorb-1 shield so picture is never lost. A paused player
+  // awaiting its Play click is NOT swapped (no click yet).
+  // v3 history: v2 shielded
   // ALL clicks permanently and restarted the player on a
   // shield click while paused. Regression in Chrome: stayed
   // paused (autoPlay with sound is blocked, and a reload is
@@ -201,19 +219,26 @@ export default async function handler(req, res) {
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
       + "<link rel=\"preconnect\" href=\"https://player.vidfast.vc\"><link rel=\"dns-prefetch\" href=\"https://player.vidfast.vc\">"
-      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer}</style></head><body>"
-      + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer;display:none}</style></head><body>"
+      // v4: sandbox BEFORE src, no allow-popups/top-navigation:
+      // every click is popunder-proof, controls stay reachable.
+      + "<iframe id=\"p\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
       + "<div id=\"s\"></div>"
-      // Same shield as the Server 8 fallback (vsShieldedOuter):
-      // absorb 1 click, then controls reachable; every blur /
-      // visibility loss re-arms unlimited, return click absorbed.
-      + "<script>var p=document.getElementById('p'),s=document.getElementById('s');"
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),alive=false,clicked=false,healed=false;"
+      // Self-heal only on proof of refusal: a click reached the
+      // player (parent blur) yet no playing/timeupdate followed,
+      // or the player reported an error. Then one swap to the
+      // v3 unsandboxed absorb-1 shield; never swap a playing or
+      // merely-paused-awaiting-Play player.
+      + "function heal(){if(alive||healed)return;healed=true;p.removeAttribute('sandbox');s.style.display='block';p.src=p.src;}"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
-      + "window.addEventListener('blur',rearm);"
+      + "function rearm(){if(!healed)return;setTimeout(function(){s.style.display='block';},800);}"
+      + "window.addEventListener('blur',function(){if(document.activeElement===p&&!clicked){clicked=true;setTimeout(heal,6000);}rearm();});"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "window.addEventListener('message',function(e){"
       + "if(e.origin!=='https://player.vidfast.vc'||e.source!==p.contentWindow)return;"
+      + "var d=e.data&&e.data.data;if(d&&(d.event==='playing'||d.event==='timeupdate'))alive=true;"
+      + "if(d&&/error|refused|sandbox/i.test(String(d.event||'')))heal();"
       + "try{parent.postMessage(e.data,'*')}catch(x){}});"
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
@@ -325,7 +350,7 @@ export default async function handler(req, res) {
     + "var AD=/aclib|adcash|popunder|runpop|aliexpress|hs\\.[a-z0-9.-]+\\/[a-z0-9]+\\/\\d+/i;"
     + "function guard(n){if(!n||n.nodeType!==1)return;"
     + "if(n.tagName==='SCRIPT'&&n.src&&AD.test(n.src)){n.remove();return;}"
-    + "if(n.tagName==='IFRAME'){if(n.src&&AD.test(n.src)){n.remove();return;}"
+    + "if(n.tagName==='IFRAME'){if(n.src&&(AD.test(n.src)||((n.width<=1||n.height<=1)&&/^https?:/.test(n.src)&&n.src.indexOf(location.hostname)<0))){n.remove();return;}"
     + "try{if(n.contentWindow)lock(n.contentWindow)}catch(e){}"
     + "if(n.addEventListener)n.addEventListener('load',function(){try{lock(n.contentWindow)}catch(e){}});}"
     + "if(n.querySelectorAll)n.querySelectorAll('script[src],iframe').forEach(guard);}"
@@ -444,6 +469,16 @@ export default async function handler(req, res) {
       }
       return vsShieldedOuter(target);
     }
+    // One fresh proxied retry before the shielded outer (its
+    // absorb-1 shield cannot stop a CC-click popunder, so it is
+    // last resort only); vsretry marks the second pass.
+    const vsRetryOrShielded = (tgt) => {
+      if (!req.query.vsretry) {
+        const u = "/api/stream?vswrap=" + encodeURIComponent(tgt) + "&vsretry=1" + (req.query.vsexact ? "&vsexact=1" : "");
+        return vsServe("<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><title>Player</title></head><body style=\"margin:0;background:#000\"><script>location.replace(" + JSON.stringify(u) + ");</" + "script></body></html>");
+      }
+      return vsShieldedOuter(tgt);
+    };
     const fetchT = async (url, opts, ms) => {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), ms || 6000);
@@ -452,9 +487,9 @@ export default async function handler(req, res) {
     };
     try {
       if (kind === "holly") {
-        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } });
+        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } }, 3500);
         let html = r.ok ? await r.text() : "";
-        if (!/abyssplayer/.test(html)) return vsShieldedOuter(target);
+        if (!/abyssplayer/.test(html)) return vsRetryOrShielded(target);
         html = vsStripAds(html)
           .replace(/advertising:\s*\{popup:[\s\S]*?adblock:\s*\{action:\s*'limit'\}\}/, "advertising:{}")
           .replace(/playClicks:\s*\d+/g, "playClicks:999999")
@@ -465,9 +500,9 @@ export default async function handler(req, res) {
         return vsServe(html);
       }
       if (kind === "goodstream") {
-        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } });
+        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } }, 3500);
         let html = r.ok ? await r.text() : "";
-        if (!/<(video|iframe|script)/i.test(html) || html.length < 500) return vsShieldedOuter(target);
+        if (!/<(video|iframe|script)/i.test(html) || html.length < 500) return vsRetryOrShielded(target);
         html = vsStripAds(html);
         html = html.replace(/<head[^>]*>/i, (m) => m + '<base href="https://goodstream.cc/">' + vsShim(""));
         return vsServe(html);
@@ -510,7 +545,16 @@ export default async function handler(req, res) {
       // Second wave before the shielded outer: the fallback
       // cannot inspect cross-origin CC clicks, so exhaust the
       // proxied (fully shielded) path first.
-      const got = (await wave(0)) || (await wave(3));
+      // Manual-speed cap (30 Dec): two sequential waves could
+      // mint for ~20s before the fallback player even started,
+      // while auto/manual parity is ~2s to picture. Cap the
+      // whole proxied mint at 4.5s; on timeout the vfwrap
+      // fallback (same title, picture+CC, sandboxed) starts at
+      // once instead of waiting out dead attempts.
+      const got = await Promise.race([
+        (async () => (await wave(0)) || (await wave(3)))(),
+        new Promise((r) => setTimeout(() => r(null), 4500)),
+      ]);
       if (!got || got.gate) return req.query.vsexact ? vsShieldedOuter(target) : vsFallbackPlayer(m);
       const proxyBase = "/api/stream?vsproxy=" + encodeURIComponent(got.host) + "&path=";
       let html = vsStripAds(got.html)
@@ -531,7 +575,7 @@ export default async function handler(req, res) {
         + "})();</" + "script>";
       html = html.replace(/<head[^>]*>/i, (m2) => m2 + '<base href="' + vsEsc(got.origin) + '/">' + vsShim(fbUrl) + fetchShim);
       return vsServe(html);
-    } catch { return vsShieldedOuter(target); }
+    } catch { return vsRetryOrShielded(target); }
   }
   // Native mint: matchora embed page carries a pass (var PP); its
   // /api/play/<id>?pp= returns a signed HLS URL (ready=false +
