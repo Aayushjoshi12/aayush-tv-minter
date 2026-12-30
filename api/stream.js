@@ -48,7 +48,7 @@ const DDMINT = new Map(); // slug -> {at, token, k, manifest}
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && (req.query.ddredeem || req.query.ddmint || req.query.vsproxy))) return res.status(405).json({error:"method not allowed"});
+  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && (req.query.ddredeem || req.query.ddmint || req.query.vsproxy || req.query.nxapi))) return res.status(405).json({error:"method not allowed"});
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
@@ -169,9 +169,43 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
+  // Movies Server 6 nxsha API proxy (30 Dec): the nxwrap page is
+  // served from THIS origin (preroll flipped off below), so the
+  // player's relative /api/* + cipher .wasm fetches would resolve
+  // against nxsha.space via <base> and CORS-fail cross-origin —
+  // that is why the first nxwrap could not load in Chrome, and the
+  // direct sandboxed embed stalls on its preroll/popunder layer.
+  // nxwrap injects a fetch/XHR rewrite routing those calls here;
+  // forward server-side with the embed Referer/Origin.
+  if (req.query.nxapi) {
+    const path = String(req.query.nxapi || "");
+    if (!/^\/api\/(servers|sources|subtitles|introdb|hls-quality)(\?[A-Za-z0-9_=&%+.\/-]*)?$/.test(path) &&
+        !/^\/[A-Za-z0-9_-]+\.wasm$/.test(path)) {
+      return res.status(400).json({ error: "bad nxapi param" });
+    }
+    try {
+      let body = "";
+      if (typeof req.body === "string") body = req.body;
+      else if (req.body && typeof req.body === "object") body = JSON.stringify(req.body);
+      else if (req.method === "POST") { for await (const chunk of req) body += chunk; }
+      const r = await fetch("https://nxsha.space" + path, {
+        method: req.method === "POST" ? "POST" : "GET",
+        headers: { "User-Agent": "Mozilla/5.0", Referer: "https://nxsha.space/embed/movie/155", Origin: "https://nxsha.space",
+          ...(req.method === "POST" ? { "Content-Type": String(req.headers["content-type"] || "application/json") } : {}) },
+        ...(req.method === "POST" ? { body } : {}),
+        signal: AbortSignal.timeout(20000) });
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader("Content-Type", r.headers.get("content-type") || "application/json; charset=UTF-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(r.status).send(buf);
+    } catch { return res.status(502).json({ error: "nxapi failed" }); }
+  }
+
   // Movies Server 6 nxsha embed (30 Dec, user-supplied): up 200 exact
-  // titles, but RSC carries PrerollAds:true (skippable ad). Proxy the
-  // embed page, flip preroll off, base-pin assets/API to nxsha.
+  // titles, but RSC carries PrerollAds:true (skippable ad + popunder
+  // config in the player chunk). Proxy the embed page, flip preroll
+  // off, base-pin assets to nxsha, and inject the fetch/XHR rewrite
+  // above so /api/* + .wasm come back through this origin (no CORS).
   // Site sandboxes this frame (no allow-popups) = no popunder.
   if (req.query.nxwrap) {
     let target = "";
@@ -184,7 +218,8 @@ export default async function handler(req, res) {
       if (!r.ok) return res.status(502).json({ error: "nxsha " + r.status });
       let html = await r.text();
       html = html.replace(/PrerollAds(\\?")?:true/g, "PrerollAds$1:false").replace(/"prerollAds":true/g, '"prerollAds":false');
-      html = html.replace(/<head>/i, '<head><base href="https://nxsha.space/">');
+      const nxShim = "<script>(function(){var P='/api/stream?nxapi=';function rw(u){try{var s=String(u);if(/^\\/api\\/(servers|sources|subtitles|introdb|hls-quality)(\\?|$)/.test(s)||/^\\/[A-Za-z0-9_-]+\\.wasm$/.test(s))return P+encodeURIComponent(s);var a=new URL(s,'https://nxsha.space/');if(a.hostname==='nxsha.space'&&(/\\/api\\/(servers|sources|subtitles|introdb|hls-quality)$/.test(a.pathname)||/\\.wasm$/.test(a.pathname)))return P+encodeURIComponent(a.pathname+a.search);}catch(e){}return u}var F=window.fetch;window.fetch=function(i,o){if(typeof i==='string'||i instanceof URL)return F.call(this,rw(i),o);if(i&&i.url){var r=rw(i.url);if(r!==i.url)return F.call(this,new Request(r,i),o)}return F.call(this,i,o)};var X=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=rw(u);return X.apply(this,arguments)};window.open=function(){return null};})();</" + "script>";
+      html = html.replace(/<head>/i, '<head><base href="https://nxsha.space/">' + nxShim);
       res.setHeader("Content-Type", "text/html; charset=UTF-8");
       res.setHeader("Cache-Control", "no-store");
       return res.status(200).send(html);
