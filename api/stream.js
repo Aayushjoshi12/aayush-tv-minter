@@ -169,8 +169,9 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // Movies Server 6/9 shield wrap (30 Dec): VidLink (S6) and
-  // PrimeSrc (S9) refuse/disable playback in a sandboxed frame
+  // Movies Server 6/9 shield wrap (30 Dec): Cinezo (S6, Chrome
+  // "Please Disable Sandbox" both titles), VidLink and PrimeSrc
+  // refuse/disable playback in a sandboxed frame
   // ("disable sandbox"), so the site cannot sandbox them to
   // strip popunders. This wrapper is the exception path: inner
   // iframe UNSANDBOXED (player + CC/menu work), absorb-1 click
@@ -178,13 +179,14 @@ export default async function handler(req, res) {
   // the return click after a popunder is absorbed too. First
   // click never reaches the ad handler; Play/CC clicks after
   // it reach the controls. CSP pins framing to the one origin.
-  // Usage: /api/stream?shieldwrap=<vidlink|primesrc embed url>
+  // Usage: /api/stream?shieldwrap=<cinezo|vidlink|primesrc embed url>
   if (req.query.shieldwrap) {
     let target = "", origin = "";
     try {
       const t = new URL(String(req.query.shieldwrap));
       const ok = t.protocol === "https:" && !t.username && !t.password && !t.port &&
-        ((t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
+        ((t.hostname === "player.cinezo.live" && /^\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
+         (t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")));
       if (ok) { target = t.href; origin = t.origin; }
     } catch { /* bad url below */ }
