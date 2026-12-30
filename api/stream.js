@@ -169,6 +169,28 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
+  // Movies Server 6 nxsha embed (30 Dec, user-supplied): up 200 exact
+  // titles, but RSC carries PrerollAds:true (skippable ad). Proxy the
+  // embed page, flip preroll off, base-pin assets/API to nxsha.
+  // Site sandboxes this frame (no allow-popups) = no popunder.
+  if (req.query.nxwrap) {
+    let target = "";
+    try { const t = new URL(String(req.query.nxwrap));
+      if (t.protocol === "https:" && t.hostname === "nxsha.space" && !t.port && !t.username && /^\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) target = t.href;
+    } catch {}
+    if (!target) return res.status(400).json({ error: "bad nxwrap param" });
+    try {
+      const r = await fetch(target, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) return res.status(502).json({ error: "nxsha " + r.status });
+      let html = await r.text();
+      html = html.replace(/PrerollAds(\\?")?:true/g, "PrerollAds$1:false").replace(/"prerollAds":true/g, '"prerollAds":false');
+      html = html.replace(/<head>/i, '<head><base href="https://nxsha.space/">');
+      res.setHeader("Content-Type", "text/html; charset=UTF-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(html);
+    } catch { return res.status(502).json({ error: "nxsha fetch failed" }); }
+  }
+
   // Movies Server 6/9 shield wrap (30 Dec): Cinezo (S6, Chrome
   // "Please Disable Sandbox" both titles), VidLink and PrimeSrc
   // refuse/disable playback in a sandboxed frame
