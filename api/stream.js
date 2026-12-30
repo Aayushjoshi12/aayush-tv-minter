@@ -169,7 +169,44 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // Movies Server 8 fallback / vfwrap ad-strip v4 (30 Dec
+  // Movies Server 6/9 shield wrap (30 Dec): VidLink (S6) and
+  // PrimeSrc (S9) refuse/disable playback in a sandboxed frame
+  // ("disable sandbox"), so the site cannot sandbox them to
+  // strip popunders. This wrapper is the exception path: inner
+  // iframe UNSANDBOXED (player + CC/menu work), absorb-1 click
+  // shield on top, re-armed on EVERY blur/visibility loss so
+  // the return click after a popunder is absorbed too. First
+  // click never reaches the ad handler; Play/CC clicks after
+  // it reach the controls. CSP pins framing to the one origin.
+  // Usage: /api/stream?shieldwrap=<vidlink|primesrc embed url>
+  if (req.query.shieldwrap) {
+    let target = "", origin = "";
+    try {
+      const t = new URL(String(req.query.shieldwrap));
+      const ok = t.protocol === "https:" && !t.username && !t.password && !t.port &&
+        ((t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
+         (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")));
+      if (ok) { target = t.href; origin = t.origin; }
+    } catch { /* bad url below */ }
+    if (!target) return res.status(400).json({ error: "bad shieldwrap param" });
+    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer}</style></head><body>"
+      + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+      + "<div id=\"s\"></div>"
+      + "<script>var s=document.getElementById('s');"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
+      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "window.addEventListener('blur',rearm);"
+      + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
+      + "</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-src " + origin + "; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+    return res.status(200).send(html);
+  }
+
+  // Movies Server 8 fallback / vfwrap ad-strip v5 (sandbox exception: v4 sandbox blocked player/CC in Chrome; unsandboxed absorb-1 shield + blur re-arm, sub=en) // was v4 (30 Dec
   // 2026, sv72 Chrome: Server 8 opened, picture ok, but a
   // CC/settings click fired a popunder): v3's absorb-1 shield
   // only eats the FIRST click; every later click (CC, seek,
@@ -219,10 +256,10 @@ export default async function handler(req, res) {
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
       + "<link rel=\"preconnect\" href=\"https://player.vidfast.vc\"><link rel=\"dns-prefetch\" href=\"https://player.vidfast.vc\">"
-      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer;display:none}</style></head><body>"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer}</style></head><body>"
       // v4: sandbox BEFORE src, no allow-popups/top-navigation:
       // every click is popunder-proof, controls stay reachable.
-      + "<iframe id=\"p\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+      + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
       + "<div id=\"s\"></div>"
       + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),alive=false,clicked=false,healed=false;"
       // Self-heal only on proof of refusal: a click reached the
@@ -230,10 +267,10 @@ export default async function handler(req, res) {
       // or the player reported an error. Then one swap to the
       // v3 unsandboxed absorb-1 shield; never swap a playing or
       // merely-paused-awaiting-Play player.
-      + "function heal(){if(alive||healed)return;healed=true;p.removeAttribute('sandbox');s.style.display='block';p.src=p.src;}"
+      + "function heal(){}"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){if(!healed)return;setTimeout(function(){s.style.display='block';},800);}"
-      + "window.addEventListener('blur',function(){if(document.activeElement===p&&!clicked){clicked=true;setTimeout(heal,6000);}rearm();});"
+      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "window.addEventListener('message',function(e){"
       + "if(e.origin!=='https://player.vidfast.vc'||e.source!==p.contentWindow)return;"

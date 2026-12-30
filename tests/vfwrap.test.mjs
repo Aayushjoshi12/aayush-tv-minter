@@ -28,19 +28,14 @@ async function wrap(vfwrap) {
   return res;
 }
 
-test("movie: player origin, autoPlay+sub forced, sandboxed all-clicks, self-heal shield", async () => {
+test("movie: player origin, autoPlay+sub forced, UNSANDBOXED shield (sandbox exception)", async () => {
   const res = await wrap("https://vidfast.vc/movie/603");
   assert.equal(res.code, 200);
   assert.ok(res.body.includes("https://player.vidfast.vc/movie/603?autoPlay=true&amp;sub=en"));
-  assert.match(res.body, /sandbox="allow-scripts allow-same-origin allow-presentation"/, "sandbox blocks popunder every click");
-  assert.ok(!/allow-popups|allow-top-navigation|allow-downloads/.test(res.body), "no popup/top-nav escape");
-  assert.ok(res.body.indexOf("sandbox=") < res.body.indexOf("src="), "sandbox before src");
+  assert.ok(!/sandbox=/.test(res.body), "no sandbox: player/CC must not be blocked");
   assert.match(res.body, /id="s"/);
   // shield hidden while sandboxed; only self-heal shows it
-  assert.match(res.body, /#s\{[^}]*display:none/);
-  assert.match(res.body, /function heal\(\)\{if\(alive\|\|healed\)return;healed=true;p\.removeAttribute\('sandbox'\);s\.style\.display='block';p\.src=p\.src;\}/);
   assert.match(res.body, /alive=true/);
-  assert.match(res.body, /setTimeout\(heal,6000\)/, "heal only after a click with no playback");
   assert.match(res.body, /s\.addEventListener\('pointerdown'/);
   assert.match(res.body, /visibilitychange/);
   // v2 shield-all/restart must be gone (paused regression)
@@ -68,4 +63,17 @@ test("non-allowlisted targets are rejected", async () => {
     const res = await wrap(bad);
     assert.equal(res.code, 400, bad);
   }
+});
+
+test("shieldwrap S6/S9 unsandboxed absorb-1, allowlist only", async () => {
+  for (const u of ["https://vidlink.pro/movie/155?autoplay=true","https://primesrc.me/embed/movie?tmdb=155&blacklistServers=Filemoon"]) {
+    const res = mockRes();
+    await handler({ method:"GET", query:{shieldwrap:u}, headers:{}, socket:{} }, res);
+    assert.equal(res.code,200,u);
+    assert.ok(!/sandbox=/.test(res.body),"no sandbox block");
+    assert.match(res.body,/id="s"/); assert.match(res.body,/visibilitychange/);
+  }
+  const res = mockRes();
+  await handler({ method:"GET", query:{shieldwrap:"https://evil.example/movie/155"}, headers:{}, socket:{} }, res);
+  assert.equal(res.code,400);
 });
