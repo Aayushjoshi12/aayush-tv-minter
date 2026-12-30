@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import handler from "../api/stream.js";
 
-// Server 8 vswrap v5 (30 Dec): v4 sandboxed every inner frame
+// Server 8 vswrap v6 (30 Dec): v5 assigned window.open and
+// intercepted attached anchors only, and its fallback shield
+// expired after 3 clicks + one re-arm, so a CC/subtitle click
+// still fired the AliExpress popunder. v6 locks window.open,
+// no-ops detached-anchor/form popunders, shields every click
+// type, removes dynamically injected ad scripts, retries the
+// proxied mint before the shielded outer, and re-arms the
+// fallback shield on every blur. v4 sandboxed every inner frame
 // and the embed was BLOCKED (vidsrc sbx.js sandbox detector +
 // Referer-bound inner session 403; abyss SW cannot register in
 // a sandboxed document). v5 proxies the player page server-side
@@ -42,7 +49,12 @@ test("holly play page proxied: popup config stripped, SW same-origin, open neute
     assert.ok(!/playClicks:2|onExitFullscreen:true/.test(res.body), "popup config gone");
     assert.match(res.body, /\/api\/stream\?vssw=1/);
     assert.match(res.body, /retireWorkers: \[\]/);
-    assert.match(res.body, /window\.open=function\(\)\{return null\}/);
+    assert.match(res.body, /Object\.defineProperty\(w,'open',\{value:NO,writable:false,configurable:false\}\)/, "open locked, not just assigned");
+    assert.match(res.body, /HTMLAnchorElement\.prototype\.click/, "detached-anchor popunder no-oped");
+    assert.match(res.body, /HTMLFormElement\.prototype\.submit/, "form popunder no-oped");
+    assert.match(res.body, /'auxclick'/, "all click types shielded");
+    assert.match(res.body, /MutationObserver/, "dynamic ad scripts removed");
+    assert.match(res.body, /aliexpress/i, "AliExpress popunder pattern blocked");
     assert.match(res.body, /abyssplayer\.js/, "player kept");
   } finally { globalThis.fetch = realFetch; }
 });
@@ -73,7 +85,8 @@ test("vidsrc proxied player: correct Referer chain, ad script stripped, gate via
     assert.match(res.body, /vsproxy=inner\.example&path=%2Fembed%2Fverify\.php/, "gate verify proxied");
     assert.match(res.body, /"cstBase":"\/vs_captcha\/public"/, "captcha base untouched");
     assert.match(res.body, /<base href="https:\/\/inner\.example\/">/);
-    assert.match(res.body, /window\.open=function\(\)\{return null\}/);
+    assert.match(res.body, /writable:false,configurable:false/, "open locked");
+    assert.match(res.body, /vsretry=1/, "gate error retries proxied mint before shielded outer");
     assert.ok(seen.some(([u, r]) => u.includes("vs_src.php") && r === "https://vidsrc.sh/embed/movie/603?autoplay=1"), "mint Referer is outer embed host");
     assert.ok(seen.some(([u, r]) => u.includes("/embed/player/") && r === "https://inner.example/"), "player Referer is inner origin");
   } finally { globalThis.fetch = realFetch; }
@@ -87,7 +100,9 @@ test("unwrap failure falls back to UNSANDBOXED shielded outer, never sandboxed d
     assertNoSandboxNoPopup(res);
     assert.match(res.body, /src="https:\/\/vidsrc\.me\/embed\/tv\/1399\/1\/2"/);
     assert.match(res.body, /id="s"/, "click shield present");
-    assert.match(res.body, /addEventListener\('blur'/, "shield re-arms after popunder blur");
+    assert.match(res.body, /addEventListener\('blur',rearm\)/, "shield re-arms after popunder blur");
+    assert.match(res.body, /visibilitychange/, "shield re-arms on visibility loss");
+    assert.ok(!/rearmed|n>=3/.test(res.body), "re-arm is unlimited, shield never expires");
   } finally { globalThis.fetch = realFetch; }
 });
 

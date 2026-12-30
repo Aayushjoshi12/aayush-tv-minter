@@ -270,7 +270,7 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
-  // Movies Server 8 embed ad-strip (30 Dec v5): NO sandbox on
+  // Movies Server 8 embed ad-strip (30 Dec v6): NO sandbox on
   // any path. v4 sandboxed every inner frame and the embed was
   // BLOCKED, proven live 30 Dec:
   //  - vidsrc outer sbx.js redirects any sandboxed frame to
@@ -297,30 +297,72 @@ export default async function handler(req, res) {
   // back to the UNSANDBOXED outer behind a re-arming click
   // shield (pmwrap pattern): picture beats a blocked page,
   // never a sandboxed dead frame.
+  // v6 (CC-click AliExpress popunder after v5): v5 only
+  // assigned window.open (restorable from a fresh about:blank
+  // iframe) and only intercepted attached external anchors, so
+  // a dynamically injected popunder script could still fire on
+  // a subtitle/control click via a detached anchor, a _blank
+  // form, or a restored native open; and the fallback shield
+  // expired after 3 clicks + one blur re-arm, so the CC click
+  // itself popped. v6 shields ALL clicks in-page: window.open
+  // locked non-writable/non-configurable (also locked inside
+  // same-origin child frames), detached-anchor click() and
+  // form submit() to external/_blank targets no-oped, every
+  // click/auxclick/pointerdown/mousedown on an external anchor
+  // captured, dynamically inserted ad scripts/iframes removed
+  // by MutationObserver. Controls are buttons/same-host/blob
+  // links, so picture + CC menu keep working. Fallback shield
+  // now absorbs 1 click and re-arms on EVERY blur/visibility
+  // loss (unlimited), a gate error first retries a fresh
+  // proxied mint before the shielded outer, and the vidsrc
+  // unwrap gets a second wave of attempts before falling back.
   const VS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
   const vsEsc = (u) => String(u).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   // First-script shim for proxied player pages: popunder-proof
   // every control click, report alive to the site, and (vidsrc
   // only) fall back to the shielded outer on a hard gate error.
   const vsShim = (fbUrl) => "<script>(function(){"
-    + "try{window.open=function(){return null}}catch(e){}"
-    + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[target=\"_blank\"],a[href^=\"http\"]'):null;if(a&&a.hostname!==location.hostname){e.preventDefault();e.stopPropagation();}},true);"
+    + "var NO=function(){return null};"
+    + "function lock(w){try{Object.defineProperty(w,'open',{value:NO,writable:false,configurable:false})}catch(e){try{w.open=NO}catch(x){}}}"
+    + "lock(window);"
+    + "function ext(u){try{var x=new URL(u,location.href);return (x.protocol==='http:'||x.protocol==='https:')&&x.hostname!==location.hostname}catch(e){return false}}"
+    // Detached-anchor popunder: a.click() on an unattached <a>
+    // never bubbles to document, so patch the prototype. Blob /
+    // same-host anchors (subtitle download, menu links) pass.
+    + "try{var ac=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(this.target==='_blank'||ext(this.href))return;return ac.apply(this,arguments)};}catch(e){}"
+    + "try{var fs=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){if(this.target==='_blank'||ext(this.action||location.href))return;return fs.apply(this,arguments)};}catch(e){}"
+    // Shield every click type on external/_blank anchors only;
+    // player controls (CC/settings/seek buttons) are untouched.
+    + "['click','auxclick','pointerdown','mousedown'].forEach(function(t){document.addEventListener(t,function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(a&&(a.target==='_blank'||ext(a.href))){e.preventDefault();e.stopPropagation();}},true)});"
+    + "document.addEventListener('submit',function(e){var f=e.target;if(f&&(f.target==='_blank'||ext(f.action||location.href))){e.preventDefault();e.stopPropagation();}},true);"
+    // Dynamically injected popunder script/iframe (player
+    // bundles load ad code at runtime, past the HTML strip):
+    // remove it, and lock open inside same-origin child frames
+    // so native open cannot be restored from about:blank.
+    + "var AD=/aclib|adcash|popunder|runpop|aliexpress|hs\\.[a-z0-9.-]+\\/[a-z0-9]+\\/\\d+/i;"
+    + "function guard(n){if(!n||n.nodeType!==1)return;"
+    + "if(n.tagName==='SCRIPT'&&n.src&&AD.test(n.src)){n.remove();return;}"
+    + "if(n.tagName==='IFRAME'){if(n.src&&AD.test(n.src)){n.remove();return;}"
+    + "try{if(n.contentWindow)lock(n.contentWindow)}catch(e){}"
+    + "if(n.addEventListener)n.addEventListener('load',function(){try{lock(n.contentWindow)}catch(e){}});}"
+    + "if(n.querySelectorAll)n.querySelectorAll('script[src],iframe').forEach(guard);}"
+    + "try{new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(guard)})}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
     + "function post(m){try{parent.postMessage({vswrap:m},'*')}catch(e){}}"
     + "window.addEventListener('load',function(){post('loaded')});"
     + "var iv=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){post('alive');clearInterval(iv);}},1000);"
     + (fbUrl ? "var fb=" + JSON.stringify(fbUrl) + ";var n=0;var chk=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){clearInterval(chk);return;}"
       + "var t=document.body?(document.body.innerText||''):'';"
-      + "if(/verification failed|invalid sitekey|110200|session expired/i.test(t)){clearInterval(chk);try{if(sessionStorage.getItem('vsfb'))return;sessionStorage.setItem('vsfb','1');}catch(e){}location.replace(fb);}"
+      + "if(/verification failed|invalid sitekey|110200|session expired/i.test(t)){clearInterval(chk);try{var c=+(sessionStorage.getItem('vsfb')||0);if(c>=2)return;sessionStorage.setItem('vsfb',String(c+1));}catch(e){}location.replace(fb);}"
       + "if(++n>40)clearInterval(chk);},1000);" : "")
     + "})();</" + "script>";
   const vsStripAds = (html) => html
     // external ad/popunder scripts (Adcash hs.*, aclib, adcheck,
     // disable-devtool): player bundles are relative or known CDNs
     .replace(/<script[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (m, src) =>
-      /adcheck|disable-devtool|aclib|adcash|popunder|hs\.[a-z0-9.-]+\/[a-z0-9]+\/\d+/i.test(src) ? "" : m)
+      /adcheck|disable-devtool|aclib|adcash|popunder|aliexpress|hs\.[a-z0-9.-]+\/[a-z0-9]+\/\d+/i.test(src) ? "" : m)
     .replace(/<script[^>]*data-ssr[^>]*>[\s\S]*?<\/script>/gi, "")
     .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, (m) =>
-      /aclib|runPop|runBanner|zoneId/.test(m) && m.length < 5000 ? "" : m);
+      /aclib|runPop|runBanner|zoneId|popunder|adcash|aliexpress/i.test(m) && m.length < 5000 ? "" : m);
   const vsServe = (html) => {
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
@@ -330,10 +372,18 @@ export default async function handler(req, res) {
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
       + "<iframe id=\"p\" src=\"" + vsEsc(target) + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
       + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),n=0,rearmed=false;"
+      // v6: absorb 1 click, then controls are reachable; EVERY
+      // focus loss (popunder tab stealing focus) re-arms the
+      // shield unlimited times, so the return click is always
+      // absorbed instead of firing the next popunder. Cross-
+      // origin clicks cannot be inspected from here, so this
+      // path is last resort only (proxy retry runs first).
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s');"
       + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
-      + "s.addEventListener('pointerdown',function(e){e.preventDefault();n++;if(n>=3){s.style.display='none';}});"
-      + "window.addEventListener('blur',function(){if(rearmed||n<3)return;rearmed=true;setTimeout(function(){n=2;s.style.display='block';},1200);});"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
+      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "window.addEventListener('blur',rearm);"
+      + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "</" + "script></body></html>";
     return vsServe(html);
   };
@@ -438,20 +488,28 @@ export default async function handler(req, res) {
         if (!/id="video"|ccBtn/.test(player) || /session expired/i.test(player)) return null;
         return { host: iu.hostname, origin: iu.origin, html: player };
       };
-      const got = await new Promise((resolve) => {
+      const wave = (base) => new Promise((resolve) => {
         let left = 3, done = false;
-        for (let n = 0; n < 3; n++) attempt(n).then((u) => {
+        for (let n = 0; n < 3; n++) attempt(base + n).then((u) => {
           if (done) return;
           if (u) { done = true; resolve(u); }
           else if (--left === 0) resolve(null);
         }).catch(() => { if (!done && --left === 0) resolve(null); });
       });
+      // Second wave before the shielded outer: the fallback
+      // cannot inspect cross-origin CC clicks, so exhaust the
+      // proxied (fully shielded) path first.
+      const got = (await wave(0)) || (await wave(3));
       if (!got) return vsShieldedOuter(target);
       const proxyBase = "/api/stream?vsproxy=" + encodeURIComponent(got.host) + "&path=";
       let html = vsStripAds(got.html)
         // relative gate/captcha/beacon endpoints -> this origin
         .replace(/"(\/(?:embed|vs_captcha)\/[^"]*\.php[^"]*)"/g, (mm, p) => '"' + proxyBase + encodeURIComponent(p) + '"');
-      const fbUrl = "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsfb=1";
+      // Gate error: first retry a fresh proxied mint (fully
+      // shielded), only then the shielded outer.
+      const fbUrl = req.query.vsretry
+        ? "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsfb=1"
+        : "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsretry=1";
       // fetch/XHR/sendBeacon shim: any other relative call the
       // player bundles make to the inner host goes via vsproxy
       // (CORS + ticket IP), everything else untouched.
