@@ -1836,6 +1836,9 @@ module.exports = async (req, res) => {
   if (req.query.showcatalog) {
     const hosts = ["https://desiserialtv.co","https://yodesiserial.co",
       "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+    if (globalThis.__showCatalog && Date.now() - globalThis.__showCatalog.at < 3600000)
+      return json(res, 200, globalThis.__showCatalog.data,
+        { "Cache-Control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" });
     const shows = new Map();
     await Promise.all(hosts.map(async (host) => {
       try {
@@ -1846,7 +1849,9 @@ module.exports = async (req, res) => {
         }
       } catch (_) {}
     }));
-    return json(res, 200, { shows: [...shows.values()].sort((a,b)=>a.name.localeCompare(b.name)) },
+    const catalogData = { shows: [...shows.values()].sort((a,b)=>a.name.localeCompare(b.name)) };
+    globalThis.__showCatalog = { at: Date.now(), data: catalogData };
+    return json(res, 200, catalogData,
       { "Cache-Control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" });
   }
 
@@ -1875,7 +1880,10 @@ module.exports = async (req, res) => {
       //    Short timeout so a slow API still leaves room for the fallback
       //    inside Vercel Hobby's 10s limit.
       const apiSlug = slug.split("/").pop();
-      for (const host of LIST_HOSTS) {
+      // Bare slug = wider-catalog show: WP hosts answer fast, list
+      // hosts 502 slow (12s). Skip list hosts, go WP fallback below.
+      const listHosts = slug.includes("/") ? LIST_HOSTS : [];
+      for (const host of listHosts) {
         if (episodes.length) break;
         try {
           const api = await fetchJson(
