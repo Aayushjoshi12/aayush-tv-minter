@@ -1730,6 +1730,9 @@ async function probeEmbedPlayable(url, home, away) {
   const t = setTimeout(() => ctrl.abort(), EMBED_PROBE_MS);
   try {
     const r = await subFetch(url, { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" }, signal: ctrl.signal });
+    // 30 Dec: HTTP error = dead embed (502 ddns shell ranked Server 1,
+    // black in Chrome). 403 stays soft (bot-wall, browser may pass).
+    if (r.status >= 400 && r.status !== 403) return { v: "dead", ms: Date.now() - t0 };
     const body = (await r.text().catch(() => "")).slice(0, 300000);
     // Landed on a homepage/listing (root/home/index), whether we
     // asked for it directly or were redirected there: not a
