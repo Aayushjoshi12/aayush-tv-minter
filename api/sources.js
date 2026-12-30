@@ -334,7 +334,10 @@ function isAdShellEmbed(url) {
       return true;
     // LiveTV t=ifr direct embeds (30 Dec 2026): ad-heavy cast
     // pages; only ever served through the ad-strip proxy.
-    if (h === "dlstreams.pk" || h === "emb.apl126.xyz") return true;
+    if (h === "dlstreams.pk" || h === "emb.apl126.xyz" ||
+        h === "emb.apl124.xyz") return true;
+    // iframe aclib shell (30 Dec audit): keep server, ad-strip.
+    if (/(^|\.)sportsonliinne\.click$/.test(h)) return true;
     if (/(^|\.)falconstreams\.st$/.test(h)) return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
@@ -624,9 +627,9 @@ async function serveStrippedPlayer(req, res, rawUrl) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -841,52 +844,76 @@ function fx1PlayUrl(ref) {
 async function mintFx1Manifest(host, fx, ch) {
   const key = host + "|" + fx + "|" + ch;
   const hit = fx1MintCache.get(key);
-  if (hit && Date.now() - hit.ts < FX1_MINT_TTL_MS) return hit.url;
+  if (hit && Date.now() - hit.ts < FX1_MINT_TTL_MS) return hit;
   if (hit) fx1MintCache.delete(key);
   const failAt = fx1MintFail.get(key);
   if (failAt && Date.now() - failAt < FX1_MINT_FAIL_MS) return null;
   if (fx1MintInflight.has(key)) return fx1MintInflight.get(key);
-  const embed = "https://" + host + (fx
-    ? "/embed/match/" + encodeURIComponent(fx) + "?ch=" + encodeURIComponent(ch)
-    : "/embed/channel/" + encodeURIComponent(ch));
+  const attempt = async (h) => {
+    const embed = "https://" + h + (fx
+      ? "/embed/match/" + encodeURIComponent(fx) + "?ch=" + encodeURIComponent(ch)
+      : "/embed/channel/" + encodeURIComponent(ch));
+    const pageRes = await fetchGuarded(embed,
+      { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" } },
+      5000, 512 * 1024,
+      (u) => u.protocol === "https:" &&
+        /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
+    if (!pageRes.ok) throw new Error("embed " + pageRes.status);
+    const html = await pageRes.text();
+    const stamp = (html.match(/var\s+CH\s*=\s*"([^"]+)"/) || [])[1];
+    if (stamp && stamp !== ch) throw new Error("channel stamp mismatch");
+    const pp = (html.match(/var\s+PP\s*=\s*"([^"_][^"]*)"/) || [])[1];
+    if (!pp) throw new Error("no pass");
+    const play = "https://" + h + "/api/play/" + encodeURIComponent(ch) +
+      "?pp=" + encodeURIComponent(pp) +
+      (fx ? "&fx=" + encodeURIComponent(fx) : "");
+    const playRes = await fetchGuarded(play,
+      { headers: { "User-Agent": UA, Referer: embed,
+                   Origin: "https://" + h, Accept: "application/json" } },
+      5000, 64 * 1024,
+      (u) => u.protocol === "https:" &&
+        /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
+    if (!playRes.ok) throw new Error("play " + playRes.status);
+    const d = JSON.parse(await playRes.text());
+    const url = d && d.ready && typeof d.url === "string" ? d.url : "";
+    if (!url) {
+      // Warming (channel still spinning up) is transient and
+      // mirror-specific: the pro<->st twin often answers ready
+      // while one side warms. Tag it so the caller falls back
+      // to the mirror and never negative-memoises it (a 20s
+      // negative memo turned a 2s warm-up into a dead server).
+      const reason = String((d && (d.reason || d.status)) || "");
+      const e = new Error("not ready" + (reason ? " " + reason : ""));
+      e.fxWarming = /warm|starting|prepar|pending|not.?ready|loading/i.test(reason) || !reason;
+      throw e;
+    }
+    const su = new URL(url);
+    if (su.protocol !== "https:" || !/\.m3u8$/i.test(su.pathname) ||
+        !safePublicHost(su.hostname.toLowerCase()))
+      throw new Error("not ready");
+    return { url, host: h };
+  };
   const work = (async () => {
     try {
-      const pageRes = await fetchGuarded(embed,
-        { headers: { "User-Agent": UA, Referer: "https://balenshah.tech/" } },
-        5000, 512 * 1024,
-        (u) => u.protocol === "https:" &&
-          /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
-      if (!pageRes.ok) throw new Error("embed " + pageRes.status);
-      const html = await pageRes.text();
-      const stamp = (html.match(/var\s+CH\s*=\s*"([^"]+)"/) || [])[1];
-      if (stamp && stamp !== ch) throw new Error("channel stamp mismatch");
-      const pp = (html.match(/var\s+PP\s*=\s*"([^"_][^"]*)"/) || [])[1];
-      if (!pp) throw new Error("no pass");
-      const play = "https://" + host + "/api/play/" + encodeURIComponent(ch) +
-        "?pp=" + encodeURIComponent(pp) +
-        (fx ? "&fx=" + encodeURIComponent(fx) : "");
-      const playRes = await fetchGuarded(play,
-        { headers: { "User-Agent": UA, Referer: embed,
-                     Origin: "https://" + host, Accept: "application/json" } },
-        5000, 64 * 1024,
-        (u) => u.protocol === "https:" &&
-          /(^|\.)matchora\.(pro|st)$/.test(u.hostname.toLowerCase()));
-      if (!playRes.ok) throw new Error("play " + playRes.status);
-      const d = JSON.parse(await playRes.text());
-      const url = d && d.ready && typeof d.url === "string" ? d.url : "";
-      const su = new URL(url);
-      if (su.protocol !== "https:" || !/\.m3u8$/i.test(su.pathname) ||
-          !safePublicHost(su.hostname.toLowerCase()))
-        throw new Error("not ready");
+      let minted;
+      try { minted = await attempt(host); }
+      catch (e1) {
+        if (!e1 || !e1.fxWarming) throw e1;
+        const mirror = host === "matchora.pro" ? "matchora.st" : "matchora.pro";
+        minted = await attempt(mirror); // warming on both: throws warming
+      }
       if (fx1MintCache.size >= 200 && !fx1MintCache.has(key))
         fx1MintCache.delete(fx1MintCache.keys().next().value);
-      fx1MintCache.set(key, { ts: Date.now(), url });
+      const entry = { ts: Date.now(), url: minted.url, host: minted.host };
+      fx1MintCache.set(key, entry);
       fx1MintFail.delete(key);
-      return url;
+      return entry;
     } catch (e) {
-      if (fx1MintFail.size >= 200 && !fx1MintFail.has(key))
-        fx1MintFail.delete(fx1MintFail.keys().next().value);
-      fx1MintFail.set(key, Date.now());
+      if (!(e && e.fxWarming)) {
+        if (fx1MintFail.size >= 200 && !fx1MintFail.has(key))
+          fx1MintFail.delete(fx1MintFail.keys().next().value);
+        fx1MintFail.set(key, Date.now());
+      }
       return null;
     } finally { fx1MintInflight.delete(key); }
   })();
@@ -902,15 +929,17 @@ async function serveFx1Manifest(req, res, q) {
       !idOk.test(ch) || (fx && !idOk.test(fx))) {
     jsonNoStore(res, 400, { error: "Bad fxplay params." }); return;
   }
-  const signed = await mintFx1Manifest(host, fx, ch);
-  if (!signed) { jsonNoStore(res, 502, { error: "Stream not ready." }); return; }
-  const pref = host + (fx
+  const minted = await mintFx1Manifest(host, fx, ch);
+  if (!minted) { jsonNoStore(res, 502, { error: "Stream not ready." }); return; }
+  const signed = minted.url;
+  const mintHost = minted.host || host; // mirror-minted: referer must match it
+  const pref = mintHost + (fx
     ? "/embed/match/" + fx + "?ch=" + ch
     : "/embed/channel/" + ch);
   try {
     const r = await fetchGuarded(signed,
       { headers: { "User-Agent": UA, Referer: "https://" + pref,
-                   Origin: "https://" + host } },
+                   Origin: "https://" + mintHost } },
       6000, 512 * 1024,
       (u) => u.protocol === "https:" && safePublicHost(u.hostname.toLowerCase()));
     if (!r.ok) throw new Error("manifest " + r.status);
@@ -1655,9 +1684,18 @@ async function probeManifestPlayable(url, extras) {
         const startN = parseInt((attrs.match(/startNumber="(\d+)"/i) || [])[1] || "1", 10);
         const rep = (blk.match(/<Representation id="([^"]+)"/i) || [])[1] || "1";
         const bw = (blk.match(/bandwidth="(\d+)"/i) || [])[1] || "1";
+        // Scope the r-sum to the FIRST SegmentTimeline (30 Dec
+        // audit): an AdaptationSet carrying 6 Representations
+        // repeats the timeline per Representation, so summing
+        // every <S r=> in the block overshot the live edge
+        // (probed segment 8312 -> 404; real last was 7567) and
+        // a playing Alpha server read dead. Probe lastN-1: the
+        // newest segment may not be flushed to every edge yet.
+        const timeline = (blk.match(/<SegmentTimeline\b[^>]*>([\s\S]*?)<\/SegmentTimeline>/i) || [])[1] || blk;
         let lastN = startN;
-        for (const m of blk.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
-        const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(lastN)).replace(/\$Bandwidth\$/g, bw).replace(/\$\$/g, "$");
+        for (const m of timeline.matchAll(/<S\b[^>]*\br="(\d+)"/gi)) lastN += parseInt(m[1], 10);
+        const probeN = Math.max(startN, lastN - 1);
+        const fill = (u) => u.replace(/\$RepresentationID\$/g, rep).replace(/\$Number[^$]*\$/g, String(probeN)).replace(/\$Bandwidth\$/g, bw).replace(/\$\$/g, "$");
         // Init+media in parallel: same subrequest count, half
         // the segment latency (probe is on the resolve path).
         const [initBuf, mediaBuf] = await Promise.all([
@@ -2130,9 +2168,17 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       const resolved=await Promise.race([
         resolveSourceCached(s.kind,s.ref,s.iframe).catch(()=>null),
         new Promise((res)=>setTimeout(()=>res(null),4000))]);
-      const u=resolved&&String(resolved.url||'');
+      // pit resolves {kind:'pit',watchId,iframe} (browser mints
+      // the token): probing resolved.url only read every pit
+      // server dead on Azure. Probe the iframe shell (tier2).
+      const u=resolved&&String(resolved.url||resolved.iframe||'');
       if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { resolvedManifest = true; r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:1; }
       else if(u&&/^https?:\/\//i.test(u)) { embedShell = true; r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?2:3; }
+      // cdnlivetv playlist 453/provider-cap is a proven dead
+      // live verdict, not soft programme proof (30 Dec audit).
+      else if(s.kind==='cdnlivetv'&&
+        (await cdnlivetvPlayable(s.ref).catch(()=>true))===false)
+        r={v:'dead',ms:9999};
       // Programme-proven CDNLiveTV (S4U proof + CDN event row,
       // _programme names both teams): a mint failure here is
       // egress-dependent (Worker mint 502s, Azure mint answers,
@@ -2518,6 +2564,29 @@ function splitVs(title) {
   return { home, away };
 }
 
+// "X at Y" fixtures (30 Dec audit: ppv dropped 7, pit 12 such
+// rows). US convention X at Y = away X at home Y, so home=Y,
+// away=X; list/single merge already handles either orientation,
+// so a reversed twin from another leg still lands on one card.
+// Collector-scoped (ppv/pit only), NOT inside splitVs: session
+// titles elsewhere ("Race at Yas Marina", "Day 3 at Lords")
+// must never become fixtures. Session/venue words reject here too.
+function splitAtFixture(title) {
+  const clean = String(title || "")
+    .replace(/^(LIVE\s+|live\s+)/i, "")
+    .replace(/\s+Watch$/i, "")
+    .trim();
+  const m = clean.match(/^(.+?)\s+at\s+(.+)$/i);
+  if (!m) return null;
+  const away = m[1].trim().replace(/^[^:]{1,24}:\s*/, "");
+  const home = m[2].trim();
+  if (!home || !away || home.length > 60 || away.length > 60) return null;
+  if (/\b(race|qualifying|practice|grand prix|session|day \d|round \d|championship|tournament)\b/i.test(home + " " + away))
+    return null;
+  if (norm(home) === norm(away)) return null;
+  return { home, away };
+}
+
 // --- SSRF / body-cap / rate-limit helpers (6 Dec 2026 fix batch) ---
 // Duplicated per handler on purpose: a shared module under api/
 // would itself count as a Vercel function (12-function Hobby cap).
@@ -2753,7 +2822,7 @@ const LIVE_CAP_SEC = [
 ];
 function liveCapSec(sportHint) {
   const h = String(sportHint || "");
-  if (/cricket|tennis|golf|baseball|mlb/i.test(h)) return null; // long sports uncapped
+  if (/cricket|tennis|golf|baseball|mlb|4[- ]day|four[- ]day/i.test(h)) return null; // long sports uncapped
   for (const [re, cap] of LIVE_CAP_SEC) if (re.test(h)) return cap;
   return 3 * 3600; // unknown hint: padded slot length, never forever
 }
@@ -2770,7 +2839,8 @@ function statusFor(startTs, endsAt, sportHint) {
   const hint = String(sportHint || "");
   const slot = /tennis|golf/i.test(hint) ? 8 * 3600
     : /cricket|big bash|one[- ]day|\bodi\b|t20|twenty20/i.test(hint)
-      ? (/\btest\b|trans[- ]tasman|ashes/i.test(hint) ? 9 * 3600
+      ? (/4[- ]day|four[- ]day|multi[- ]day/i.test(hint) ? 5 * 24 * 3600
+        : /\btest\b|trans[- ]tasman|ashes/i.test(hint) ? 9 * 3600
         : /t20|big bash|twenty20/i.test(hint) ? 4 * 3600 : 6 * 3600)
     : /baseball|mlb/i.test(hint) ? 5 * 3600 : 3 * 3600;
   let end = typeof endsAt === "number" && endsAt > startTs ? endsAt : startTs + slot;
@@ -2817,6 +2887,10 @@ const PROVEN_KINDS = new Set([
   "huri",
   // fx1 live rows carry status/minute/score + a playing channel.
   "fx1",
+  // Offside event-row embeds assign the exact fixture (shared-ref
+  // channel slots excepted in hasProvenSource): an offside-only
+  // live match must read live, not upcoming.
+  "offside",
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -2832,7 +2906,8 @@ function isDirectPlayerEmbed(src) {
 function hasProvenSource(sources) {
   return (sources || []).some((s) => {
     if (!s) return false;
-    if (PROVEN_KINDS.has(s.kind)) return true;
+    if (PROVEN_KINDS.has(s.kind) && !(s.kind === "offside" && s._sharedRef) &&
+        !s._unconfirmed) return true;
     if (isDirectPlayerEmbed(s)) return true;
     const m = String(s.ref || "").match(/dembed\.st\/premiumtv\/daddy\.php\?id=(\d+)/);
     return !!m && KNOWN_GOOD_DEMBED_IDS.has(m[1]);
@@ -2845,7 +2920,16 @@ function finalStatus(status, startTs, sources, sportHint) {
   if (status !== "live") {
     // A past-kickoff "upcoming" row is a concluded fixture whose
     // channel has rolled on; never resurrect it as playable.
-    if (status === "upcoming" && typeof startTs === "number" && startTs && startTs <= now) return "finished";
+    // Narrow exception: unconfirmed footybite (proof 3) inside
+    // its live window stays upcoming so the merged card/manual
+    // server survives without listing LIVE (30 Dec audit).
+    if (status === "upcoming" && typeof startTs === "number" && startTs && startTs <= now) {
+      const fbUnconfirmed = (sources || []).some((x) => x && x.kind === "footybite" &&
+        (x._unconfirmed || x.proof === 3));
+      if (fbUnconfirmed && statusFor(startTs, null, sportHint) === "live")
+        return "upcoming";
+      return "finished";
+    }
     return status;
   }
   if (typeof startTs === "number" && startTs && !statusFor(startTs, null, sportHint)) {
@@ -3485,6 +3569,7 @@ async function resolveLivetv(ref) {
   // cap. A confirmed YouTube event returns the iframe immediately
   // (no retry) — the early returns below exit the function.
   let p2pHosts = null;
+  let livetvIfr = ""; // t=ifr direct embed, fallback if p2p dies
   if (eid) {
     const m = livetvP2pMemo.get(eid);
     if (m && Date.now() - m.ts < LIVETV_P2P_MEMO_TTL_MS) p2pHosts = m.hosts;
@@ -3506,6 +3591,16 @@ async function resolveLivetv(ref) {
           for (const h of ["emb.tvp20.xyz", "emb.tvp21.xyz", "emb.tvp22.xyz", "emb.tvp23.xyz"]) pushP2p(h, idM[1]);
         }
       };
+      // t=ifr direct embed captured from gowm/links (30 Dec
+      // audit: new dlstreams.pk/stream/stream-N.php + apl124
+      // shapes were unparsed -> resolve 502). Kept as fallback
+      // even when tvope links exist but their p2p chain dies.
+      const collectIfr = (html) => {
+        if (!html || livetvIfr) return;
+        const flat = String(html).replace(/\\\//g, "/");
+        const m = flat.match(/https:\/\/(?:dlstreams\.pk\/(?:cast|stream)\/stream-\d+\.php|dlstreams\.pk\/cast\/[A-Za-z0-9._-]+\.php|emb\.apl12[46]\.xyz\/[A-Za-z0-9._\/-]+)/);
+        if (m) livetvIfr = m[0];
+      };
       // The gowm fetch and the links-page race run CONCURRENTLY:
       // gowm hangs the full 3s from datacentre IPs, and the old
       // code waited for it before even starting the links page.
@@ -3522,6 +3617,7 @@ async function resolveLivetv(ref) {
           3000
         );
         if (links) {
+          collectIfr(links.text);
           const host = new URL(links.url).hostname;
           const tvopeLinks = [...links.text.matchAll(/webplayer2\.php\?t=tvope&(?:amp;)?c=(\d+)[^"'\s]*/g)].slice(0, 2);
           const wpHtmls = await Promise.all(
@@ -3561,16 +3657,17 @@ async function resolveLivetv(ref) {
           const typeM = webHtml.match(/t(?:=|%3D)(tvope|youtube)/);
           if (typeM && typeM[1] === "youtube") return { kind: "iframe", url: gowmUrl };
           collectP2p(webHtml);
-          // t=ifr era (30 Dec 2026 census): gowm now embeds
-          // dlstreams.pk/cast/stream-N.php (or emb.apl126.xyz)
-          // instead of tvope. The gowm wrapper stays banned
-          // (wrong-match/ad gates, 7 Dec), but the DIRECT embed
-          // through the ad-strip player proxy is a different
-          // surface: CSP blocks its ad hosts, window.open stubbed.
-          if (!p2pHosts.length) {
-            const ifrM = webHtml.match(/https:\/\/(?:dlstreams\.pk\/cast\/[A-Za-z0-9._-]+\.php|emb\.apl126\.xyz\/[A-Za-z0-9._\/-]+)/);
-            if (ifrM) return { kind: "iframe", url: adStrippedPlayerUrl(ifrM[0]) };
-          }
+          collectIfr(webHtml);
+          // t=ifr era (30 Dec 2026 census + audit): gowm embeds
+          // dlstreams.pk/cast/stream-N.php, the newer
+          // dlstreams.pk/stream/stream-N.php, or emb.apl124/
+          // apl126.xyz instead of tvope. The gowm wrapper stays
+          // banned (wrong-match/ad gates, 7 Dec), but the DIRECT
+          // embed through the ad-strip player proxy is a
+          // different surface: CSP blocks its ad hosts,
+          // window.open stubbed.
+          if (!p2pHosts.length && livetvIfr)
+            return { kind: "iframe", url: adStrippedPlayerUrl(livetvIfr) };
         }
       }
       if (p2pHosts.length && eid) livetvP2pMemo.set(eid, { ts: Date.now(), hosts: p2pHosts });
@@ -3604,6 +3701,10 @@ async function resolveLivetv(ref) {
     );
     if (stream && parsePublicUrl(stream, false)) return { kind: "hls", url: stream };
     if (attempt === 0 && Date.now() - t0 < 8000) { p2pHosts = null; continue; }
+    // tvope chain dead but a t=ifr direct embed was named:
+    // ad-stripped direct embed beats no server (gowm wrapper
+    // itself stays banned, see note above).
+    if (livetvIfr) return { kind: "iframe", url: adStrippedPlayerUrl(livetvIfr) };
     return null; // no gowm embed fallback (see note above)
   }
   return null;
@@ -3712,7 +3813,8 @@ async function cdnlivetvPlaylistState(url) {
     const r = await fetchWithTimeout(url, 2500, { maxBytes: 64 * 1024 });
     const text = await r.text().catch(() => "");
     if (r.ok && text.startsWith("#EXTM3U")) return "ok";
-    if (/provider-cap/i.test(text) || r.status === 404 || r.status === 410)
+    if (/provider-cap/i.test(text) || r.status === 404 || r.status === 410 ||
+        r.status === 453) // 453 = provider-cap answer (30 Dec audit)
       return "dead";
     return "unknown";
   } catch (e) {
@@ -4160,6 +4262,7 @@ async function resolveS4u(ref) {
   return null;
 }
 
+let tap4ApiFailUntil = 0; // CF-403 negative cache for tap4 /api/event
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
     case "tvapp":
@@ -4200,11 +4303,26 @@ async function resolveSource(kind, ref, iframeUrl) {
       const url = fx1PlayUrl(ref);
       return url ? { kind: "hls", url } : null;
     }
-    case "fx2":
+    case "fx2": {
       // Raw rigiy wrapper: ads inside + inner 403 referer-locked.
-      // Keep the server, play through the ad-strip proxy.
+      // Keep the server, play through the ad-strip proxy. When
+      // the wrapper names a known ad-shell inner, resolve to
+      // that inner ad-stripped directly: stream=1..4 rows that
+      // share one inner then resolve to the identical URL
+      // (duplicate-inner dedupe at resolve; servers all kept).
+      // Unknown inners keep the wrapper route untouched.
       if (!ref || isLandingEmbedUrl(ref)) return null;
+      try {
+        const html = await fetchText(String(ref), 3500, 262144);
+        const flat = html.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+        const inners = [...flat.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)]
+          .map((m) => { try { return new URL(m[1], String(ref)).href; } catch { return ""; } })
+          .filter((u) => u && parsePublicUrl(u, true) && !isLandingEmbedUrl(u));
+        const inner = inners.find((u) => isAdShellEmbed(u));
+        if (inner) return { kind: "iframe", url: adStrippedPlayerUrl(inner) };
+      } catch (e) {}
       return { kind: "iframe", url: adStrippedPlayerUrl(String(ref)) };
+    }
     case "ppv": {
       if (isLandingEmbedUrl(ref)) return null; // homepage, fail over
       // A ppv entry whose ref is the taifood partner player is
@@ -4265,15 +4383,21 @@ async function resolveSource(kind, ref, iframeUrl) {
     case "tap4": {
       // Tap4Sport event API (CF may 403 datacentre; then null and
       // FCFS fails over, server kept in list). Parse streamer/
-      // indianservers HLS or embed from JSON text.
+      // indianservers HLS or embed from JSON text. A CF 403 is
+      // egress-wide, not per-event: negative-cache the attempt
+      // for 5 min so every tap/probe does not re-pay it.
       try {
+        if (Date.now() < tap4ApiFailUntil) throw new Error("HTTP 403 (cached)");
         const data = await fetchJson("https://tap4sport.st/api/event?id=" + encodeURIComponent(String(ref||"")), 6000);
         const txt = JSON.stringify(data || {});
         const hls = /https:[^" ]+\.m3u8[^" ]*/.exec(txt.replace(/\\//g, "/"));
         if (hls) return { kind: "hls", url: hls[0] };
         const emb = /https:\/\/(?:streamer\.st|hls\.st)[^" ]*/.exec(txt.replace(/\\//g, "/"));
         if (emb) { const u = emb[0]; return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
-      } catch (e) {}
+      } catch (e) {
+        if (/\b403\b/.test(String((e && e.message) || e)))
+          tap4ApiFailUntil = Date.now() + 5 * 60 * 1000;
+      }
       // Server egress CF-403s; browser passes (Chrome-proven
       // picture, no ads/popunder). Match page plays in-site.
       if (/^[a-z0-9][a-z0-9-]{2,159}$/.test(String(ref || "")))
@@ -4331,6 +4455,10 @@ function resolveTtlMs(kind, val) {
   // pass or manifest ever enters this cache.
   if (["huri", "dami", "hls", "dash", "offside", "fx1", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
   if (kind === "reed") return (val.kind === "dash" || val.kind === "hls") ? 30000 : 15000; // Alpha direct vs negative-cached embed fallback
+  // falcon/tap4 iframe resolves are deterministic (match page /
+  // ad-stripped embed): 60s like other deterministic kinds.
+  // A minted HLS from either keeps the shorter window below.
+  if ((kind === "falcon" || kind === "tap4") && val.kind === "iframe") return 60000;
   if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   return 5000;
 }
@@ -4533,7 +4661,17 @@ function espnFindEvent(boards, home, away) {
 // Verify one dateless Footybite entry against ESPN.
 // Returns {status, startTs} to use, null to drop the entry, or
 // "keep" to leave it as-is (league unmapped, or ESPN unreachable).
+const fbVerifyCache = new Map(); // pair|league -> {at, v} (45s)
 async function verifyFootybite(home, away, rawTitle) {
+  const cacheKey = norm(home) + "|" + norm(away) + "|" + (fbLeagueOf(rawTitle) || "");
+  const hit = fbVerifyCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 45000) return hit.v;
+  const v = await verifyFootybiteFresh(home, away, rawTitle);
+  if (fbVerifyCache.size >= 500) fbVerifyCache.clear();
+  fbVerifyCache.set(cacheKey, { at: Date.now(), v });
+  return v;
+}
+async function verifyFootybiteFresh(home, away, rawTitle) {
   const league = fbLeagueOf(rawTitle);
   if (!league) return "keep";
   const slug = FB_LEAGUE_TO_ESPN[league];
@@ -4693,7 +4831,7 @@ async function verifyMergedLive(home, away, league, sport) {
   return "keep";
 }
 
-function fbEntry(home, away, startTs, status, id) {
+function fbEntry(home, away, startTs, status, id, unconfirmed) {
   return {
     home,
     away,
@@ -4701,14 +4839,27 @@ function fbEntry(home, away, startTs, status, id) {
     sport: "football",
     startTs,
     status,
-    src: { kind: "footybite", ref: String(id), quality: "720p" },
+    // _unconfirmed: dateless/score-prefixed row ESPN could not
+    // confirm live. Server kept (manual tap exists, merged
+    // upcoming card preserved) but proof demoted to 3 and it
+    // never lists LIVE on its own (30 Dec audit: 28 phantom
+    // LIVE cards, upstream stream 404 on 45/45 sampled).
+    src: { kind: "footybite", ref: String(id), quality: "720p",
+      ...(unconfirmed ? { _unconfirmed: true } : {}) },
   };
+}
+// Score-prefixed titles ("2-1 Inter vs Genoa", "LIVE Serie A
+// 1-0 Inter vs Genoa Watch"): strip the score so team names
+// pair-match/ESPN-verify, and flag the row unconfirmed.
+function fbScorePrefixed(title) {
+  return /(^|\s)\(?\d{1,2}\s*[-:]\s*\d{1,2}\)?(\s|$)/.test(String(title || ""));
 }
 
 async function collectFootybite(home, away, listMode) {
   const clean = (t) =>
     String(t || "")
       .replace(/^LIVE\s+/i, "")
+      .replace(/^\(?\d{1,2}\s*[-:]\s*\d{1,2}\)?\s+/, "")
       .replace(/\s+Watch$/i, "")
       // Titles carry the league first ("LIVE Serie A Inter vs
       // Genoa Watch") — strip it so home/away are team names.
@@ -4716,30 +4867,45 @@ async function collectFootybite(home, away, listMode) {
         /^(Serie A|La Liga|Premier League|Ligue 1|Bundesliga|Serie B|Primeira Liga|Eredivisie|Champions League|Europa League|FA Cup|Coppa Italia|Copa del Rey|Segunda Divisi.n|Liga MX|Brasileiro|Scottish Premiership|Super League|Pro League)\s+/i,
         ""
       )
+      .replace(/^\(?\d{1,2}\s*[-:]\s*\d{1,2}\)?\s+/, "")
       .trim();
+  // Team-level score digits ("Inter 2 vs 1 Genoa") only when
+  // the title carries a score at all; single digit only, so
+  // "Schalke 04" / "1860 Munich" keep their names.
+  const fbTeams = (title) => {
+    const teams = splitVs(clean(title));
+    if (!teams) return null;
+    if (fbScorePrefixed(title) || /\s\d\s+vs\.?\s+\d\s/i.test(String(title || ""))) {
+      teams.home = teams.home.replace(/\s+\d$/, "").trim();
+      teams.away = teams.away.replace(/^\d\s+/, "").replace(/\s+\(?\d{1,2}\s*[-:]\s*\d{1,2}\)?$/, "").trim();
+    }
+    return teams.home && teams.away ? teams : null;
+  };
   if (listMode) {
     const data = await fetchJson(FB_API + "/matches");
     const arr = Array.isArray(data) ? data : data.matches || [];
     const dated = [];
     const dateless = [];
     for (const m of arr) {
-      const teams = splitVs(clean(m.title || ""));
+      const teams = fbTeams(m.title || "");
       if (!teams) continue;
+      const scored = fbScorePrefixed(m.title || "");
       const startTs = typeof m.date === "number" ? Math.floor(m.date / 1000) : null;
       if (startTs) {
         // A dated entry is honoured by its kickoff window, but a
         // live one still needs the ESPN FT guard: the feed is a
         // rolling channel after full-time.
         const status = statusFor(startTs, null, "football");
-        if (status === "live") dateless.push({ ...teams, title: m.title || "", id: m.id, startTs });
+        if (status === "live") dateless.push({ ...teams, title: m.title || "", id: m.id, startTs, scored });
         else if (status) dated.push({ ...teams, startTs, status, id: m.id });
         continue;
       }
       // No kickoff time: the homepage goes stale (it kept
       // yesterday's finished matches labelled LIVE), so the entry
-      // is only trusted when ESPN confirms the fixture is live
-      // right now. Verified in parallel below.
-      dateless.push({ ...teams, title: m.title || "", id: m.id });
+      // is only trusted live when ESPN confirms the fixture is
+      // live right now. Verified in parallel below; unconfirmed
+      // rows list upcoming (proof 3), never LIVE.
+      dateless.push({ ...teams, title: m.title || "", id: m.id, scored });
     }
     const verified = await Promise.all(
       dateless.map((e) => verifyFootybite(e.home, e.away, e.title))
@@ -4748,8 +4914,16 @@ async function collectFootybite(home, away, listMode) {
     verified.forEach((v, i) => {
       if (v === null) return; // finished / not a real near-term fixture
       const e = dateless[i];
-      if (v === "keep") out.push(fbEntry(e.home, e.away, e.startTs || null, "live", e.id));
-      else out.push(fbEntry(e.home, e.away, v.startTs || e.startTs || null, v.status, e.id));
+      if (v === "keep") {
+        // ESPN could not confirm: dateless or score-prefixed
+        // rows must not list LIVE (phantom cards, dead stream).
+        // Keep the server as upcoming/proof-3 so a merged card
+        // and manual tap survive; a dated unscored row keeps
+        // its kickoff-window live status as before.
+        const unconfirmed = !e.startTs || e.scored;
+        out.push(fbEntry(e.home, e.away, e.startTs || null,
+          unconfirmed ? "upcoming" : "live", e.id, unconfirmed));
+      } else out.push(fbEntry(e.home, e.away, v.startTs || e.startTs || null, v.status, e.id));
     });
     return out;
   }
@@ -4763,7 +4937,7 @@ async function collectFootybite(home, away, listMode) {
     const list = await fetchJson(FB_API + "/matches").catch(() => null);
     const arr = Array.isArray(list) ? list : (list && list.matches) || [];
     data = arr.find((m) => {
-      const t = splitVs(clean(m.title || ""));
+      const t = fbTeams(m.title || "");
       return t && ((namesMatch(t.home, home) && namesMatch(t.away, away)) ||
         (namesMatch(t.home, away) && namesMatch(t.away, home)));
     }) || null;
@@ -4772,19 +4946,22 @@ async function collectFootybite(home, away, listMode) {
   if (data.title && !titleMatches(clean(data.title), home, away) &&
       !titleMatches(clean(data.title), away, home)) return [];
   const startTs = typeof data.date === "number" ? Math.floor(data.date / 1000) : null;
+  const scored = fbScorePrefixed(data.title || "");
   if (startTs) {
     const status = statusFor(startTs, null, "football");
     if (!status) return [];
     if (status !== "live") return [fbEntry(home, away, startTs, status, data.id)];
     const v = await verifyFootybite(home, away, data.title || "");
     if (v === null) return [];
-    if (v === "keep") return [fbEntry(home, away, startTs, "live", data.id)];
+    if (v === "keep")
+      return [fbEntry(home, away, startTs, scored ? "upcoming" : "live", data.id, scored)];
     return [fbEntry(home, away, v.startTs || startTs, v.status, data.id)];
   }
-  // Dateless single match: same ESPN guard as list mode.
+  // Dateless single match: same ESPN guard as list mode;
+  // unconfirmed keeps the manual server, status upcoming.
   const v = await verifyFootybite(home, away, data.title || "");
   if (v === null) return [];
-  if (v === "keep") return [fbEntry(home, away, null, "live", data.id)];
+  if (v === "keep") return [fbEntry(home, away, null, "upcoming", data.id, true)];
   return [fbEntry(home, away, v.startTs, v.status, data.id)];
 }
 
@@ -4824,7 +5001,8 @@ async function collectPpv() {
     for (const s of g.streams || []) {
       if (!s || s.always_live || !s.iframe) continue;
       if (isLandingEmbedUrl(s.iframe)) continue; // homepage, not a player
-      const teams = splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs "));
+      const teams = splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs ")) ||
+        splitAtFixture(String(s.name || ""));
       if (!teams) continue;
       const startsAt = typeof s.starts_at === "number" && s.starts_at > 0 ? s.starts_at : null;
       const endsAt = typeof s.ends_at === "number" && s.ends_at > 0 ? s.ends_at : null;
@@ -4953,6 +5131,7 @@ async function collectFalcon() {
     .replace(/\\u0026/gi, "&").replace(/&quot;/g, '"');
   const rows = [];
   const seenRow = new Set();
+  const falconOrient = new Map();
   const hrefById = new Map([...un.matchAll(/href="(\/live\/[^"]+\/([0-9a-f]{24}))"/g)]
     .map((m) => [m[2], m[1]]));
   const field = (win, name) => {
@@ -4997,13 +5176,32 @@ async function collectFalcon() {
     const league = (catMatches.length
       ? catMatches[catMatches.length - 1][1].trim() : "") ||
       field(win, "league");
-    const rawStart = field(dm[1], "text1") || field(win, "startTime") ||
+    // Prefer fields near this row's details block: the window
+    // overlaps neighbours, and a previous row's start field
+    // bleeding in would misdate this fixture.
+    const near = win.slice(Math.max(0, dmAt - 600));
+    const rawStart = field(near, "matchStartTime") ||
+      field(near, "match_start_time") || field(dm[1], "text1") ||
+      field(near, "startTime") || field(near, "start_time") ||
+      field(win, "matchStartTime") || field(win, "startTime") ||
       field(win, "kickoff") || field(win, "date");
     let startTs = null;
-    const parsed = rawStart ? Date.parse(rawStart) : NaN;
-    if (Number.isFinite(parsed)) startTs = Math.floor(parsed / 1000);
-    else if (/^\d{10,13}$/.test(rawStart))
+    if (/^\d{10,13}$/.test(rawStart))
       startTs = Math.floor(Number(rawStart) / (rawStart.length > 10 ? 1000 : 1));
+    else {
+      const parsed = rawStart ? Date.parse(rawStart) : NaN;
+      if (Number.isFinite(parsed)) startTs = Math.floor(parsed / 1000);
+      else {
+        // Bare "HH:MM" clock (text1 shape): today UTC, rolled
+        // to tomorrow when long past (livetv pattern).
+        const hm = String(rawStart || "").match(/^(\d{1,2}):(\d{2})$/);
+        if (hm) {
+          startTs = parseUtcTimeToday(hm[1] + ":" + hm[2]);
+          if (startTs && startTs < Date.now() / 1000 - 3 * 3600)
+            startTs += 24 * 3600;
+        }
+      }
+    }
     const statusRaw = field(un.slice(at, at + 2400), "status").toLowerCase();
     let status = statusRaw === "live" ? "live" : null;
     if (startTs) {
@@ -5011,15 +5209,26 @@ async function collectFalcon() {
       if (!byClock) continue; // finished / >24h out: same window as ppv/reed
       status = status === "live" && byClock === "live" ? "live" : byClock;
     } else if (!status) status = "upcoming";
+    // Reversed duplicate rows (30 Dec audit): the same fixture
+    // listed home/away-flipped, often dateless, split into two
+    // cards. Normalise orientation to the first-seen order for
+    // an unordered pair at the same start bucket; distinct refs
+    // (servers) are all kept, only the flip is removed.
+    const pairKey = [norm(home), norm(away)].sort().join("|") + "|" +
+      (startTs ? Math.floor(startTs / 3600) : "dateless");
+    const orient = falconOrient.get(pairKey);
+    let fHome = home, fAway = away;
+    if (!orient) falconOrient.set(pairKey, { home, away });
+    else if (norm(orient.home) !== norm(home)) { fHome = orient.home; fAway = orient.away; }
     for (const ref of [...new Set(srcs)].slice(0, 3)) {
-      const k = norm(home) + "|" + norm(away) + "|" + ref;
+      const k = [norm(home), norm(away)].sort().join("|") + "|" + ref;
       if (seenRow.has(k)) continue;
       seenRow.add(k);
       // rigiy.st/event refs arrive inside falcon iframeStreams but
       // are the fx2 shape; labelling them falcon made resolve 400
       // (validator rejects rigiy) — 30 Dec census, 3/66 refs.
       const kind = /^https:\/\/rigiy\.st\/event\//.test(ref) ? "fx2" : "falcon";
-      rows.push({ home, away, league, sport: league, startTs, status,
+      rows.push({ home: fHome, away: fAway, league, sport: league, startTs, status,
         src: { kind, ref, quality: "HD" } });
       if (rows.length >= 300) break;
     }
@@ -5153,10 +5362,13 @@ async function collectPitsport() {
   const out = [];
   for (const p of programs) {
     const title = String(p.titleText || "");
-    // Only real "X vs Y" fixtures — session titles like
+    // Only real fixtures — session titles like
     // "Ricardo Tormo — Race" are not matches and are skipped.
-    const teams = splitVs(title);
+    // "X at Y" is a fixture (away at home), parsed here only.
+    const teams = splitVs(title) || splitAtFixture(title);
     if (!teams || !p.programId) continue;
+    if (/^(race|qualifying|practice|session|feature race|sprint)$/i.test(teams.away.trim()) ||
+        /^(race|qualifying|practice|session)$/i.test(teams.home.trim())) continue;
     const q =
       String(p.subtitle || "").toUpperCase().startsWith("UHD") ? "UHD" : "HD";
     const startTs = typeof p.sessionStart === "number" ? p.sessionStart : null;
@@ -5584,15 +5796,34 @@ async function s4uProof() {
     return rows;
   } catch { return s4uProofMemo.rows; }
 }
+// Alias key for channel names (30 Dec audit): mapped
+// "Sky Sports Football HD UK" vs online "Sky Sports Football
+// FHD", "beIN Sports 1 SD" vs "beIN Sports 1 VIP FHD" — the
+// exact online filter dropped every such channel. Strip only
+// quality/VIP/country tokens; channel NUMBERS are identity and
+// are never stripped or fuzzed (beIN 1 != beIN 2 != beIN).
+function cdnAliasKey(name) {
+  const drop = new Set(["hd", "fhd", "sd", "uhd", "4k", "vip",
+    "uk", "us", "usa", "au", "aus", "ca", "can", "de", "fr", "es",
+    "it", "in", "pk", "ae", "za", "nz", "ie", "pt", "nl", "br"]);
+  return String(name || "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ").split(/\s+/)
+    .filter((w) => w && !drop.has(w)).join("");
+}
 function cdnChannelForLabel(label, channelNames) {
-  const strip = (x) => norm(x).replace(/(fhd|hd)?(uk|us|au)?$/, "");
-  const want = strip(label);
+  const exact = norm(label);
+  if (!exact) return "";
+  for (const name of channelNames)
+    if (norm(name) === exact) return name;
+  const want = cdnAliasKey(label);
   if (!want) return "";
+  const q = (n) => /\bfhd\b/i.test(n) ? 3 : /\bhd\b/i.test(n) ? 2 : /\bsd\b/i.test(n) ? 1 : 0;
+  let best = "";
   for (const name of channelNames) {
-    const got = strip(name);
-    if (got === want) return name;
+    if (cdnAliasKey(name) !== want) continue;
+    if (!best || q(name) > q(best)) best = name;
   }
-  return "";
+  return best;
 }
 
 async function collectCdnlivetv() {
@@ -5645,8 +5876,26 @@ async function collectCdnlivetv() {
               .map((channel_name) => ({ channel_name, channel_code: "" }));
           }
         }
-        if (onlineSet.size) channels = channels.filter((ch) =>
-          onlineSet.has(norm(String((ch && ch.channel_name) || ""))));
+        if (onlineSet.size) {
+          // Alias-normalise against the online list instead of
+          // exact-filtering: a mapped HD UK / SD name resolves
+          // to its online FHD / VIP twin (same channel number),
+          // and the mint uses the ONLINE name. No alias twin =
+          // genuinely offline, dropped as before.
+          const seenCh = new Set();
+          channels = channels.map((ch) => {
+            const cname = String((ch && ch.channel_name) || "").trim();
+            if (!cname) return null;
+            if (onlineSet.has(norm(cname))) return ch;
+            const twin = cdnChannelForLabel(cname, channelNames);
+            return twin ? { channel_name: twin, channel_code: "" } : null;
+          }).filter((ch) => {
+            if (!ch) return false;
+            const k = norm(ch.channel_name);
+            if (seenCh.has(k)) return false;
+            seenCh.add(k); return true;
+          });
+        }
         if (!channels.length) continue;
         const sp = String(ev.start || "").split(" ");
         const ep = String(ev.end || "").split(" ");
@@ -6525,23 +6774,32 @@ async function collectFlixivo1() {
     const away = String(ev.away || "").trim();
     if (!home || !away || norm(home) === norm(away)) continue;
     if (ev.finished) continue;
-    const startTs = typeof ev.kickoff === "number" ? ev.kickoff : null;
+    let startTs = typeof ev.kickoff === "number" ? ev.kickoff : null;
     const sport = String(ev.sport || "").trim();
     const league = String(ev.league || "").trim();
-    // Upstream live flag + status text (2H/P2/BT/LIVE) is the
-    // started proof; statusFor still caps the live window so a
-    // stale row cannot list live forever.
-    let status = ev.live ? "live" : null;
-    if (status && startTs && !statusFor(startTs, null, sport + " " + league))
-      status = null;
-    if (!status && startTs) status = statusFor(startTs, null, sport + " " + league);
-    if (!status) continue;
     const chans = (Array.isArray(ev.channels) ? ev.channels : [])
       .filter((c) => c && c.id && !c.dead)
       .sort((a, b) =>
         (Number(!!b.playing) - Number(!!a.playing)) ||
         ((b.watching || 0) - (a.watching || 0)))
       .slice(0, 6);
+    // Upstream live flag + status text (2H/P2/BT/LIVE) is the
+    // started proof; statusFor still caps the live window so a
+    // stale row cannot list live forever. Exception (30 Dec
+    // audit, Knights v Titans 4-Day): multi-day cricket live +
+    // a channel actually playing + finished=false outlives the
+    // 6h slot — trust upstream and report a nominal recent
+    // start (same pattern as sportivo multi-day) so finalStatus
+    // /merge windows do not call it finished. A live flag with
+    // NO playing channel still obeys the slot cap.
+    let status = ev.live ? "live" : null;
+    if (status && startTs && !statusFor(startTs, null, sport + " " + league)) {
+      if (chans.some((c) => c.playing) && startTs < Date.now() / 1000)
+        startTs = Math.floor(Date.now() / 1000) - 1800;
+      else status = null;
+    }
+    if (!status && startTs) status = statusFor(startTs, null, sport + " " + league);
+    if (!status) continue;
     for (const c of chans) {
       out.push({
         home, away, league, sport, startTs, status,
@@ -6694,6 +6952,7 @@ function dedupeSources(list) {
         if ((kept[f] == null || kept[f] === "") && s[f] != null && s[f] !== "")
           kept[f] = s[f];
       if (s._playing) kept._playing = true;
+      if (kept._unconfirmed && !s._unconfirmed) delete kept._unconfirmed;
       if (s._sharedRef) kept._sharedRef = true;
       if (s._conflict) kept._conflict = true;
       if (s._keepChannel) kept._keepChannel = true;
@@ -6754,8 +7013,12 @@ function stampIdentitySources(sources) {
   // proof-less as kind-rank, jumping ahead of proof-2 embeds).
   return sources.slice(0, 6).map((x) => ({
     ...x,
-    proof: ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind) ? 1 : 3,
-    native: ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind),
+    // fx1 upcoming: native HLS shape, proof 3 (playing flag is
+    // the live proof; pre-kickoff nothing is proven yet).
+    // Unconfirmed footybite likewise demoted from proof 1.
+    proof: x._unconfirmed ? 3
+      : ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind) ? 1 : 3,
+    native: ["tvapp", "footybite", "hls", "dash", "bintv", "fx1"].includes(x.kind),
   }));
 }
 function candidateSources(ordered, deadHosts) {
@@ -7049,7 +7312,7 @@ function sportFamily(sport, league) {
     t = String(league || "").toLowerCase();
   if (!t) return "";
   if (/basket|euroleague|\bnba\b|\bwnba\b/.test(t)) return "basketball";
-  if (/american[- ]football|\bnfl\b|ncaa[^a-z]*football|college football|\bcfb\b|division 1 football/.test(t)) return "american-football";
+  if (/american[- ]football|\bnfl\b|\bncaaf\b|ncaa[^a-z]*football|college football|\bcfb\b|division 1 football/.test(t)) return "american-football";
   if (/basket/.test(t)) return "basketball";
   if (/soccer|football|futsal/.test(t)) return "football";
   if (/ice[- ]hockey|\bhockey\b|\bnhl\b/.test(t)) return "hockey";
@@ -7072,6 +7335,14 @@ function sportFamily(sport, league) {
   if (/cycling/.test(t)) return "cycling";
   if (/wrestling|\bwwe\b/.test(t)) return "wrestling";
   return "";
+}
+// One display label for the same sport (30 Dec audit: NCAAF vs
+// american-football split duplicate cards in peer merge).
+function normalizeSportLabel(sport, league) {
+  const t = String(sport || "");
+  if (/^\s*(ncaaf|ncaa football|college football|american football)\s*$/i.test(t))
+    return "american-football";
+  return t;
 }
 function sportsConflict(aSport, aLeague, bSport, bLeague) {
   const a = sportFamily(aSport, aLeague), b = sportFamily(bSport, bLeague);
@@ -7137,9 +7408,15 @@ function sessionEventKey(home, away, league, sport) {
     /wrestling|wwe/.test(text) ? "wrestling" : /golf/.test(text) ? "golf" : "";
   const awayN = norm(away || "");
   const placeholder = !awayN || ["live","darts","snooker","golf","wrestling","other","others"].includes(awayN) || awayN === norm(home || "");
-  if (!fam && !placeholder) return "";
   if (!fam) return "";
-  const core = norm(home || "").split(" ").filter(w => w && !/^(20\d\d|day|session|evening|morning|afternoon|round|live|the|championship|world|pdc|paddy|power)$/.test(w) && !/^\d+$/.test(w)).sort().join(" ");
+  // Safe session dedupe only: a real fixture in a darts league
+  // ("Littler vs Humphries", league PDC World Darts) is not a
+  // session card and must never merge by home name alone.
+  const sessionLike = placeholder ||
+    /championship|world|pdc|session|day \d|darts|snooker|golf|wrestling/i.test(String(home || ""));
+  if (!sessionLike) return "";
+  const core = String(home || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ")
+    .split(/\s+/).filter(w => w && !/^(20\d\d|day|session|evening|morning|afternoon|round|live|the|championship|world|pdc|paddy|power|darts|snooker|golf|wrestling)$/.test(w) && !/^\d+$/.test(w)).sort().join(" ");
   return fam + "|" + (core || fam);
 }
 function motorsportCompatible(a, b) {
@@ -7517,11 +7794,17 @@ function dedupeMatchList(input) {
   const out = [];
   for (const m of input || []) {
     if (!m || !m.home || !m.away) continue;
+    const mSk = sessionEventKey(m.home, m.away, m.league, m.sport);
     const hit = out.find((x) =>
-      (!x.startTs || !m.startTs || Math.abs(x.startTs - m.startTs) < 6 * 3600) &&
+      ((!x.startTs || !m.startTs || Math.abs(x.startTs - m.startTs) < 6 * 3600) &&
       !sportsConflict(x.sport, x.league, m.sport, m.league) &&
       ((namesMatch(x.home, m.home) && namesMatch(x.away, m.away)) ||
-       (namesMatch(x.home, m.away) && namesMatch(x.away, m.home))));
+       (namesMatch(x.home, m.away) && namesMatch(x.away, m.home)))) ||
+      // Session dedupe (darts day cards): same session key +
+      // live/near window merges, same rule as list merge.
+      (mSk && mSk === sessionEventKey(x.home, x.away, x.league, x.sport) &&
+       (x.status === "live" || m.status === "live" || !x.startTs || !m.startTs ||
+        Math.abs(x.startTs - m.startTs) < 18 * 3600)));
     if (!hit) { out.push({ ...m, sources: dedupeSources(m.sources || []) }); continue; }
     hit.sources = dedupeSources([...hit.sources, ...(m.sources || [])]);
     if (m.status === "live") hit.status = "live";
@@ -7562,7 +7845,8 @@ async function mergePeerList(local, peer) {
   const matches = (Array.isArray(local.matches) ? local.matches : [])
     .map((m) => ({ ...m, sources: [...(m.sources || [])] }));
   const pairKey = (m) => sessionEventKey(m.home, m.away, m.league, m.sport) ||
-    [norm(expandAliases(m.home)), norm(expandAliases(m.away))].sort().join("|") + "|" + norm(m.sport || "");
+    [norm(expandAliases(m.home)), norm(expandAliases(m.away))].sort().join("|") + "|" +
+      (sportFamily(m.sport, m.league) || norm(normalizeSportLabel(m.sport || "", m.league)));
   // Index local matches by pair key once: the old find()
   // recomputed pairKey (norm + alias expansion) for every
   // peer x local comparison.
@@ -8136,7 +8420,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           home: cleanName(e.home),
           away: cleanName(e.away),
           league: decodeEntities(e.league || ""),
-          sport: decodeEntities(e.sport || ""),
+          sport: normalizeSportLabel(decodeEntities(e.sport || ""), e.league),
           startTs: e.startTs || null,
           status: e.status || "live",
           sources: [],
@@ -8154,7 +8438,8 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         m.away = cleanName(e.away);
       }
       if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
-      if ((!m.sport || /^(other|others)$/i.test(m.sport)) && e.sport && !/^(other|others)$/i.test(e.sport)) m.sport = decodeEntities(e.sport);
+      if ((!m.sport || /^(other|others)$/i.test(m.sport)) && e.sport && !/^(other|others)$/i.test(e.sport)) m.sport = normalizeSportLabel(decodeEntities(e.sport), e.league);
+      else if (m.sport) m.sport = normalizeSportLabel(m.sport, m.league);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
@@ -8292,7 +8577,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
       : null);
     const singleLeague = decodeEntities((hits.find((e) => e.league) || {}).league || "");
-    const singleSport = decodeEntities((hits.find((e) => e.sport) || {}).sport || "");
+    const singleSport = normalizeSportLabel(decodeEntities((hits.find((e) => e.sport) || {}).sport || ""), singleLeague);
     const singleStatus = await resolveMatchStatus(
       hits.some((e) => e.status === "live") ? "live"
         : hits.some((e) => e.status === "upcoming") ? "upcoming" : "",
