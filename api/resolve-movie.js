@@ -3875,6 +3875,27 @@ export default async function handler(req, res) {
   // Server 8 manifest cache (30 Dec 2026): holly worker regenerates
   // manifest every fetch (22s, then 502). Cache 4 min here; frontend
   // fetches ?hollymanifest= instead of worker ?hls= directly.
+  if (q.hollyseg) {
+    try {
+      const target = String(q.hollyseg);
+      if (!/^https:\/\/holly-resolver\.[a-z0-9.-]+\.workers\.dev\/s\//.test(target))
+        return res.status(400).send("bad seg");
+      for (let i = 0; i < 3; i++) {
+        const r = await fetchWithTimeout(target,
+          { "User-Agent": UA, ...(req.headers && req.headers.range ? { Range: req.headers.range } : {}) },
+          30000, null, 64 * 1024 * 1024);
+        if (r.ok || r.status === 206) {
+          const buf = Buffer.from(await r.arrayBuffer());
+          res.setHeader("Content-Type", r.headers.get("content-type") || "video/mp2t");
+          if (r.headers.get("content-range")) res.setHeader("Content-Range", r.headers.get("content-range"));
+          return res.status(r.status).send(buf);
+        }
+        await new Promise((res2) => setTimeout(res2, 800));
+      }
+      return res.status(502).send("seg failed");
+    } catch { return res.status(502).send("seg failed"); }
+  }
+
   if (q.hollymanifest) {
     try {
       const title = String(q.hollymanifest).slice(0, 120);
@@ -3904,6 +3925,14 @@ export default async function handler(req, res) {
           if (!sr.ok && sr.status !== 206) return res.status(502).send("no manifest");
         } catch { return res.status(502).send("no manifest"); }
       }
+      // Route segments through this minter: browser->worker segment
+      // fetches 403/503, VM egress passes. ?hollyseg= proxies+retries.
+      text = text.split("\n").map((l) => {
+        const t = l.trim();
+        return /^https:\/\/holly-resolver\./.test(t)
+          ? "https://minter.balenshah.tech/api/resolve-movie?hollyseg=" + encodeURIComponent(t)
+          : l;
+      }).join("\n");
       cache.set(key, { at: Date.now(), text });
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       return res.status(200).send(text);
