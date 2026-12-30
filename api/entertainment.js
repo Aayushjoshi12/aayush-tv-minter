@@ -1830,6 +1830,26 @@ module.exports = async (req, res) => {
     return json(res, 502, { error: "Could not load latest episodes" });
   }
 
+  // --- Wider catalog: ?catalog=1 (30 Dec 2026) ---
+  // Union of show categories across every WP serial host (107 current
+  // shows vs stale static catalog). Frontend merges into All Shows.
+  if (req.query.catalog) {
+    const hosts = ["https://desiserialtv.co","https://yodesiserial.co",
+      "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+    const shows = new Map();
+    await Promise.all(hosts.map(async (host) => {
+      try {
+        const cats = await fetchJson(host + "/wp-json/wp/v2/categories?per_page=100&_fields=name,slug,count", {}, 6000);
+        for (const c of (Array.isArray(cats) ? cats : [])) {
+          if (c && c.slug && c.count > 0 && !shows.has(c.slug))
+            shows.set(c.slug, { slug: c.slug, name: c.name, count: c.count });
+        }
+      } catch (_) {}
+    }));
+    return json(res, 200, { shows: [...shows.values()].sort((a,b)=>a.name.localeCompare(b.name)) },
+      { "Cache-Control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" });
+  }
+
   // --- Show episodes: ?show=<category slug>&page=<n> ---
   // e.g. ?show=star-plus/anupama  or  ?show=bigg-boss-19  (page 1 default)
   // Automatic (26 Nov 2026): the site's own API (ajax_posts.php) is tried
