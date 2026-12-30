@@ -92,17 +92,37 @@ test("vidsrc proxied player: correct Referer chain, ad script stripped, gate via
   } finally { globalThis.fetch = realFetch; }
 });
 
-test("unwrap failure falls back to UNSANDBOXED shielded outer, never sandboxed dead frame", async () => {
+test("unwrap failure falls back to vfwrap player (picture+CC, no popunder), never dead frame", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: false, json: async () => null, text: async () => "" });
   try {
     const res = await wrap({ vswrap: "https://vidsrc.me/embed/tv/1399/1/2" });
     assertNoSandboxNoPopup(res);
-    assert.match(res.body, /src="https:\/\/vidsrc\.me\/embed\/tv\/1399\/1\/2"/);
-    assert.match(res.body, /id="s"/, "click shield present");
-    assert.match(res.body, /addEventListener\('blur',rearm\)/, "shield re-arms after popunder blur");
-    assert.match(res.body, /visibilitychange/, "shield re-arms on visibility loss");
-    assert.ok(!/rearmed|n>=3/.test(res.body), "re-arm is unlimited, shield never expires");
+    assert.match(res.body, /vfwrap=https%3A%2F%2Fplayer\.vidfast\.vc%2Ftv%2F1399%2F1%2F2/, "fallback keyed by same tmdb/season/episode");
+    assert.ok(!/turnstile|Verification failed/i.test(res.body), "no Turnstile gate in fallback");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("turnstile:true proxied player -> immediate vfwrap fallback, gate never served", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("vs_src.php")) return { ok: true, json: async () => ({ src: "https://inner.example/embed/tv/279393/1/1?vs=tok" }) };
+    if (u.includes("/embed/tv/279393")) return { ok: true, text: async () =>
+      `<html><body><script>window.CFG={"playerUrl":"/embed/player/tv/279393?vs=tok2"};</script></body></html>` };
+    if (u.includes("/embed/player/")) return { ok: true, text: async () =>
+      `<html><head></head><body><video id="video"></video><button id="ccBtn"></button>` +
+      `<div id="tsGate"><div id="tsWidget"></div></div>` +
+      `<script>window.CONFIG={"turnstile":true,"turnstileSiteKey":"k","turnstileVerify":"/embed/verify.php"};</script></body></html>` };
+    return { ok: false, text: async () => "", json: async () => null };
+  };
+  try {
+    const res = await wrap({ vswrap: "https://vidsrc.me/embed/tv/279393/1/1?autoplay=1" });
+    assertNoSandboxNoPopup(res);
+    assert.match(res.body, /vfwrap=https%3A%2F%2Fplayer\.vidfast\.vc%2Ftv%2F279393%2F1%2F1/);
+    assert.ok(!/tsGate|turnstile/i.test(res.body), "gated player not served from minter origin");
+    const fb = await wrap({ vswrap: "https://vidsrc.me/embed/movie/155?autoplay=1", vsfb: "1" });
+    assert.match(fb.body, /vfwrap=https%3A%2F%2Fplayer\.vidfast\.vc%2Fmovie%2F155/, "vsfb also lands on fallback player");
   } finally { globalThis.fetch = realFetch; }
 });
 

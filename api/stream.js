@@ -351,8 +351,9 @@ export default async function handler(req, res) {
     + "window.addEventListener('load',function(){post('loaded')});"
     + "var iv=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){post('alive');clearInterval(iv);}},1000);"
     + (fbUrl ? "var fb=" + JSON.stringify(fbUrl) + ";var n=0;var chk=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){clearInterval(chk);return;}"
-      + "var t=document.body?(document.body.innerText||''):'';"
-      + "if(/verification failed|invalid sitekey|110200|session expired/i.test(t)){clearInterval(chk);try{var c=+(sessionStorage.getItem('vsfb')||0);if(c>=2)return;sessionStorage.setItem('vsfb',String(c+1));}catch(e){}location.replace(fb);}"
+      + "var t=document.body?(document.body.textContent||''):'';"
+      + "var g=document.getElementById('tsGate');var gateUp=g&&g.offsetParent!==null;"
+      + "if(/verification failed|please reload|invalid sitekey|110200|session expired/i.test(t)||(gateUp&&n>=12)){clearInterval(chk);location.replace(fb);}"
       + "if(++n>40)clearInterval(chk);},1000);" : "")
     + "})();</" + "script>";
   const vsStripAds = (html) => html
@@ -385,6 +386,26 @@ export default async function handler(req, res) {
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "</" + "script></body></html>";
+    return vsServe(html);
+  };
+  // v7 (30 Dec Turnstile): the proxied vidsrc player's
+  // invisible Turnstile sitekey is bound to the inner host;
+  // served from this minter origin it always answers
+  // "Verification failed. Please reload." (proven in Chrome,
+  // Harry Potter S01E01 + Sorcerer's Stone), and the shim
+  // text check + sessionStorage cap left it stuck there.
+  // When the player CONFIG says turnstile:true the proxied
+  // path can never verify, so Server 8 falls back at once to
+  // the vfwrap player (autoPlay + sub=en CC forced on, shield
+  // absorbs every click = no popunder, unsandboxed) keyed by
+  // the same TMDB id/season/episode. Server kept, picture+CC.
+  const vsFallbackPlayer = (m) => {
+    const path = m[1] === "tv" ? "/tv/" + m[2] + "/" + (m[3] || 1) + "/" + (m[4] || 1) : "/movie/" + m[2];
+    const src = "/api/stream?vfwrap=" + encodeURIComponent("https://player.vidfast.vc" + path);
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe id=\"p\" src=\"" + vsEsc(src) + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
+      + "<script>var p=document.getElementById('p');p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
+      + "window.addEventListener('message',function(e){var d=e.data&&e.data.data;if(d&&(d.event==='playing'||d.event==='timeupdate')){try{parent.postMessage({vswrap:'alive'},'*')}catch(x){}}});</" + "script></body></html>";
     return vsServe(html);
   };
   // Abyss service worker, served from this origin (SW must be
@@ -433,7 +454,13 @@ export default async function handler(req, res) {
       }
     } catch {}
     if (!target) return res.status(400).json({ error: "bad vswrap param" });
-    if (req.query.vsfb) return vsShieldedOuter(target);
+    if (req.query.vsfb) {
+      if (kind === "vidsrc" && !req.query.vsexact) {
+        const fm = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
+        if (fm) return vsFallbackPlayer(fm);
+      }
+      return vsShieldedOuter(target);
+    }
     const fetchT = async (url, opts, ms) => {
       const ctl = new AbortController();
       const to = setTimeout(() => ctl.abort(), ms || 6000);
@@ -486,6 +513,7 @@ export default async function handler(req, res) {
         const pr = await fetchT(playerUrl.href, { headers: { "User-Agent": VS_UA, Referer: iu.origin + "/" } }, 4000);
         const player = pr.ok ? await pr.text() : "";
         if (!/id="video"|ccBtn/.test(player) || /session expired/i.test(player)) return null;
+        if (/"turnstile"\s*:\s*true/.test(player)) return { gate: true };
         return { host: iu.hostname, origin: iu.origin, html: player };
       };
       const wave = (base) => new Promise((resolve) => {
@@ -500,16 +528,15 @@ export default async function handler(req, res) {
       // cannot inspect cross-origin CC clicks, so exhaust the
       // proxied (fully shielded) path first.
       const got = (await wave(0)) || (await wave(3));
-      if (!got) return vsShieldedOuter(target);
+      if (!got || got.gate) return req.query.vsexact ? vsShieldedOuter(target) : vsFallbackPlayer(m);
       const proxyBase = "/api/stream?vsproxy=" + encodeURIComponent(got.host) + "&path=";
       let html = vsStripAds(got.html)
         // relative gate/captcha/beacon endpoints -> this origin
         .replace(/"(\/(?:embed|vs_captcha)\/[^"]*\.php[^"]*)"/g, (mm, p) => '"' + proxyBase + encodeURIComponent(p) + '"');
       // Gate error: first retry a fresh proxied mint (fully
       // shielded), only then the shielded outer.
-      const fbUrl = req.query.vsretry
-        ? "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsfb=1"
-        : "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsretry=1";
+      const fbUrl = "/api/stream?vswrap=" + encodeURIComponent(target) +
+        (req.query.vsretry ? "&vsfb=1" : "&vsretry=1") + (req.query.vsexact ? "&vsexact=1" : "");
       // fetch/XHR/sendBeacon shim: any other relative call the
       // player bundles make to the inner host goes via vsproxy
       // (CORS + ticket IP), everything else untouched.
