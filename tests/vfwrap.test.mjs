@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import handler from "../api/stream.js";
 
-// Server 5 vfwrap (30 Dec): popunder + paused play. Player
-// refuses sandboxed iframes (stays paused), so the wrapper must
-// NOT sandbox; it forces autoPlay=true on the player origin and
-// shields the first click, auto-removing on PLAYER_EVENT playing
-// so controls reach the player directly.
+// Server 5 vfwrap v2 (30 Dec): picture click popunder + paused.
+// Player refuses sandboxed iframes (stays paused), so the
+// wrapper must NOT sandbox; it forces autoPlay=true&sub=en on
+// the player origin and shields ALL clicks permanently (v1
+// dropped the shield on first click/playing, so later picture
+// and subtitle clicks reached the player and fired the
+// popunder). A shield click while paused restarts the player
+// with autoPlay at the last position; while playing it is
+// absorbed. The shield must never be removed.
 
 function mockRes() {
   const res = { headers: {}, code: 0, body: "" };
@@ -23,13 +27,23 @@ async function wrap(vfwrap) {
   return res;
 }
 
-test("movie: player origin, autoPlay forced, unsandboxed, shielded", async () => {
+test("movie: player origin, autoPlay+sub forced, unsandboxed, all clicks shielded", async () => {
   const res = await wrap("https://vidfast.vc/movie/603");
   assert.equal(res.code, 200);
-  assert.ok(res.body.includes("https://player.vidfast.vc/movie/603?autoPlay=true"));
+  assert.ok(res.body.includes("https://player.vidfast.vc/movie/603?autoPlay=true&sub=en"));
   assert.ok(!/sandbox=/.test(res.body), "sandboxed player stays paused");
   assert.match(res.body, /id="s"/);
-  assert.match(res.body, /PLAYER_EVENT|playing/);
+  assert.match(res.body, /playing/);
+  // shield-all-clicks: permanent shield, every click type absorbed
+  assert.ok(!/\.remove\(\)|drop\(\)|addEventListener\('blur'/.test(res.body), "shield must never drop");
+  for (const ev of ["pointerdown", "click", "touchstart", "wheel", "contextmenu", "dblclick", "keydown"])
+    assert.ok(res.body.includes("addEventListener('" + ev + "'"), ev + " shielded");
+  // paused recovery without a click reaching the player
+  assert.match(res.body, /interaction_required/);
+  assert.match(res.body, /autoplayblocked/);
+  assert.match(res.body, /startAt=/);
+  assert.match(res.body, /e\.origin!=='https:\/\/player\.vidfast\.vc'/);
+  assert.match(res.body, /requestFullscreen/);
   assert.match(res.body, /allow="autoplay; encrypted-media; fullscreen; picture-in-picture"/);
   assert.match(res.headers["content-security-policy"] || "", /frame-src https:\/\/player\.vidfast\.vc/);
 });
@@ -37,7 +51,7 @@ test("movie: player origin, autoPlay forced, unsandboxed, shielded", async () =>
 test("tv episode keeps season/episode, autoPlay cannot be turned off", async () => {
   const res = await wrap("https://player.vidfast.vc/tv/1399/1/2?autoPlay=false");
   assert.equal(res.code, 200);
-  assert.ok(res.body.includes("https://player.vidfast.vc/tv/1399/1/2?autoPlay=true"));
+  assert.ok(res.body.includes("https://player.vidfast.vc/tv/1399/1/2?autoPlay=true&sub=en"));
   assert.ok(!res.body.includes("autoPlay=false"));
 });
 

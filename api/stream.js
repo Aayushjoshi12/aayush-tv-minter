@@ -169,21 +169,28 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // Movies Server 5 ad-strip (30 Dec 2026): direct player embed
-  // had a popunder and stayed paused. Two root causes: no
-  // autoPlay param (player default is false, so the Play click
-  // was the ad trigger) and no shield in front of the embed.
-  // This wrapper forces autoPlay=true on the player origin and
-  // puts a first-click shield over an UNSANDBOXED inner iframe:
-  // the player refuses sandboxed frames ("Please Disable
-  // Sandbox") and stays paused, so sandboxing it (the Server 8
-  // vswrap fix) would break playback here. The shield absorbs
-  // the first click, auto-removes as soon as PLAYER_EVENT
-  // reports playing/timeupdate (controls then reach the player
-  // directly: pause/seek/subtitle/settings/fullscreen), and
-  // re-arms once if a popunder steals focus (window blur)
-  // before playback starts. CSP pins framing to the player
-  // origin only. Usage: /api/stream?vfwrap=<player url>
+  // Movies Server 5 ad-strip v2 (30 Dec 2026): picture click
+  // still fired a popunder and playback stayed paused with the
+  // v1 first-click shield: it dropped on the first click / on
+  // PLAYER_EVENT playing, so every later picture, subtitle and
+  // settings click reached the cross-origin player and its ad
+  // layer opened the popunder; and a click absorbed while the
+  // player was paused left it paused forever (the real Play
+  // click never arrived). v2 shields ALL clicks permanently:
+  // the shield never drops, so no click ever reaches the
+  // player and no popunder can fire. Picture + subtitles come
+  // from forced autoPlay=true&sub=en on the player origin
+  // (unsandboxed: the player refuses sandboxed frames and
+  // stays paused). A shield click while PLAYER_EVENT says
+  // paused / interaction_required / autoplayblocked restarts
+  // the player at the last known position with autoPlay=true
+  // (throttled, and never during the first seconds of loading),
+  // which is the no-popunder path back to playing; a click
+  // while playing is absorbed so playback is never interrupted.
+  // Double-click toggles fullscreen on this wrapper (the site
+  // outer iframe allows fullscreen *), replacing the player's
+  // own unreachable fullscreen button. CSP pins framing to the
+  // player origin only. Usage: /api/stream?vfwrap=<player url>
   if (req.query.vfwrap) {
     let target = "";
     try {
@@ -191,27 +198,39 @@ export default async function handler(req, res) {
       if (t.protocol === "https:" && !t.username && !t.password && !t.port &&
           (t.hostname === "player.vidfast.vc" || t.hostname === "vidfast.vc") &&
           /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) {
-        target = "https://player.vidfast.vc" + t.pathname + "?autoPlay=true";
+        target = "https://player.vidfast.vc" + t.pathname + "?autoPlay=true&sub=en";
       }
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad vfwrap param" });
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
       + "<link rel=\"preconnect\" href=\"https://player.vidfast.vc\"><link rel=\"dns-prefetch\" href=\"https://player.vidfast.vc\">"
-      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer;touch-action:manipulation;outline:none}</style></head><body>"
       + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
-      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),playing=false,rearmed=false;"
-      + "function drop(){if(s){s.remove();s=null}}"
-      + "s.addEventListener('pointerdown',function(e){e.preventDefault();drop()});"
-      + "window.addEventListener('message',function(e){if(e.source!==p.contentWindow)return;"
+      + "<div id=\"s\" tabindex=\"0\" aria-label=\"Play\"></div>"
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),base=" + JSON.stringify(target) + ";"
+      + "var playing=false,paused=true,needTap=false,lastT=0,loadAt=Date.now(),lastRestart=0;"
+      + "function restart(){var now=Date.now();if(playing||now-lastRestart<5000||now-loadAt<4000)return;"
+      + "lastRestart=now;loadAt=now;needTap=false;"
+      + "p.src=base+(lastT>5?'&startAt='+Math.floor(lastT):'')+'&r='+now;}"
+      + "function tap(e){e.preventDefault();e.stopPropagation();if(!playing&&(paused||needTap))restart();}"
+      + "s.addEventListener('pointerdown',tap);"
+      + "s.addEventListener('click',function(e){e.preventDefault();e.stopPropagation()});"
+      + "s.addEventListener('touchstart',function(e){e.preventDefault()},{passive:false});"
+      + "s.addEventListener('wheel',function(e){e.preventDefault()},{passive:false});"
+      + "s.addEventListener('contextmenu',function(e){e.preventDefault()});"
+      + "s.addEventListener('keydown',function(e){if(e.key===' '||e.key==='Enter')tap(e)});"
+      + "s.addEventListener('dblclick',function(e){e.preventDefault();"
+      + "try{if(document.fullscreenElement)document.exitFullscreen();"
+      + "else document.documentElement.requestFullscreen()}catch(x){}});"
+      + "window.addEventListener('message',function(e){"
+      + "if(e.origin!=='https://player.vidfast.vc'||e.source!==p.contentWindow)return;"
       + "var d=e.data&&e.data.data;var ev=d&&d.event;"
-      + "if(ev==='playing'||ev==='timeupdate'||(d&&d.paused===false)){playing=true;drop()}"
+      + "if(d&&isFinite(d.currentTime)&&d.currentTime>0)lastT=d.currentTime;"
+      + "if(ev==='play'||ev==='playing'||ev==='timeupdate'||(d&&d.playing===true)){playing=true;paused=false;needTap=false}"
+      + "if(ev==='pause'||ev==='ended'||(d&&d.paused===true&&ev!=='timeupdate')){playing=false;paused=true}"
+      + "if(ev==='autoplayblocked'||(d&&(d.controlState==='interaction_required'||d.controlState==='ad_pending'))){playing=false;needTap=true}"
       + "try{parent.postMessage(e.data,'*')}catch(x){}});"
-      + "window.addEventListener('blur',function(){if(playing||rearmed||s)return;rearmed=true;"
-      + "s=document.createElement('div');s.id='s';s.style.cssText='position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer';"
-      + "s.addEventListener('pointerdown',function(e){e.preventDefault();drop()});document.body.appendChild(s)});"
-      + "setTimeout(function(){if(playing)drop()},15000);"
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
