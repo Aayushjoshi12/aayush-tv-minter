@@ -1041,6 +1041,41 @@ async function resolveViaDesiSerialsUpBolt(epUrl, part) {
   if (direct && direct.video) return { title:"", video:direct.video, playUrl:direct.video, subtitles:[], parts:[1], part:1, source:"dsupbolt", quality:direct.quality||"HD", embed:false };
   return { title:"", video:embedUrl, playUrl:embedUrl, subtitles:[], parts:[1], part:1, source:"dsupbolt", quality:"HD", embed:true };
 }
+// Wider source (30 Dec 2026): WP serial hosts with full daily catalog
+// (categories=shows, posts=episodes, upbolt/vkspeed embeds). Slug
+// patterns differ per host; try both, extract embed, direct if possible.
+const WP_SERIAL_HOSTS = ["https://desiserialtv.co", "https://yodesiserial.co"];
+async function resolveViaWpSerials(epUrl, part) {
+  if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
+  if (!m) throw new Error("cannot parse show/date from episode URL");
+  const showSlug = m[1].replace(/-season-\d+$/, ""), dateSlug = m[2].toLowerCase();
+  const jobs = [];
+  for (const host of WP_SERIAL_HOSTS) for (const variant of slugVariants(showSlug)) {
+    for (const suffix of ["watch-today-episode-online", "watch-full-episode", "watch-online"]) {
+      const u = host + "/" + variant + "-" + dateSlug + "-" + suffix + "/";
+      jobs.push(fetchText(u, {}, 5000).then((html) => {
+        const ub = html.match(/upbolt\.to\/(?:emb-|e\/)([a-z0-9]+)/i);
+        const vk = html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
+        if (!ub && !vk) throw missError("absent", false);
+        return { host, u, ub: ub && ub[1], vk: vk && vk[1] };
+      }));
+    }
+  }
+  let found;
+  try { found = await Promise.any(jobs); } catch (_) { throw missError("episode not found", true); }
+  if (found.vk) {
+    const best = await vkspeedDirect(found.vk).catch(() => null);
+    if (best && best.file) return { title:"", video:best.file, playUrl:best.file, subtitles:[], parts:[1], part:1, source:"wpserials", quality:best.label||"360p", embed:false };
+  }
+  if (found.ub) {
+    const embedUrl = "https://upbolt.to/e/" + found.ub;
+    const direct = await withDeadline(upboltDirect(embedUrl, found.u), 6000).catch(() => null);
+    if (direct && direct.video) return { title:"", video:direct.video, playUrl:direct.video, subtitles:[], parts:[1], part:1, source:"wpserials", quality:direct.quality||"HD", embed:false };
+    return { title:"", video:embedUrl, playUrl:embedUrl, subtitles:[], parts:[1], part:1, source:"wpserials", quality:"HD", embed:true };
+  }
+  throw missError("no player", true);
+}
 async function resolveViaDtbVkspeed(epUrl, part) {
   if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
@@ -1159,6 +1194,7 @@ const SOURCE_DEFS = [
   { code: "f", name: "zdk", fn: resolveViaZdk, delay: 0 },
   { code: "g", name: "dsupbolt", fn: resolveViaDesiSerialsUpBolt, delay: 0 },
   { code: "h", name: "dtbvkspeed", fn: resolveViaDtbVkspeed, delay: 0 },
+  { code: "i", name: "wpserials", fn: resolveViaWpSerials, delay: 0 },
 ];
 function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
 async function resolveOneSource(code, epUrl, part) {
@@ -1341,7 +1377,7 @@ const MON={january:1,february:2,march:3,april:4,may:5,june:6,july:7,august:8,sep
 function ord(n){n=+n;return n+((n%10===1&&n%100!==11)?"st":(n%10===2&&n%100!==12)?"nd":(n%10===3&&n%100!==13)?"rd":"th");}
 async function globalSearch(q){
   const jobs=[];
-  const wpHosts=["https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+  const wpHosts=["https://gogoserial.cc","https://yodesitv.org.in","https://desiserialtv.co","https://yodesiserial.co",...DTB_HOSTS];
   for(const host of wpHosts) jobs.push((async()=>{
     const posts=await fetchJson(host+"/wp-json/wp/v2/posts?search="+encodeURIComponent(q)+"&per_page=20&_fields=slug,link,title,date",{},6000);
     return (Array.isArray(posts)?posts:[]).map(x=>({title:(x.title&&x.title.rendered)||"",slug:x.slug||"",date:x.date||""}));
