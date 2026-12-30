@@ -66,7 +66,7 @@ test("non-allowlisted targets are rejected", async () => {
 });
 
 test("shieldwrap S6/S9 unsandboxed absorb-1, allowlist only", async () => {
-  for (const u of ["https://player.cinezo.live/embed/movie/155","https://player.cinezo.live/embed/tv/224377/1/1","https://vidlink.pro/movie/155?autoplay=true","https://primesrc.me/embed/movie?tmdb=155&blacklistServers=Filemoon"]) {
+  for (const u of ["https://play.xpass.top/e/movie/155?autostart=true","https://play.xpass.top/e/tv/224377/1/1?autostart=true","https://vidlink.pro/movie/155?autoplay=true","https://primesrc.me/embed/movie?tmdb=155&blacklistServers=Filemoon"]) {
     const res = mockRes();
     await handler({ method:"GET", query:{shieldwrap:u}, headers:{}, socket:{} }, res);
     assert.equal(res.code,200,u);

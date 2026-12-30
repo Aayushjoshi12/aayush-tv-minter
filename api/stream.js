@@ -185,7 +185,7 @@ export default async function handler(req, res) {
     try {
       const t = new URL(String(req.query.shieldwrap));
       const ok = t.protocol === "https:" && !t.username && !t.password && !t.port &&
-        ((t.hostname === "player.cinezo.live" && /^\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
+        ((t.hostname === "play.xpass.top" && /^\/e\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")));
       if (ok) { target = t.href; origin = t.origin; }
