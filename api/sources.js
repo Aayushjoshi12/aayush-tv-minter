@@ -1070,7 +1070,19 @@ const BINTV_FEED_MIRRORS = [
   [BINTV_FEED, 4000],
   ["https://cdn.jsdelivr.net/gh/sm-monirulislam/Upcoming-and-Live-Sports-Data@main/Sports_data.json", 3000],
   ["https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/refs/heads/main/Sports_data.json", 3000],
+  // 30 Dec 2026: main feed published total_matches:0 in one cycle
+  // (refilled 45 next cycle). The pipeline's pre-merge file is the
+  // same schema and often newer; it is deleted each playlist cycle
+  // so 404s are expected and tolerated as a fallback mirror.
+  ["https://raw.githubusercontent.com/sm-monirulislam/Upcoming-and-Live-Sports-Data/main/match_image/Sports_data2.json", 3000],
+  ["https://cdn.jsdelivr.net/gh/sm-monirulislam/Upcoming-and-Live-Sports-Data@main/match_image/Sports_data2.json", 3000],
 ];
+// Supplement (30 Dec 2026): original feed shrank ~190 -> 45
+// matches (many no.link placeholders). iqbal8846 matches.json is
+// a fresh same-purpose event feed (134 football/cricket, m3u8
+// only) merged into the bintv leg; identity/conflict gates apply.
+const BINTV_SUPPLEMENT_FEED =
+  "https://raw.githubusercontent.com/iqbal8846/sports-iptv/main/output/matches.json";
 let bintvFeedMemo = null; // {data, at}
 let bintvFeedInflight = null;
 async function fetchBintvFeed() {
@@ -5418,8 +5430,13 @@ async function collectBintv() {
   // fragment (fragments are never sent upstream; resolveBintv
   // decodes it). Sources with an empty or non-https stream_url
   // (the app fills those from another API at runtime) are skipped.
+  const supplementP = (async () => {
+    try {
+      const rows = JSON.parse(await fetchText(BINTV_SUPPLEMENT_FEED, 4000, 2 * 1024 * 1024));
+      return Array.isArray(rows) && rows.length >= 20 ? rows : [];
+    } catch { return []; }
+  })();
   const data = await fetchBintvFeed();
-  if (!data) return [];
   const out = [];
   for (const ev of (data && data.matches) || []) {
     if (!ev || !Array.isArray(ev.streams)) continue;
@@ -5507,6 +5524,39 @@ async function collectBintv() {
         startTs,
         status,
         src: { kind: "bintv", ref, quality, _channel: ch, ...(starProof || {}) },
+      });
+      emitted++;
+    }
+  }
+  // Supplement merge: iqbal8846 events, https m3u8 only, max 3/event,
+  // deduped against main-feed refs. Generic channel titles stay in
+  // _channel so identity/conflict gates judge them like BinTV rows.
+  const seenRefs = new Set(out.map((x) => x.src.ref));
+  for (const ev of await supplementP) {
+    if (!ev || !ev.team1 || !ev.team2) continue;
+    const startTs = ev.start_timestamp_ms ? Math.floor(+ev.start_timestamp_ms / 1000) : null;
+    if (!startTs) continue;
+    const liveFlag = /live/i.test(String(ev.meta_keywords || ""));
+    let status = statusFor(startTs, null, String(ev.category || "") + " " + String(ev.event_name || ""));
+    if (liveFlag && status) status = "live";
+    if (!status) continue;
+    let streams = ev.stream_ads;
+    if (typeof streams === "string") { try { streams = JSON.parse(streams); } catch { streams = []; } }
+    let emitted = 0;
+    for (const s of Array.isArray(streams) ? streams : []) {
+      if (emitted >= 3) break;
+      const url = String((s && s.url) || "").trim();
+      if (!/^https:\/\//i.test(url) || !/\.m3u8($|\?)/i.test(url)) continue;
+      if (/hotstar/i.test(url) || seenRefs.has(url)) continue;
+      seenRefs.add(url);
+      const ch = String((s && s.title) || "");
+      const starProof = starCricketProofFields(ch, String(ev.team1), String(ev.team2),
+        String(ev.category || "") + " " + String(ev.event_name || ""), startTs, null);
+      out.push({
+        home: String(ev.team1).trim(), away: String(ev.team2).trim(),
+        league: String(ev.event_name || ev.category || ""),
+        sport: String(ev.category || ""), startTs, status,
+        src: { kind: "bintv", ref: url, quality: /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "", _channel: ch, ...(starProof || {}) },
       });
       emitted++;
     }
