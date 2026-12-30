@@ -236,7 +236,7 @@ export default async function handler(req, res) {
   // the return click after a popunder is absorbed too. First
   // click never reaches the ad handler; Play/CC clicks after
   // it reach the controls. CSP pins framing to the one origin.
-  // Usage: /api/stream?shieldwrap=<cinezo|vidlink|primesrc embed url>
+  // Usage: /api/stream?shieldwrap=<cinezo|vidlink|primesrc|vidprime embed url>
   if (req.query.shieldwrap) {
     let target = "", origin = "";
     try {
@@ -244,7 +244,8 @@ export default async function handler(req, res) {
       const ok = t.protocol === "https:" && !t.username && !t.password && !t.port &&
         ((t.hostname === "play.xpass.top" && /^\/e\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
-         (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")));
+         (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")) ||
+         (t.hostname === "vidprime.top" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)));
       if (ok) { target = t.href; origin = t.origin; }
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad shieldwrap param" });
