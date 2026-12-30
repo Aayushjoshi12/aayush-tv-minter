@@ -3915,7 +3915,7 @@ export default async function handler(req, res) {
       const r = await fetchWithTimeout(
         "https://holly-resolver.aayushjoshi592.workers.dev/" + qs,
         { "User-Agent": UA }, 45000, null, 4 * 1024 * 1024);
-      const text = r.ok ? await r.text() : "";
+      let text = r.ok ? await r.text() : "";
       if (!text.startsWith("#EXTM3U")) return res.status(502).send("no manifest");
       // Validate first segment answers; dead session -> no cache.
       const seg = text.split("\n").map((l) => l.trim()).find((l) => /^https?:\/\//.test(l));
