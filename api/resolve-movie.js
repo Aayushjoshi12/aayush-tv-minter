@@ -143,20 +143,41 @@ import crypto from "node:crypto";
 
 let MODLIST_INDEX_CACHE = null;
 let MODLIST_INDEX_PROMISE = null;
+// Pre-lowered slugs for ?dq= search, built once with the index:
+// the old scan re-lowercased all ~31k slugs on every query.
+let MODLIST_SEARCH_INDEX = null;
 const MODLIST_INDEX_URL =
   "https://raw.githubusercontent.com/Aayushjoshi12/aayush-tv-minter/main/public/modlist-index.json";
 async function loadMoviesModIndex() {
   if (MODLIST_INDEX_CACHE) return MODLIST_INDEX_CACHE;
   if (!MODLIST_INDEX_PROMISE) {
     MODLIST_INDEX_PROMISE = (async () => {
-      const r = await fetchWithTimeout(
-        MODLIST_INDEX_URL,
-        { "User-Agent": UA },
-        30000
-      );
-      if (!r.ok) throw new Error("index HTTP " + r.status);
-      const data = await r.json();
-      MODLIST_INDEX_CACHE = Array.isArray(data) ? data : [];
+      // Cold start is the slow path (the ~4MB index fetch+parse):
+      // race this host's own static copy (VM disk / edge-cached,
+      // SELF_BASE set on the VM) against raw GitHub, first good
+      // copy wins. No SELF_BASE (Worker/Vercel) = raw only, as
+      // before. A short/empty copy never wins the race.
+      const urls = [MODLIST_INDEX_URL];
+      const selfBase = typeof process !== "undefined" && process.env
+        ? String(process.env.SELF_BASE || "").replace(/\/$/, "")
+        : "";
+      if (selfBase) urls.unshift(selfBase + "/modlist-index.json");
+      const fetchIndex = async (url) => {
+        const r = await fetchWithTimeout(url, { "User-Agent": UA }, 30000);
+        if (!r.ok) throw new Error("index HTTP " + r.status);
+        const data = await r.json();
+        if (!Array.isArray(data) || data.length < 1000) {
+          throw new Error("index too short");
+        }
+        return data;
+      };
+      MODLIST_INDEX_CACHE = urls.length > 1
+        ? await Promise.any(urls.map(fetchIndex))
+        : await fetchIndex(urls[0]);
+      MODLIST_SEARCH_INDEX = MODLIST_INDEX_CACHE.map((e) => ({
+        e,
+        s: String(e && e.s || "").toLowerCase(),
+      }));
       return MODLIST_INDEX_CACHE;
     })().catch((e) => {
       MODLIST_INDEX_PROMISE = null;
@@ -1835,7 +1856,7 @@ function slugToMovie(slug) {
   return { title, year };
 }
 
-async function moviesModSearch(query) {
+async function moviesModSearchUncached(query) {
   // Searches the WHOLE modlist network index (moviesmod +
   // moviesleech + uhdmovies + animeflix), not just MoviesMod.
   const words = normWords(query);
@@ -1844,8 +1865,9 @@ async function moviesModSearch(query) {
   const results = [];
   const seen = new Set();
   const index = await loadMoviesModIndex();
-  for (const e of index) {
-    const s = String(e.s).toLowerCase();
+  const rows = MODLIST_SEARCH_INDEX ||
+    index.map((e) => ({ e, s: String(e.s).toLowerCase() }));
+  for (const { e, s } of rows) {
     if (!words.every((w) => s.includes(w))) continue;
     const { title, year, season } = slugToMovie(e.s);
     if (!title) continue;
@@ -1902,6 +1924,44 @@ async function moviesModSearch(query) {
     return (parseInt(b.year, 10) || 0) - (parseInt(a.year, 10) || 0);
   });
   return results.slice(0, 40);
+}
+
+// ?dq= result cache (30 Dec 2026): repeat/common searches were
+// re-scanning the whole index (and, on a cold isolate/process,
+// re-fetching the ~4MB index first — seconds). Normalised-query
+// LRU in memory + in-flight dedupe: a repeat is a Map hit, and
+// concurrent identical searches share one scan. Empty results
+// cache only briefly so a stale index cannot pin a miss.
+const DQ_RESULT_CACHE = new Map(); // qNorm -> {at, items}
+const DQ_INFLIGHT = new Map(); // qNorm -> Promise<items>
+const DQ_CACHE_MAX = 500;
+async function moviesModSearch(query) {
+  const qNorm = normWords(query).join(" ");
+  if (!qNorm) return [];
+  const hit = DQ_RESULT_CACHE.get(qNorm);
+  if (hit) {
+    const ttl = hit.items.length ? 30 * 60 * 1000 : 60 * 1000;
+    if (Date.now() - hit.at < ttl) {
+      DQ_RESULT_CACHE.delete(qNorm); // LRU touch
+      DQ_RESULT_CACHE.set(qNorm, hit);
+      return hit.items.slice();
+    }
+    DQ_RESULT_CACHE.delete(qNorm);
+  }
+  let pending = DQ_INFLIGHT.get(qNorm);
+  if (!pending) {
+    pending = moviesModSearchUncached(query)
+      .then((items) => {
+        DQ_RESULT_CACHE.set(qNorm, { at: Date.now(), items });
+        while (DQ_RESULT_CACHE.size > DQ_CACHE_MAX) {
+          DQ_RESULT_CACHE.delete(DQ_RESULT_CACHE.keys().next().value);
+        }
+        return items;
+      })
+      .finally(() => DQ_INFLIGHT.delete(qNorm));
+    DQ_INFLIGHT.set(qNorm, pending);
+  }
+  return (await pending).slice();
 }
 
 async function postForm(url, fields, timeoutMs = 12000) {
@@ -4771,6 +4831,7 @@ export default async function handler(req, res) {
         const exact = meta.year
           ? items.filter((i) => i.year === meta.year)
           : [];
+        if (items.length) res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
         return res.status(200).json({
           ok: true,
           source: "moviesmod",
@@ -4780,10 +4841,15 @@ export default async function handler(req, res) {
           resolvedType: meta.type,
         });
       }
+      const items = await moviesModSearch(query);
+      // Titles + public poster URLs only, no signed links: let
+      // browser/CDN/edge cache repeat searches (was no-store, so
+      // every keystroke search hit the origin).
+      if (items.length) res.setHeader("Cache-Control", "public, max-age=300, s-maxage=3600, stale-while-revalidate=86400");
       return res.status(200).json({
         ok: true,
         source: "moviesmod",
-        items: await moviesModSearch(query),
+        items,
       });
     }
 

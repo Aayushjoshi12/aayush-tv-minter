@@ -11,6 +11,9 @@ test("allowlist: safe routes cached, signed/player/proxy never", () => {
   assert.ok(policyFor(U("/api/entertainment?latest=1")));
   assert.ok(policyFor(U("/api/entertainment?check=1&url=https://desitashan.su/x")));
   assert.ok(policyFor(U("/api/resolve-movie?q=dune")));
+  assert.ok(policyFor(U("/api/resolve-movie?dq=harry")));
+  assert.equal(policyFor(U("/api/resolve-movie?dq=h")), null);
+  assert.equal(policyFor(U("/api/resolve-movie?dq=harry&play=123")), null);
   assert.ok(staticPolicy("/modlist-index.json"));
   for (const bad of [
     "/api/sources?resolve=1&kind=dami&ref=x",
@@ -55,6 +58,9 @@ test("key normalisation: order, busters, casing, defaults, poster order", () => 
   assert.notEqual(
     normalizeCacheKey(U("/api/sources?list=1")),
     normalizeCacheKey(U("/api/sources?list=1&nofallback=1")));
+  assert.equal(
+    normalizeCacheKey(U("/api/resolve-movie?dq=Harry%20%20Potter")),
+    normalizeCacheKey(U("/api/resolve-movie?dq=harry+potter")));
 });
 
 function fakeCache() {

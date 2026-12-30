@@ -53,7 +53,7 @@ const NEVER_PARAMS = new Set([
 // "_r" included: client stale-retry cache-busts must NOT split
 // the edge key (each _r rebuilt the list and bypassed store).
 const BUSTERS = new Set(["v", "_", "_r", "cb", "cachebust", "nocache", "rand", "random"]);
-const SEARCH_PARAMS = new Set(["q", "search", "aq", "hollysearch", "posterq"]);
+const SEARCH_PARAMS = new Set(["q", "dq", "search", "aq", "hollysearch", "posterq"]);
 const TEAM_PARAMS = new Set(["home", "away", "sport", "league"]);
 const LIST_PARAMS = new Set(["posters"]); // comma list, order-free
 
@@ -150,8 +150,12 @@ export function policyFor(url) {
       // public poster URLs, no signed links. Handler sends
       // no-store by default; override only for these named routes,
       // and never store an empty result.
-      if (has("q") || has("aq") || has("hollysearch")) {
-        const q = p.get("q") || p.get("aq") || p.get("hollysearch") || "";
+      // dq = Movies catalogue search (the search box): same safe
+      // payload as q/aq, but it was missing here, so every repeat
+      // search bypassed the edge and re-ran the handler (cold
+      // isolates re-fetched the ~4MB index — seconds).
+      if (has("q") || has("dq") || has("aq") || has("hollysearch")) {
+        const q = p.get("q") || p.get("dq") || p.get("aq") || p.get("hollysearch") || "";
         return q.trim().length >= 2
           ? pol(300, 600, { overrideNoStore: true, emptyAll: [RX.itemsEmpty] }) : null;
       }
