@@ -55,7 +55,7 @@ from urllib.parse import urlparse, parse_qs, urljoin
 KEY = os.environ.get("NEXUS_KEY") or "38c8cd65d781936f4b9fe1fd985234fd7335699855051abf76ea3493bcfc0120"
 BASE = "https://nxsha.space"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-PROVIDERS = ["nitro", "castle", "streamflix", "purstream", "awsind",
+PROVIDERS = ["castle", "nitro", "streamflix", "purstream", "awsind",
              "watchout", "mahalala", "hdplay", "zoko"]  # roster 30 Dec 2026
 
 
@@ -165,7 +165,31 @@ def probe(c):
         return None
     if c["kind"] == "m3u8":
         text = body.decode("utf-8", "ignore")
-        return text if text.startswith("#EXTM3U") else None
+        if not text.startswith("#EXTM3U"):
+            return None
+        # 30 Dec 2026: nitro masters answer but segments 404;
+        # castle segments flow. Verify variant + a segment.
+        lines = [l.strip() for l in text.splitlines()
+                 if l.strip() and not l.startswith("#")]
+        if not lines:
+            return None
+        variant = urljoin(c["url"], lines[-1])
+        if ".m3u8" in variant:
+            vst, _, vbody = _fetch(variant, timeout=8,
+                                   headers={"Referer": BASE + "/"})
+            if vst != 200:
+                return None
+            segs = [l.strip() for l in vbody.decode("utf-8", "ignore").splitlines()
+                    if l.strip() and not l.startswith("#")]
+        else:
+            segs = lines
+        for seg in segs[:4]:
+            sst, _, _ = _fetch(urljoin(variant, seg), timeout=8,
+                               headers={"Referer": BASE + "/",
+                                        "Range": "bytes=0-1023"})
+            if sst in (200, 206):
+                return text
+        return None
     ct = str(resp_headers.get("Content-Type") or "").lower()
     return True if (status == 206 or "video" in ct or "octet-stream" in ct) else None
 
