@@ -1895,6 +1895,37 @@ module.exports = async (req, res) => {
           } catch (_) { /* next host */ }
         }
       }
+      if (!episodes.length) {
+        // Wider catalog fallback (30 Dec): WP hosts category posts.
+        // Build desitashan-style link (show-date-full-episode-other)
+        // so every resolver incl. wpserials can play it.
+        const wpHosts = ["https://desiserialtv.co","https://yodesiserial.co",
+          "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+        const ord = (n) => n + (n%10===1&&n%100!==11?"st":n%10===2&&n%100!==12?"nd":n%10===3&&n%100!==13?"rd":"th");
+        for (const host of wpHosts) {
+          if (episodes.length) break;
+          try {
+            const cats = await fetchJson(host + "/wp-json/wp/v2/categories?slug=" + encodeURIComponent(apiSlug) + "&_fields=id", {}, 5000);
+            if (!Array.isArray(cats) || !cats.length) continue;
+            const posts = await fetchJson(host + "/wp-json/wp/v2/posts?categories=" + cats[0].id +
+              "&per_page=20&page=" + pageNum + "&_fields=slug,date,title", {}, 6000);
+            for (const post of (Array.isArray(posts) ? posts : [])) {
+              const dm = String(post.slug||"").match(/(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})/i);
+              if (!dm) continue;
+              const dateSlug = dm[1] + ord(Number(dm[1])).slice(String(dm[1]).length) + "-" + dm[2].toLowerCase() + "-" + dm[3];
+              const d = new Date(post.date);
+              episodes.push({
+                show: apiSlug, channel: "Other",
+                date: isNaN(d) ? "" : d.toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}),
+                episode: null, guid: "w" + post.slug.slice(0,15),
+                link: "https://www.desitashan.su/" + apiSlug + "-" + dateSlug + "-full-episode-other/",
+                title: (post.title && post.title.rendered) || "",
+              });
+            }
+            hasMore = episodes.length >= 20;
+          } catch (_) {}
+        }
+      }
       if (!episodes.length) throw new Error("no episodes on any list host");
       // Newest first, whichever path supplied the episodes: the API
       // returns its cards oldest-first (Dil Ki showed 24/25/26 Nov),
