@@ -1910,11 +1910,11 @@ module.exports = async (req, res) => {
         const wpHosts = ["https://desiserialtv.co","https://yodesiserial.co",
           "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
         const ord = (n) => n + (n%10===1&&n%100!==11?"st":n%10===2&&n%100!==12?"nd":n%10===3&&n%100!==13?"rd":"th");
-        for (const host of wpHosts) {
-          if (episodes.length) break;
+        const wpJobs = wpHosts.map(async (host) => {
+          const eps = [];
           try {
             const cats = await fetchJson(host + "/wp-json/wp/v2/categories?slug=" + encodeURIComponent(apiSlug) + "&_fields=id", {}, 5000);
-            if (!Array.isArray(cats) || !cats.length) continue;
+            if (!Array.isArray(cats) || !cats.length) throw new Error("none");
             const posts = await fetchJson(host + "/wp-json/wp/v2/posts?categories=" + cats[0].id +
               "&per_page=20&page=" + pageNum + "&_fields=slug,date,title", {}, 6000);
             for (const post of (Array.isArray(posts) ? posts : [])) {
@@ -1922,7 +1922,7 @@ module.exports = async (req, res) => {
               if (!dm) continue;
               const dateSlug = dm[1] + ord(Number(dm[1])).slice(String(dm[1]).length) + "-" + dm[2].toLowerCase() + "-" + dm[3];
               const d = new Date(post.date);
-              episodes.push({
+              eps.push({
                 show: apiSlug, channel: "Other",
                 date: isNaN(d) ? "" : d.toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}),
                 episode: null, guid: "w" + post.slug.slice(0,15),
@@ -1930,9 +1930,11 @@ module.exports = async (req, res) => {
                 title: (post.title && post.title.rendered) || "",
               });
             }
-            hasMore = episodes.length >= 20;
-          } catch (_) {}
-        }
+            if (!eps.length) throw new Error("none");
+            return eps;
+          } catch (_) { throw new Error("none"); }
+        });
+        try { episodes = await Promise.any(wpJobs); hasMore = episodes.length >= 20; } catch (_) { episodes = []; }
       }
       if (!episodes.length) throw new Error("no episodes on any list host");
       // Newest first, whichever path supplied the episodes: the API
