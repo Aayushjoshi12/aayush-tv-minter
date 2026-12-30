@@ -26,6 +26,13 @@ function mockFetch(url, init = {}) {
       : "https://hubdrive.blog/file/3698689878";
     return respond(200, greenPage(page), { "content-type": "text/html" });
   }
+  if (host === "hubcloud.mov" && u.pathname.startsWith("/drive/zd/"))
+    return respond(200,
+      `<script>var T = "tok1", S = {"name":"Harry.Potter.S01E01.1080p.mkv",` +
+      `"size":2506019061,"state":"ready",` +
+      `"link":"https://ddl2.example.workers.dev/123/Harry.Potter.S01E01.1080p.mkv.zip",` +
+      `"links":["https://ddl2.example.workers.dev/123/Harry.Potter.S01E01.1080p.mkv.zip"]};</script>`,
+      { "content-type": "text/html" });
   if (host === "hubcloud.mov")
     return respond(200,
       `<a href="https://gamerxyt.com/hubcloud.php?host=x&id=1">Generate</a>`,
@@ -34,6 +41,7 @@ function mockFetch(url, init = {}) {
     return respond(200,
       `<a href="https://pixeldrain.dev/u/dead1">Download [PixelServer]</a>` +
       `<a href="${R2}">Download [FSL Server]</a>` +
+      `<a href="https://hubcloud.mov/drive/zd/tok1">Download [TBOX Server]</a>` +
       `<a href="https://gofile.io/d/xyz">Download [Gofile Server]</a>`,
       { "content-type": "text/html" });
   if (host === "hubdrive.blog") {
@@ -41,6 +49,9 @@ function mockFetch(url, init = {}) {
       return respond(200,
         `<a href="https://ddl3.example.workers.dev/Harry.Potter.S01E01.1080p.mkv">Download Here</a>`,
         { "content-type": "text/html" });
+    if (mode.driveDead)
+      return respond(200, JSON.stringify({ code: "408" }),
+        { "content-type": "application/json" });
     const ajax = respond(200,
       JSON.stringify({ code: "200", file: "/dl/?id=3698689878" }),
       { "content-type": "application/json" });
@@ -49,6 +60,8 @@ function mockFetch(url, init = {}) {
   if (host.endsWith(".r2.cloudflarestorage.com")) {
     r2Hits++;
     if (mode.r2Busy) return respond(429, "slow down", { "retry-after": "30" });
+    if (mode.r2Dead) return respond(401, "<Error>Unauthorized</Error>",
+      { "content-type": "application/xml" });
     const range = (init.headers && (init.headers.Range || init.headers.range)) || "";
     assert.match(range, /^bytes=/, "client Range forwarded to R2");
     return respond(206, Buffer.alloc(1024, 0x1a), {
@@ -118,9 +131,23 @@ mode = { r2Busy: true }; r2Hits = 0;
 {
   const { res, ms } = await tap("harry429");
   assert.equal(res.statusCode, 302);
-  assert.match(res.headers.location, /\.workers\.dev\/Harry\.Potter\.S01E01\.1080p\.mkv/);
+  assert.match(res.headers.location, /\.workers\.dev\/.*Harry\.Potter\.S01E01\.1080p\.mkv/);
   assert.ok(!/gofile|greenmotors|hubcloud|hubdrive/.test(res.headers.location));
   assert.ok(ms < 8000, `fallback took ${ms}ms`);
   console.log("harry R2-429 -> workers direct", ms + "ms");
+}
+// 3. Live 29 Dec shape: signed R2 401 (revoked), PixelDrain
+//    404, HubDrive dead — only the TBOX ready zip is live.
+//    It was filtered out as a mediator, giving the busy
+//    page; now it unwraps and wins the race, exact 1080p.
+mode = { r2Dead: true, driveDead: true }; r2Hits = 0;
+{
+  const { res, ms } = await tap("harrytbox");
+  assert.equal(res.statusCode, 302, "TBOX direct, not busy page");
+  assert.match(res.headers.location,
+    /ddl2\.example\.workers\.dev\/123\/Harry\.Potter\.S01E01\.1080p\.mkv\.zip/);
+  assert.ok(!/gofile|greenmotors|hubcloud|hubdrive/.test(res.headers.location));
+  assert.ok(ms < 8000, `tbox fallback took ${ms}ms`);
+  console.log("harry R2-401 -> TBOX zip direct", ms + "ms");
 }
 console.log("harry-download tests ok");

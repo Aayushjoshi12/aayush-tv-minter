@@ -2429,7 +2429,10 @@ async function probeDirectInfo(url, need, timeoutMs) {
   // account, so back-to-back passes are the stability proof.
   for (const range of ranges.slice(0, Math.min(3, Math.max(1, need || 3)))) {
     const r = await probeOnce(range);
-    if (!r.ok) { if (r.status === 429) coolDirect(url, r.retryAfter); return r; }
+    // 401 too: a fresh signed R2 answered 401 Unauthorized
+    // (revoked credential, Harry S01E01) — without cooling,
+    // every re-mint round retried the same dead mirror.
+    if (!r.ok) { if (r.status === 429 || r.status === 401) coolDirect(url, r.retryAfter); return r; }
   }
   return { ok: true, status: 206 };
 }
@@ -2454,14 +2457,64 @@ function directCandidates(html) {
     if (/telegram/i.test(text) || /telegram/i.test(href)) continue;
     // Mediator/file pages are HTML, never the file itself —
     // including them wastes a download attempt on a web page.
-    if (/^(hubcloud|hubdrive|gamerxyt|greenmotors)\./i.test(
-      (() => { try { return new URL(href).hostname; } catch { return ""; } })()
-    )) continue;
+    // Exception: HubCloud TBOX (/drive/zd/<token>) carries a
+    // ready direct-file link in its page state; expandTbox()
+    // unwraps it below. Dropping it left Harry S01E01 with
+    // only dead mirrors (signed R2 401, PixelDrain 404,
+    // r2.dev 403) and the busy page, while the TBOX zip
+    // Range-probed live 206 at the exact quality.
+    const hrefHost = (() => { try { return new URL(href).hostname; } catch { return ""; } })();
+    const isTbox = /^hubcloud\./i.test(hrefHost) &&
+      /\/drive\/zd\/[^/?#]+/.test(href);
+    if (!isTbox && /^(hubcloud|hubdrive|gamerxyt|greenmotors)\./i.test(hrefHost)) continue;
     const host = (() => { try { return new URL(href).hostname; } catch { return ""; } })();
     if (!/download/i.test(text) &&
         !/pixeldrain\.|workers\.dev/i.test(host)) continue;
     const cand = directCandidate(href);
     if (cand && !out.includes(cand)) out.push(cand);
+  }
+  return out.sort((a, b) => directRank(a) - directRank(b));
+}
+// Unwrap HubCloud TBOX candidates to their ready direct file.
+// The TBOX page embeds var S = {name,size,state,link,links};
+// state "ready" + a single link is the exact-quality file
+// (a .zip wrapping it, Range/resume supported, live-probed
+// 206 for Harry S01E01 1080p). Multi-part zips are skipped —
+// part 1 alone is not the file — and a still-preparing zip
+// is skipped rather than holding the tap. The unwrapped
+// link then races/probes like every other mirror, so a dead
+// TBOX link can never be 302'd unprobed.
+const tboxCache = new Map();
+async function expandTbox(cands) {
+  const out = [];
+  for (const c of cands || []) {
+    if (!/\/drive\/zd\/[^/?#]+/.test(c) ||
+        !/^hubcloud\./i.test(directHost(c))) { out.push(c); continue; }
+    const hit = tboxCache.get(c);
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) {
+      if (hit.link && !out.includes(hit.link)) out.push(hit.link);
+      continue;
+    }
+    let link = "";
+    try {
+      const r = await fetchWithTimeout(c, { "User-Agent": UA }, 6000);
+      if (r.ok) {
+        const m = (await r.text()).match(
+          /var T = "[^"]+", S = (\{[\s\S]*?\});/);
+        const s = m ? JSON.parse(m[1]) : null;
+        const links = s && Array.isArray(s.links) && s.links.length
+          ? s.links : (s && s.link ? [s.link] : []);
+        if (s && s.state === "ready" && links.length === 1 &&
+            !(s.size > 0 && s.size <= 10 * 1024 * 1024)) {
+          const cand = directCandidate(links[0]);
+          if (cand && !/^(hubcloud|hubdrive|gamerxyt|greenmotors)\./i
+              .test(directHost(cand))) link = cand;
+        }
+      }
+    } catch {}
+    if (tboxCache.size > 2000) tboxCache.clear();
+    tboxCache.set(c, { link, at: Date.now() });
+    if (link && !out.includes(link)) out.push(link);
   }
   return out.sort((a, b) => directRank(a) - directRank(b));
 }
@@ -2527,7 +2580,7 @@ async function hubDirect(filePage, deadline, need) {
     const gr = await fetchWithTimeout(gen.replace(/&amp;/g, "&"),
       { "User-Agent": UA, Referer: u.href }, 15000);
     if (!gr.ok) return null;
-    const cands = directCandidates(await gr.text());
+    const cands = await expandTbox(directCandidates(await gr.text()));
     for (const cand of cands) { if (directCooled(cand)) continue;
       if (await probeDirect(cand, need)) return cand; }
     return null;
@@ -2587,10 +2640,26 @@ async function hubCandidate(filePage) {
       if (!j || String(j.code) !== "200" || !j.file) return [];
       const dl = new URL(j.file, u.origin);
       if (dl.hostname !== u.hostname) return [];
+      // The /dl/ URL itself carries gd=<b64 direct file>
+      // (Harry S01E01: an r2.dev mirror). Keep it as a
+      // candidate even when the /dl/ page fetch dies
+      // (IncompleteRead measured) — it ranks last and is
+      // only ever used after a live Range probe / stream.
+      const out = [];
+      try {
+        const gd = dl.searchParams.get("gd") || "";
+        const raw = gd ? Buffer.from(gd, "base64").toString("utf8") : "";
+        const cand = raw ? directCandidate(raw) : null;
+        if (cand && !/^(hubcloud|hubdrive|gamerxyt|greenmotors)\./i
+            .test(directHost(cand))) out.push(cand);
+      } catch {}
       const pr = await fetchWithTimeout(dl.href,
-        { "User-Agent": UA, Referer: u.href }, 6000);
-      if (!pr.ok) return [];
-      return directCandidates(await pr.text());
+        { "User-Agent": UA, Referer: u.href }, 6000).catch(() => null);
+      if (pr && pr.ok) {
+        for (const c of directCandidates(await pr.text()))
+          if (!out.includes(c)) out.push(c);
+      }
+      return out.sort((a, b) => directRank(a) - directRank(b));
     }
     if (!/^hubcloud\./i.test(u.hostname)) return [];
     const gen = await hubGenLink(u.href);
@@ -2598,7 +2667,7 @@ async function hubCandidate(filePage) {
     const gr = await fetchWithTimeout(gen,
       { "User-Agent": UA, Referer: u.href }, 4500);
     if (!gr.ok) return [];
-    return directCandidates(await gr.text());
+    return expandTbox(directCandidates(await gr.text()));
   } catch { return []; }
 }
 async function hubCandidates(filePages, want, deadline) {
@@ -2794,7 +2863,8 @@ async function streamDirectCandidate(req, res, c, safeRange, until) {
     const badBody = /^(text\/|application\/(json|xml|xhtml))/i.test(ct) ||
       (total > 0 && total <= 10 * 1024 * 1024) ||
       (up.status === 200 && cl > 0 && cl <= 10 * 1024 * 1024);
-    if (up.status === 429 || up.status === 403 || up.status >= 500) {
+    if (up.status === 401 || up.status === 404 ||
+        up.status === 429 || up.status === 403 || up.status >= 500) {
       coolDirect(c, up.headers.get("retry-after"));
       try { if (up.body) await up.body.cancel(); } catch {}
       return false;
@@ -4162,7 +4232,7 @@ export default async function handler(req, res) {
       if (
         !/^https:\/\/nxsha\.space\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/embedwave\.cc\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/vidfast\.vc\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
+        !/^https:\/\/(player\.)?vidfast\.vc\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/cinesrc\.st\/embed\/(movie\/\d+|tv\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/embed\.vidrift\.net\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/vidgod\.site\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
@@ -4186,6 +4256,7 @@ export default async function handler(req, res) {
             "nxsha.space": "https://skyflix.me/",
             "embedwave.cc": "https://embedwave.cc/",
             "vidfast.vc": "https://vidfast.vc/",
+            "player.vidfast.vc": "https://player.vidfast.vc/",
             "cinesrc.st": "https://cinesrc.st/",
             "embed.vidrift.net": "https://embed.vidrift.net/",
             "vidgod.site": "https://skyflix.me/",

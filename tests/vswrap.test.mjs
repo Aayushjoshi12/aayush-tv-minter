@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import handler from "../api/stream.js";
 
-// Server 8 vswrap v4 (30 Dec): every control click (subtitle /
-// audio / settings / play / seek / fullscreen) must be shielded
-// from popup/popunder ads while still reaching the control.
-// That means a sandboxed inner iframe on EVERY path — no
-// click-eating shield, no unsandboxed fallback — and parallel
-// unwrap so the wrapper itself is not the ~20s buffering.
+// Server 8 vswrap v5 (30 Dec): v4 sandboxed every inner frame
+// and the embed was BLOCKED (vidsrc sbx.js sandbox detector +
+// Referer-bound inner session 403; abyss SW cannot register in
+// a sandboxed document). v5 proxies the player page server-side
+// with the correct Referer chain, strips popunder/ad code, and
+// neuters window.open — no sandbox anywhere, so picture,
+// controls and the subtitle menu work and no click pops under.
 
 function mockRes() {
   const res = { headers: {}, code: 0, body: "" };
@@ -18,72 +19,112 @@ function mockRes() {
   res.end = () => res;
   return res;
 }
-async function wrap(vswrap) {
+async function wrap(query) {
   const res = mockRes();
-  await handler({ method: "GET", query: { vswrap }, headers: {}, socket: {} }, res);
+  await handler({ method: "GET", query, headers: {}, socket: {} }, res);
   return res;
 }
-function assertShielded(res, srcPart) {
+function assertNoSandboxNoPopup(res) {
   assert.equal(res.code, 200);
-  assert.match(res.body, /sandbox="allow-scripts allow-same-origin allow-presentation"/);
-  assert.ok(!/allow-popups|allow-top-navigation/.test(res.body), "no popup/top-nav escape");
-  assert.ok(!/id="s"|pointerdown/.test(res.body), "no click-eating shield");
-  assert.ok(res.body.includes(srcPart), "frame src: " + srcPart);
-  assert.match(res.headers["content-security-policy"] || "", /form-action 'none'/);
+  assert.ok(!/sandbox=/.test(res.body), "no sandbox attribute anywhere");
+  assert.ok(!/allow-popups/.test(res.body), "no popup escape");
 }
 
-test("catalogue embed (goodstream) is sandboxed directly, not shielded", async () => {
-  const res = await wrap("https://goodstream.cc/embed/AbC123xYz");
-  assertShielded(res, "https://goodstream.cc/embed/AbC123xYz");
-});
-
-test("catalogue play page is sandboxed directly", async () => {
-  const res = await wrap("https://holly-resolver.aayushjoshi592.workers.dev/?play=1&id=42");
-  assertShielded(res, "holly-resolver.aayushjoshi592.workers.dev");
-});
-
-test("vidsrc unwrap races in parallel and sandboxes the inner", async () => {
+test("holly play page proxied: popup config stripped, SW same-origin, open neutered", async () => {
   const realFetch = globalThis.fetch;
-  let vsCalls = 0;
-  globalThis.fetch = async (url) => {
-    const u = String(url);
-    if (u.includes("vs_src.php")) {
-      vsCalls++;
-      await new Promise((r) => setTimeout(r, 300)); // slow mint
-      return { ok: true, json: async () => ({ src: "https://inner.example/embed/xyz" }) };
-    }
-    return { ok: true, text: async () => "<html>player</html>" }; // inner probe
-  };
+  globalThis.fetch = async () => ({ ok: true, text: async () =>
+    `<html><head><script src="https://iamcdn.net/player-v5/abyssplayer.js"></script></head><body><div id="player"></div>` +
+    `<script>const options={worker:'/sw.import.v5.js',retireWorkers:['/sw.import.js','/sw.import.v3.js'],setup:{advertising:{popup:{urls:['about:blank'],order:'random',playClicks:2,onExitFullscreen:true,method:'anchor'},adblock:{action:'limit'}}}};</script></body></html>` });
   try {
-    const t0 = Date.now();
-    const res = await wrap("https://vidsrc.me/embed/movie/603?autoplay=1");
-    const dt = Date.now() - t0;
-    assertShielded(res, "https://inner.example/embed/xyz");
-    assert.ok(vsCalls >= 2, "unwrap attempts started in parallel, got " + vsCalls);
-    assert.ok(dt < 750, "parallel unwrap, not sequential 3x300ms+: " + dt + "ms");
+    const res = await wrap({ vswrap: "https://holly-resolver.aayushjoshi592.workers.dev/?play=1&title=X&year=2008" });
+    assertNoSandboxNoPopup(res);
+    assert.match(res.body, /advertising:\{\}/);
+    assert.ok(!/playClicks:2|onExitFullscreen:true/.test(res.body), "popup config gone");
+    assert.match(res.body, /\/api\/stream\?vssw=1/);
+    assert.match(res.body, /retireWorkers: \[\]/);
+    assert.match(res.body, /window\.open=function\(\)\{return null\}/);
+    assert.match(res.body, /abyssplayer\.js/, "player kept");
   } finally { globalThis.fetch = realFetch; }
 });
 
-test("unwrap failure still sandboxes the outer (never unsandboxed shield)", async () => {
+test("vidsrc proxied player: correct Referer chain, ad script stripped, gate via vsproxy, cc kept", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url); seen.push([u, (opts.headers || {}).Referer || ""]);
+    if (u.includes("vs_src.php")) return { ok: true, json: async () => ({ src: "https://inner.example/embed/movie/603?vs=tok&autoplay=1" }) };
+    if (u.includes("/embed/movie/603")) return { ok: true, text: async () =>
+      `<html><head></head><body><script>window.CFG={"playerUrl":"/embed/player/movie/603?vs=tok2&autoplay=1"};</script></body></html>` };
+    if (u.includes("/embed/player/movie/603")) return { ok: true, text: async () =>
+      `<html><head><link rel="stylesheet" href="/embed/iframe_player/assets/player.css"></head><body>` +
+      `<script src="https://vidsrc.sh/assets/adcheck.js"></script>` +
+      `<script data-ssr="1" async src="//hs.vodkasgnetums.cyou/r6b34099a80fb8/131608"></script>` +
+      `<video id="video"></video><button id="ccBtn" aria-label="Subtitles"></button>` +
+      `<script>window.CONFIG={"turnstileVerify":"/embed/verify.php","cstBase":"/vs_captcha/public","spinnerSrc":"/embed/iframe_player/rings.svg?v=1"};</script>` +
+      `<script src="/embed/iframe_player/assets/subtitles.js"></script></body></html>` };
+    return { ok: false, text: async () => "", json: async () => null };
+  };
+  try {
+    const res = await wrap({ vswrap: "https://vidsrc.me/embed/movie/603?autoplay=1" });
+    assertNoSandboxNoPopup(res);
+    assert.ok(!/vodkasgnetums|adcheck/.test(res.body), "popunder/ad scripts stripped");
+    assert.match(res.body, /ccBtn/, "subtitle button kept");
+    assert.match(res.body, /subtitles\.js/, "subtitle bundle kept");
+    assert.match(res.body, /vsproxy=inner\.example&path=%2Fembed%2Fverify\.php/, "gate verify proxied");
+    assert.match(res.body, /"cstBase":"\/vs_captcha\/public"/, "captcha base untouched");
+    assert.match(res.body, /<base href="https:\/\/inner\.example\/">/);
+    assert.match(res.body, /window\.open=function\(\)\{return null\}/);
+    assert.ok(seen.some(([u, r]) => u.includes("vs_src.php") && r === "https://vidsrc.sh/embed/movie/603?autoplay=1"), "mint Referer is outer embed host");
+    assert.ok(seen.some(([u, r]) => u.includes("/embed/player/") && r === "https://inner.example/"), "player Referer is inner origin");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("unwrap failure falls back to UNSANDBOXED shielded outer, never sandboxed dead frame", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: false, json: async () => null, text: async () => "" });
   try {
-    const res = await wrap("https://vidsrc.me/embed/tv/1399/1/2");
-    assertShielded(res, "https://vidsrc.me/embed/tv/1399/1/2");
-    assert.match(res.body, /location\.reload\(\);},2500\)/); // fresh re-mint once
+    const res = await wrap({ vswrap: "https://vidsrc.me/embed/tv/1399/1/2" });
+    assertNoSandboxNoPopup(res);
+    assert.match(res.body, /src="https:\/\/vidsrc\.me\/embed\/tv\/1399\/1\/2"/);
+    assert.match(res.body, /id="s"/, "click shield present");
+    assert.match(res.body, /addEventListener\('blur'/, "shield re-arms after popunder blur");
   } finally { globalThis.fetch = realFetch; }
 });
 
-test("expired-session inner is rejected, outer stays sandboxed", async () => {
+test("goodstream proxied with base + open blocker; fetch failure shielded outer", async () => {
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => String(url).includes("vs_src.php")
-    ? { ok: true, json: async () => ({ src: "https://inner.example/embed/xyz" }) }
-    : { ok: true, text: async () => "<html>Session expired</html>" };
+  globalThis.fetch = async () => ({ ok: true, text: async () =>
+    `<html><head></head><body><video></video><!--xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx--><script src="//hs.vodkasgnetums.cyou/abc/123"></script><script src="/player.js"></script></body></html>` });
   try {
-    const res = await wrap("https://vidsrc.sh/embed/movie/603");
-    assertShielded(res, "https://vidsrc.sh/embed/movie/603");
-    assert.ok(!res.body.includes("inner.example"), "expired inner not handed to browser");
+    const res = await wrap({ vswrap: "https://goodstream.cc/embed/AbC123xYz" });
+    assertNoSandboxNoPopup(res);
+    assert.ok(!/vodkasgnetums/.test(res.body));
+    assert.match(res.body, /<base href="https:\/\/goodstream\.cc\/">/);
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("vsproxy forwards gate POST with inner Referer/Origin; bad params rejected", async () => {
+  const realFetch = globalThis.fetch;
+  let seen = null;
+  globalThis.fetch = async (url, opts) => { seen = [String(url), opts]; return { status: 200, headers: { get: () => "application/json" }, text: async () => '{"ok":true}' }; };
+  try {
+    const res = mockRes();
+    await handler({ method: "POST", query: { vsproxy: "inner.example", path: "/embed/verify.php" },
+      headers: { "content-type": "application/x-www-form-urlencoded" }, body: "token=x&ticket=y", socket: {} }, res);
+    assert.equal(res.code, 200);
+    assert.equal(seen[0], "https://inner.example/embed/verify.php");
+    assert.equal(seen[1].headers.Referer, "https://inner.example/");
+    assert.equal(seen[1].body, "token=x&ticket=y");
+    const bad = await wrap({ vsproxy: "inner.example", path: "/admin/secret" });
+    assert.equal(bad.code, 400);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("vssw serves abyss SW from this origin", async () => {
+  const res = await wrap({ vssw: "1" });
+  assert.equal(res.code, 200);
+  assert.match(res.body, /abyssplayer\.sw\.js/);
+  assert.equal(res.headers["service-worker-allowed"], "/");
 });
 
 test("non-allowlisted targets are rejected", async () => {
@@ -93,7 +134,7 @@ test("non-allowlisted targets are rejected", async () => {
     "http://goodstream.cc/embed/AbC123",
     "https://vidsrc.me/embed/movie/abc",
   ]) {
-    const res = await wrap(bad);
+    const res = await wrap({ vswrap: bad });
     assert.equal(res.code, 400, bad);
   }
 });

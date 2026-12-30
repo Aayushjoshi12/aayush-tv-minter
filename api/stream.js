@@ -47,8 +47,8 @@ function rateLimited(req, limitPerMin, burst, scope) {
 const DDMINT = new Map(); // slug -> {at, token, k, manifest}
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && (req.query.ddredeem || req.query.ddmint))) return res.status(405).json({error:"method not allowed"});
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  if (req.method !== "GET" && req.method !== "OPTIONS" && !(req.method === "POST" && (req.query.ddredeem || req.query.ddmint || req.query.vsproxy))) return res.status(405).json({error:"method not allowed"});
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
@@ -169,6 +169,57 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
+  // Movies Server 5 ad-strip (30 Dec 2026): direct player embed
+  // had a popunder and stayed paused. Two root causes: no
+  // autoPlay param (player default is false, so the Play click
+  // was the ad trigger) and no shield in front of the embed.
+  // This wrapper forces autoPlay=true on the player origin and
+  // puts a first-click shield over an UNSANDBOXED inner iframe:
+  // the player refuses sandboxed frames ("Please Disable
+  // Sandbox") and stays paused, so sandboxing it (the Server 8
+  // vswrap fix) would break playback here. The shield absorbs
+  // the first click, auto-removes as soon as PLAYER_EVENT
+  // reports playing/timeupdate (controls then reach the player
+  // directly: pause/seek/subtitle/settings/fullscreen), and
+  // re-arms once if a popunder steals focus (window blur)
+  // before playback starts. CSP pins framing to the player
+  // origin only. Usage: /api/stream?vfwrap=<player url>
+  if (req.query.vfwrap) {
+    let target = "";
+    try {
+      const t = new URL(String(req.query.vfwrap));
+      if (t.protocol === "https:" && !t.username && !t.password && !t.port &&
+          (t.hostname === "player.vidfast.vc" || t.hostname === "vidfast.vc") &&
+          /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) {
+        target = "https://player.vidfast.vc" + t.pathname + "?autoPlay=true";
+      }
+    } catch { /* bad url below */ }
+    if (!target) return res.status(400).json({ error: "bad vfwrap param" });
+    const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
+      + "<link rel=\"preconnect\" href=\"https://player.vidfast.vc\"><link rel=\"dns-prefetch\" href=\"https://player.vidfast.vc\">"
+      + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe id=\"p\" src=\"" + esc + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>"
+      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),playing=false,rearmed=false;"
+      + "function drop(){if(s){s.remove();s=null}}"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();drop()});"
+      + "window.addEventListener('message',function(e){if(e.source!==p.contentWindow)return;"
+      + "var d=e.data&&e.data.data;var ev=d&&d.event;"
+      + "if(ev==='playing'||ev==='timeupdate'||(d&&d.paused===false)){playing=true;drop()}"
+      + "try{parent.postMessage(e.data,'*')}catch(x){}});"
+      + "window.addEventListener('blur',function(){if(playing||rearmed||s)return;rearmed=true;"
+      + "s=document.createElement('div');s.id='s';s.style.cssText='position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer';"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();drop()});document.body.appendChild(s)});"
+      + "setTimeout(function(){if(playing)drop()},15000);"
+      + "</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-src https://player.vidfast.vc; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+    return res.status(200).send(html);
+  }
+
+
   // Premium wrapper + native mint (6 Dec 2026, Eurosport ads):
   // matchora.st/cdnlivetv.tv detect ANY ancestor sandbox (PDF-plugin
   // test / document.domain throw), so a sandboxed outer iframe can
@@ -200,115 +251,200 @@ export default async function handler(req, res) {
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
   }
-  // Movies Server 8 / Server 7 embed ad-strip (30 Dec v4):
-  // EVERY inner player plays in a sandboxed iframe
-  // (allow-scripts+same-origin+presentation, NO allow-popups /
-  // allow-top-navigation), so the browser blocks popup/popunder
-  // ads on EVERY control click — play, seek, subtitle, audio,
-  // settings, fullscreen — while the click still reaches the
-  // control. A transparent click shield cannot do this: shield
-  // clicks never reach the player's popunder counter, so the
-  // first real clicks (e.g. the subtitle button) still fired it
-  // (reported: subtitle click opened an AliExpress popunder).
-  //  - catalogue embed (goodstream) IS a Server 8 path — the
-  //    resolver returns it as the catalogue copy — so it is
-  //    sandboxed directly now, not shielded/unsandboxed.
-  //  - catalogue play page: sandboxed directly.
-  //  - vidsrc outer page detects sandbox (sbx.js redirects), so
-  //    unwrap it server-side via its vs_src.php JSON to the
-  //    inner player and sandbox that; the outer ad script never
-  //    loads. Unwrap attempts race IN PARALLEL (30 Dec speed):
-  //    sequential 3x (4s vs_src + 3.5s inner probe) could hold
-  //    the wrapper ~20s before the iframe was even served — the
-  //    reported 20s buffering. Parallel first-good-inner wins,
-  //    worst case ~2.5s. If every unwrap fails, the outer still
-  //    loads SANDBOXED (never unsandboxed/shielded) and the
-  //    wrapper reloads once for a fresh mint: no popunder path
-  //    exists in this wrapper at all.
-  // Session refresh (29 Dec v3, kept): never swap a loaded
-  // inner to an unsandboxed original; only a never-alive inner
-  // reloads the wrapper once for a fresh sandboxed session.
+  // Movies Server 8 embed ad-strip (30 Dec v5): NO sandbox on
+  // any path. v4 sandboxed every inner frame and the embed was
+  // BLOCKED, proven live 30 Dec:
+  //  - vidsrc outer sbx.js redirects any sandboxed frame to
+  //    /sandbox.php (document.domain throw detector), and the
+  //    unwrapped inner session is Referer-bound to the outer
+  //    embed host (vidsrc.sh): minter probe (Referer vidsrc.me)
+  //    and the browser (Referer minter) both got 403 "Session
+  //    expired", so unwrap fell back to the sandboxed outer =
+  //    blocked page, no picture.
+  //  - catalogue play page (abyss) registers a service worker
+  //    to serve segments; sandboxed documents cannot register
+  //    one, so playback never starts.
+  // v5 instead PROXIES the player page server-side (correct
+  // Referer chain minted here), strips the popunder/ad code
+  // (vidsrc player: hs.* Adcash script + adcheck; abyss:
+  // advertising.popup config), and injects a first script that
+  // neuters window.open / target=_blank anchors, so subtitle /
+  // audio / settings / seek clicks reach the controls and can
+  // never open the AliExpress popunder. No sandbox = controls,
+  // subtitle menu, fullscreen and the abyss SW all work.
+  // Gate/verify POSTs and the abyss SW are proxied through
+  // this origin (vsproxy/vssw below) so ticket IP + CORS line
+  // up. If the proxy path cannot produce a player at all, fall
+  // back to the UNSANDBOXED outer behind a re-arming click
+  // shield (pmwrap pattern): picture beats a blocked page,
+  // never a sandboxed dead frame.
+  const VS_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
+  const vsEsc = (u) => String(u).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  // First-script shim for proxied player pages: popunder-proof
+  // every control click, report alive to the site, and (vidsrc
+  // only) fall back to the shielded outer on a hard gate error.
+  const vsShim = (fbUrl) => "<script>(function(){"
+    + "try{window.open=function(){return null}}catch(e){}"
+    + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[target=\"_blank\"],a[href^=\"http\"]'):null;if(a&&a.hostname!==location.hostname){e.preventDefault();e.stopPropagation();}},true);"
+    + "function post(m){try{parent.postMessage({vswrap:m},'*')}catch(e){}}"
+    + "window.addEventListener('load',function(){post('loaded')});"
+    + "var iv=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){post('alive');clearInterval(iv);}},1000);"
+    + (fbUrl ? "var fb=" + JSON.stringify(fbUrl) + ";var n=0;var chk=setInterval(function(){var v=document.querySelector('video');if(v&&!v.paused&&v.currentTime>0){clearInterval(chk);return;}"
+      + "var t=document.body?(document.body.innerText||''):'';"
+      + "if(/verification failed|invalid sitekey|110200|session expired/i.test(t)){clearInterval(chk);try{if(sessionStorage.getItem('vsfb'))return;sessionStorage.setItem('vsfb','1');}catch(e){}location.replace(fb);}"
+      + "if(++n>40)clearInterval(chk);},1000);" : "")
+    + "})();</" + "script>";
+  const vsStripAds = (html) => html
+    // external ad/popunder scripts (Adcash hs.*, aclib, adcheck,
+    // disable-devtool): player bundles are relative or known CDNs
+    .replace(/<script[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (m, src) =>
+      /adcheck|disable-devtool|aclib|adcash|popunder|hs\.[a-z0-9.-]+\/[a-z0-9]+\/\d+/i.test(src) ? "" : m)
+    .replace(/<script[^>]*data-ssr[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, (m) =>
+      /aclib|runPop|runBanner|zoneId/.test(m) && m.length < 5000 ? "" : m);
+  const vsServe = (html) => {
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).send(html);
+  };
+  const vsShieldedOuter = (target) => {
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe id=\"p\" src=\"" + vsEsc(target) + "\" loading=\"eager\" fetchpriority=\"high\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
+      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
+      + "<script>var p=document.getElementById('p'),s=document.getElementById('s'),n=0,rearmed=false;"
+      + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
+      + "s.addEventListener('pointerdown',function(e){e.preventDefault();n++;if(n>=3){s.style.display='none';}});"
+      + "window.addEventListener('blur',function(){if(rearmed||n<3)return;rearmed=true;setTimeout(function(){n=2;s.style.display='block';},1200);});"
+      + "</" + "script></body></html>";
+    return vsServe(html);
+  };
+  // Abyss service worker, served from this origin (SW must be
+  // same-origin as the proxied play page; scope /api/ covers it).
+  if (req.query.vssw) {
+    res.setHeader("Content-Type", "application/javascript; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Service-Worker-Allowed", "/");
+    return res.status(200).send("self.importScripts('https://iamcdn.net/player-v5/abyssplayer.sw.js');");
+  }
+  // Gate/verify forwarder for the proxied vidsrc player: its
+  // relative /embed/*.php + /vs_captcha/* calls would CORS-fail
+  // cross-origin; forward with the inner Referer/Origin so the
+  // gate ticket (minted for this egress) verifies.
+  if (req.query.vsproxy) {
+    const host = String(req.query.vsproxy || "");
+    const path = String(req.query.path || "");
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(host) || host.includes("..") ||
+        !/^\/(embed|vs_captcha)\/[A-Za-z0-9_.\/-]+(\?[A-Za-z0-9_=&%+.\/-]*)?$/.test(path)) {
+      return res.status(400).json({ error: "bad vsproxy param" });
+    }
+    try {
+      let body = "";
+      if (typeof req.body === "string") body = req.body;
+      else if (req.body && typeof req.body === "object") body = new URLSearchParams(req.body).toString();
+      else if (req.method === "POST") { for await (const chunk of req) body += chunk; }
+      const r = await fetch("https://" + host + path, {
+        method: req.method === "POST" ? "POST" : "GET",
+        headers: { "User-Agent": VS_UA, Referer: "https://" + host + "/", Origin: "https://" + host,
+          ...(req.method === "POST" ? { "Content-Type": String(req.headers["content-type"] || "application/x-www-form-urlencoded") } : {}) },
+        ...(req.method === "POST" ? { body } : {}) });
+      const text = await r.text();
+      res.setHeader("Content-Type", r.headers.get("content-type") || "application/json; charset=UTF-8");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(r.status).send(text);
+    } catch { return res.status(502).json({ error: "vsproxy failed" }); }
+  }
   if (req.query.vswrap) {
     let target = "", kind = "";
     try {
       const t = new URL(String(req.query.vswrap));
       if (t.protocol === "https:" && !t.username && !t.password && !t.port) {
         if ((t.hostname === "vidsrc.me" || t.hostname === "vidsrc.sh") && /^\/embed\/(movie|tv)\/\d+(\/\d+\/\d+)?$/.test(t.pathname)) { target = t.href; kind = "vidsrc"; }
-        else if (t.hostname === "goodstream.cc" && /^\/embed\/[A-Za-z0-9_-]+$/.test(t.pathname)) { target = t.href; kind = "sandbox"; }
-        else if (t.hostname === "holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play") === "1") { target = t.href; kind = "sandbox"; }
+        else if (t.hostname === "goodstream.cc" && /^\/embed\/[A-Za-z0-9_-]+$/.test(t.pathname)) { target = t.href; kind = "goodstream"; }
+        else if (t.hostname === "holly-resolver.aayushjoshi592.workers.dev" && t.searchParams.get("play") === "1") { target = t.href; kind = "holly"; }
       }
     } catch {}
     if (!target) return res.status(400).json({ error: "bad vswrap param" });
-    const esc = (u) => u.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-    let inner = kind === "sandbox" ? target : "";
-    if (kind === "vidsrc") {
+    if (req.query.vsfb) return vsShieldedOuter(target);
+    const fetchT = async (url, opts, ms) => {
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), ms || 6000);
+      try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+      finally { clearTimeout(to); }
+    };
+    try {
+      if (kind === "holly") {
+        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } });
+        let html = r.ok ? await r.text() : "";
+        if (!/abyssplayer/.test(html)) return vsShieldedOuter(target);
+        html = vsStripAds(html)
+          .replace(/advertising:\s*\{popup:[\s\S]*?adblock:\s*\{action:\s*'limit'\}\}/, "advertising:{}")
+          .replace(/playClicks:\s*\d+/g, "playClicks:999999")
+          .replace(/onExitFullscreen:\s*true/g, "onExitFullscreen:false")
+          .replace(/retireWorkers:\s*\[[^\]]*\]/, "retireWorkers: []")
+          .replace(/\/sw\.import\.v5\.js/g, "/api/stream?vssw=1");
+        html = html.replace(/<head[^>]*>/i, (m) => m + vsShim(""));
+        return vsServe(html);
+      }
+      if (kind === "goodstream") {
+        const r = await fetchT(target, { headers: { "User-Agent": VS_UA, Referer: "https://balenshah.tech/movies.html" } });
+        let html = r.ok ? await r.text() : "";
+        if (!/<(video|iframe|script)/i.test(html) || html.length < 500) return vsShieldedOuter(target);
+        html = vsStripAds(html);
+        html = html.replace(/<head[^>]*>/i, (m) => m + '<base href="https://goodstream.cc/">' + vsShim(""));
+        return vsServe(html);
+      }
+      // vidsrc: mint + landing + player with the exact Referer
+      // chain the session is bound to, in parallel attempts.
       const m = new URL(target).pathname.match(/^\/embed\/(movie|tv)\/(\d+)(?:\/(\d+)\/(\d+))?$/);
-      const ctls = [];
+      const outerRef = "https://vidsrc.sh/embed/" + m[1] + "/" + m[2] +
+        (m[1] === "tv" ? "/" + (m[3] || 1) + "/" + (m[4] || 1) : "") + "?autoplay=1";
       const attempt = async (n) => {
         const api = "https://vidsrc.me/vs_src.php?type=" + m[1] + "&id=" + m[2] +
           (m[1] === "tv" ? "&season=" + (m[3] || 1) + "&episode=" + (m[4] || 1) : "") + "&autoplay=1&_=" + Date.now() + n;
-        const ctl = new AbortController(); ctls.push(ctl);
-        const to = setTimeout(() => ctl.abort(), 2500);
-        try {
-          const r = await fetch(api, { signal: ctl.signal, headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-            Referer: target, Accept: "application/json" } });
-          const d = r.ok ? await r.json().catch(() => null) : null;
-          if (!d || typeof d.src !== "string") return "";
-          const iu = new URL(d.src);
-          if (!(iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
-              iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
-              /^\/(embed|e)\//.test(iu.pathname))) return "";
-          // Expired-session inner still loads (black): probe only
-          // the first chunk (1.5s cap) and re-mint instead of
-          // handing it to the browser. Probe failure = keep it.
-          try {
-            const pc = new AbortController(); ctls.push(pc);
-            const pt = setTimeout(() => pc.abort(), 1500);
-            const pr = await fetch(iu.href, { signal: pc.signal, headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-              Referer: target } });
-            clearTimeout(pt);
-            if (!pr.ok) return "";
-            let txt = "";
-            if (pr.body && pr.body.getReader) {
-              const rd = pr.body.getReader();
-              const first = await rd.read().catch(() => null);
-              if (first && first.value) txt = new TextDecoder().decode(first.value).slice(0, 65536);
-              try { await rd.cancel(); } catch {}
-            } else txt = (await pr.text()).slice(0, 65536);
-            if (/session[^<]{0,40}expired|expired[^<]{0,40}session|invalid session|session invalid/i.test(txt)) return "";
-          } catch (e) { if (e && e.name === "AbortError" && ctl.signal.aborted) return ""; }
-          return iu.href;
-        } catch { return ""; }
-        finally { clearTimeout(to); }
+        const r = await fetchT(api, { headers: { "User-Agent": VS_UA, Referer: outerRef, Accept: "application/json" } }, 3000);
+        const d = r.ok ? await r.json().catch(() => null) : null;
+        if (!d || typeof d.src !== "string") return null;
+        const iu = new URL(d.src);
+        if (!(iu.protocol === "https:" && !iu.username && !iu.password && !iu.port &&
+            iu.hostname !== "vidsrc.me" && iu.hostname !== "vidsrc.sh" &&
+            /^\/embed\/(movie|tv)\//.test(iu.pathname))) return null;
+        const lr = await fetchT(iu.href, { headers: { "User-Agent": VS_UA, Referer: outerRef } }, 4000);
+        const landing = lr.ok ? await lr.text() : "";
+        const pm = landing.match(/"playerUrl":"([^"]+)"/);
+        if (!pm) return null;
+        const playerUrl = new URL(JSON.parse('"' + pm[1] + '"'), iu.origin);
+        if (playerUrl.origin !== iu.origin) return null;
+        const pr = await fetchT(playerUrl.href, { headers: { "User-Agent": VS_UA, Referer: iu.origin + "/" } }, 4000);
+        const player = pr.ok ? await pr.text() : "";
+        if (!/id="video"|ccBtn/.test(player) || /session expired/i.test(player)) return null;
+        return { host: iu.hostname, origin: iu.origin, html: player };
       };
-      inner = await new Promise((resolve) => {
+      const got = await new Promise((resolve) => {
         let left = 3, done = false;
         for (let n = 0; n < 3; n++) attempt(n).then((u) => {
           if (done) return;
-          if (u) { done = true; ctls.forEach((c) => { try { c.abort(); } catch {} }); resolve(u); }
-          else if (--left === 0) resolve("");
-        }).catch(() => { if (!done && --left === 0) resolve(""); });
+          if (u) { done = true; resolve(u); }
+          else if (--left === 0) resolve(null);
+        }).catch(() => { if (!done && --left === 0) resolve(null); });
       });
-    }
-    const frameSrc = inner || target; // unwrap failed: outer, still sandboxed, reload-once below
-    let preconnect = "";
-    try { preconnect = "<link rel=\"preconnect\" href=\"" + esc(new URL(frameSrc).origin) + "\"><link rel=\"dns-prefetch\" href=\"" + esc(new URL(frameSrc).origin) + "\">"; } catch {}
-    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>" + preconnect + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
-      + "<iframe id=\"p\" src=\"" + esc(frameSrc) + "\" loading=\"eager\" fetchpriority=\"high\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen referrerpolicy=\"no-referrer-when-downgrade\"></iframe>"
-      + "<script>var p=document.getElementById('p'),alive=false,used=false;"
-      + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
-      + "window.addEventListener('message',function(e){if(e.source===p.contentWindow){alive=true;try{parent.postMessage({vswrap:'alive'},'*')}catch(x){}}});"
-      + "window.addEventListener('blur',function(){used=true;});"
-      + "setTimeout(function(){if(alive||used)return;"
-      + "try{if(sessionStorage.getItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40)))return;sessionStorage.setItem('vswrapFresh:'+location.search.length+':'+location.search.slice(-40),'1');}catch(e){return;}"
-      + "location.reload();}," + (inner ? 8000 : 2500) + ");"
-      + "</" + "script></body></html>";
-    res.setHeader("Content-Type", "text/html; charset=UTF-8");
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-src https:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
-    return res.status(200).send(html);
+      if (!got) return vsShieldedOuter(target);
+      const proxyBase = "/api/stream?vsproxy=" + encodeURIComponent(got.host) + "&path=";
+      let html = vsStripAds(got.html)
+        // relative gate/captcha/beacon endpoints -> this origin
+        .replace(/"(\/(?:embed|vs_captcha)\/[^"]*\.php[^"]*)"/g, (mm, p) => '"' + proxyBase + encodeURIComponent(p) + '"');
+      const fbUrl = "/api/stream?vswrap=" + encodeURIComponent(target) + "&vsfb=1";
+      // fetch/XHR/sendBeacon shim: any other relative call the
+      // player bundles make to the inner host goes via vsproxy
+      // (CORS + ticket IP), everything else untouched.
+      const fetchShim = "<script>(function(){var H=" + JSON.stringify(got.origin) + ",P=" + JSON.stringify(proxyBase) + ";"
+        + "function rw(u){try{var x=new URL(u,document.baseURI);if(x.origin===H&&/^\\/(embed|vs_captcha)\\//.test(x.pathname))return P+encodeURIComponent(x.pathname+x.search);}catch(e){}return u;}"
+        + "var f=window.fetch;window.fetch=function(u,o){return f.call(this,typeof u==='string'?rw(u):u,o)};"
+        + "var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=rw(u);return xo.apply(this,arguments)};"
+        + "if(navigator.sendBeacon){var sb=navigator.sendBeacon.bind(navigator);navigator.sendBeacon=function(u,d){return sb(rw(u),d)};}"
+        + "})();</" + "script>";
+      html = html.replace(/<head[^>]*>/i, (m2) => m2 + '<base href="' + vsEsc(got.origin) + '/">' + vsShim(fbUrl) + fetchShim);
+      return vsServe(html);
+    } catch { return vsShieldedOuter(target); }
   }
   // Native mint: matchora embed page carries a pass (var PP); its
   // /api/play/<id>?pp= returns a signed HLS URL (ready=false +

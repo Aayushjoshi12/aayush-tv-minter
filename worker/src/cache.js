@@ -44,7 +44,7 @@ const NEVER_PARAMS = new Set([
   "debug", "debug_token", "nopeer",
   // stream.js signed/wrapper family
   "id_stream", "ytlive", "ddmint", "ddnative", "ddredeem", "ddts",
-  "ddtest", "ddwrap", "pmnative", "pmwrap", "vrwrap", "vswrap", "variant",
+  "ddtest", "ddwrap", "pmnative", "pmwrap", "vrwrap", "vswrap", "vsproxy", "vssw", "vfwrap", "variant",
   // resolve-movie playback/download family
   "play", "watch", "astra", "nexus", "holly", "embed", "embedcheck",
   "loklok", "lokplay", "dl", "dlall", "green", "file", "debugdl",
