@@ -1833,7 +1833,7 @@ module.exports = async (req, res) => {
   // --- Wider catalog: ?catalog=1 (30 Dec 2026) ---
   // Union of show categories across every WP serial host (107 current
   // shows vs stale static catalog). Frontend merges into All Shows.
-  if (req.query.catalog) {
+  if (req.query.showcatalog) {
     const hosts = ["https://desiserialtv.co","https://yodesiserial.co",
       "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
     const shows = new Map();
