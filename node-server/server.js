@@ -6,7 +6,7 @@ const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 
-const NAMES = ["entertainment","latent","npltest","onexbet","resolve-movie","resolve","sources","stream"];
+const NAMES = ["entertainment","latent","npltest","onexbet","resolve-movie","resolve","sources","stream","ku-result"];
 const handlers = {};
 async function load() {
   for (const n of NAMES) {
