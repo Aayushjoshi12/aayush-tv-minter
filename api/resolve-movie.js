@@ -3860,7 +3860,7 @@ export default async function handler(req, res) {
       const d = await r.json();
       const metas = (Array.isArray(d && d.metas) ? d.metas : []).map((m) => {
         const o = {};
-        for (const f of ["imdb_id", "id", "name", "type", "year", "releaseInfo", "poster", "background", "imdbRating", "genres", "popularity"]) {
+        for (const f of ["imdb_id", "id", "moviedb_id", "name", "type", "year", "releaseInfo", "poster", "background", "imdbRating", "genres", "popularity"]) { // moviedb_id kept (31 Dec catalog merge): browse cards carry the TMDB id Servers 1-7/9-13 need, no title re-search on tap
           if (m && m[f] !== undefined) o[f] = m[f];
         }
         if (m && m.popularities && m.popularities.moviedb !== undefined) o.popularities = { moviedb: m.popularities.moviedb };
