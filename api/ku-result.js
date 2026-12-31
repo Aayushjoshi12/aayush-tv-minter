@@ -18,6 +18,11 @@
 // GET /api/ku-result?q=Some Name      name text search (master lists)
 // GET /api/ku-result?list=1           latest result notices + PDFs
 // &posts=N (default 8, max 30) result notices to scan.
+// &post=<id> (with q) scope the search to ONE chosen result notice
+// (id from ?list=1): only that notice's PDFs are scanned, so the
+// same roll in another program/semester cannot match. The response
+// then carries scoped=true + the chosen notice. Without post, the
+// behaviour above is unchanged.
 
 const POSTS_URL =
   "https://exam.ku.edu.np/?rest_route=/wp/v2/posts&per_page=40" +
@@ -69,6 +74,19 @@ function pdfsOf(post) {
 function isResultPost(p) {
   const t = plain(p.title && p.title.rendered);
   return /result/i.test(t) && !/cheating/i.test(t);
+}
+function noticeOf(p) {
+  return {
+    id: p.id, date: p.date, title: plain(p.title && p.title.rendered),
+    link: p.link, pdfs: pdfsOf(p),
+  };
+}
+// Chosen-notice id from ?post= : positive integer only, else null.
+function parsePostId(v) {
+  const s = String(v == null ? "" : v).trim();
+  if (!/^\d+$/.test(s)) return null;
+  const n = parseInt(s, 10);
+  return n > 0 ? n : null;
 }
 
 // ---- PDF OCR text layer -> lines per page ----
@@ -231,14 +249,30 @@ module.exports = async function handler(req, res) {
   const q = String((req.query && req.query.q) || "").trim();
   const listOnly = !!(req.query && req.query.list);
   const maxPosts = Math.min(30, Math.max(1, parseInt(req.query && req.query.posts, 10) || 8));
+  const postId = parsePostId(req.query && req.query.post);
+  if (req.query && req.query.post != null && String(req.query.post).trim() !== "" && !postId)
+    return json(res, 400, { ok: false, error: "post must be a result notice id from ?list=1" });
   try {
-    const r = await fetchT(POSTS_URL, 15000);
-    if (!r.ok) return json(res, 502, { ok: false, error: "KU exam site unreachable" });
-    const posts = (await r.json()).filter(isResultPost).slice(0, maxPosts);
-    const notices = posts.map((p) => ({
-      id: p.id, date: p.date, title: plain(p.title && p.title.rendered),
-      link: p.link, pdfs: pdfsOf(p),
-    }));
+    let notices;
+    if (postId && !listOnly) {
+      // Scoped: fetch exactly the chosen notice (works even when it
+      // has fallen out of the latest-notices window).
+      const oneUrl = "https://exam.ku.edu.np/?rest_route=/wp/v2/posts/" + postId +
+        "&_fields=id,date,link,title,content";
+      const r = await fetchT(oneUrl, 15000);
+      if (r.status === 404)
+        return json(res, 404, { ok: false, scoped: true, post: postId, error: "result notice not found" });
+      if (!r.ok) return json(res, 502, { ok: false, error: "KU exam site unreachable" });
+      const post = await r.json();
+      if (!post || post.id !== postId || !isResultPost(post))
+        return json(res, 404, { ok: false, scoped: true, post: postId, error: "result notice not found" });
+      notices = [noticeOf(post)];
+    } else {
+      const r = await fetchT(POSTS_URL, 15000);
+      if (!r.ok) return json(res, 502, { ok: false, error: "KU exam site unreachable" });
+      const posts = (await r.json()).filter(isResultPost).slice(0, maxPosts);
+      notices = posts.map(noticeOf);
+    }
     if (listOnly) return json(res, 200, { ok: true, notices });
     if (!q) return json(res, 400, { ok: false, error: "q required (roll, registration, or name)" });
 
@@ -263,6 +297,7 @@ module.exports = async function handler(req, res) {
       }
       for (const pg of pages) {
         const base = {
+          noticeId: notice.id,
           notice: notice.title, date: notice.date, link: notice.link,
           pdf, page: pg.page, heading: pg.heading,
         };
@@ -291,6 +326,8 @@ module.exports = async function handler(req, res) {
     }
     return json(res, 200, {
       ok: true, q, type: isReg ? "registration" : isRoll ? "roll" : "name",
+      scoped: !!postId,
+      ...(postId ? { post: postId, notice: notices[0] } : {}),
       scannedNotices: notices.length,
       scannedPdfs: scanned.filter((s) => s.pages.length).length,
       matches,
@@ -302,4 +339,4 @@ module.exports = async function handler(req, res) {
     return json(res, 502, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
   }
 };
-module.exports._test = { pdfPages, parsePdf, rollTokens, normDigits, coursesOf };
+module.exports._test = { pdfPages, parsePdf, rollTokens, normDigits, coursesOf, parsePostId, noticeOf, isResultPost };
