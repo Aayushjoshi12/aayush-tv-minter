@@ -11,12 +11,13 @@ import resolve from "../../api/resolve.js";
 import sources from "../../api/sources.js";
 import stream from "../../api/stream.js";
 import kuResult from "../../api/ku-result.js";
+import cinejoy from "../../api/cinejoy.js";
 import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
   "resolve-movie": resolveMovie, resolve, sources, stream,
-  "ku-result": kuResult,
+  "ku-result": kuResult, cinejoy,
 };
 const unwrap = (h) => (typeof h === "function" ? h : h && h.default);
 
