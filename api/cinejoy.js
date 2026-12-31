@@ -4,7 +4,7 @@
 //
 // GET /api/cinejoy?server=Light&tmdb=155
 // GET /api/cinejoy?server=Nebula&tmdb=224377&season=1&episode=1
-//   -> { ok, server, type, playlist, captions: [{url, language}] }
+//   -> { ok, server, type, playlist, captions: [{url, language, label, type}], skip }
 //   Resolve is sealed: fetch+cache crush.wasm, seal_request,
 //   POST /g (text/plain), AES-GCM decrypt (AAD "lumen-gate-v2").
 //   HTTP 404 from /g -> reload wasm (key rotation), retry once.
@@ -188,6 +188,33 @@ function proxyUrl(absUrl) {
   return "/api/cinejoy?proxy=" + encodeURIComponent(absUrl);
 }
 
+
+// Normalise whatever skip/chapter metadata the stream carries
+// (intro-skip / chapters shapes vary per server) into the site's
+// {intro:{start_sec,end_sec}, outro:{start_sec,end_sec}} form.
+function num(v) { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null; }
+function segOf(o) {
+  if (!o || typeof o !== "object") return null;
+  const start = num(o.start_sec ?? o.start ?? o.from ?? o.begin);
+  const end = num(o.end_sec ?? o.end ?? o.to ?? o.finish);
+  if (start == null || end == null || end <= start) return null;
+  return { start_sec: start, end_sec: end };
+}
+function skipOf(stream, data) {
+  const srcs = [stream, data].filter((x) => x && typeof x === "object");
+  let intro = null, outro = null;
+  for (const src of srcs) {
+    intro = intro || segOf(src["intro-skip"]) || segOf(src.introSkip) || segOf(src.intro) || segOf(src.skip_intro);
+    outro = outro || segOf(src["outro-skip"]) || segOf(src.outroSkip) || segOf(src.outro) || segOf(src.credits) || segOf(src.skip_outro);
+    const chapters = Array.isArray(src.chapters) ? src.chapters : [];
+    for (const ch of chapters) {
+      const title = String((ch && (ch.title || ch.name || ch.type)) || "").toLowerCase();
+      if (!intro && /intro|opening/.test(title)) intro = segOf(ch);
+      if (!outro && /outro|ending|credits/.test(title)) outro = segOf(ch);
+    }
+  }
+  return intro || outro ? { intro, outro } : null;
+}
 async function handleResolve(req, res) {
   const q = req.query || {};
   const server = SERVERS[String(q.server || "").trim().toLowerCase()];
@@ -229,6 +256,8 @@ async function handleResolve(req, res) {
       .map((c) => ({
         url: viaProxy ? proxyUrl(String(c.url)) : String(c.url),
         language: String(c.language || c.lang || ""),
+        label: String(c.label || c.name || ""),
+        type: /caption/i.test(String(c.type || "")) ? "captions" : "subtitles",
       }));
     return json(res, 200, {
       ok: true,
@@ -236,6 +265,7 @@ async function handleResolve(req, res) {
       type: String(stream.type || "hls"),
       playlist: viaProxy ? proxyUrl(String(stream.playlist)) : String(stream.playlist),
       captions,
+      skip: skipOf(stream, env && env.data),
     });
   } catch (e) {
     const msg = String((e && e.message) || e);
@@ -444,4 +474,4 @@ module.exports = async function handler(req, res) {
     return handleProxy(req, res, String(q.proxy));
   return handleResolve(req, res);
 };
-module.exports._test = { allowedProxyUrl, isPrivateHost, rewritePlaylist, sniffContentType, streamOf };
+module.exports._test = { allowedProxyUrl, isPrivateHost, rewritePlaylist, sniffContentType, streamOf, skipOf };
