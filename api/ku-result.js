@@ -208,6 +208,20 @@ async function getPdfPages(url) {
   pdfCache.set(url, { at: Date.now(), pages });
   return pages;
 }
+// Embedded OCR sometimes misreads a digit cleanly (12753 -> 12773).
+// In a sorted roll list, a token breaking order between neighbours
+// with exactly one missing number in the gap is almost certainly
+// that missing number: alias it, flagged repaired, never silent.
+function repairedAliases(rolls) {
+  const out = new Map(); // missing roll -> suspect token
+  const nums = rolls.map((r) => parseInt(r, 10));
+  for (let i = 1; i + 1 < rolls.length; i++) {
+    const prev = nums[i - 1], cur = nums[i], next = nums[i + 1];
+    if (prev < next && (cur <= prev || cur >= next) && next - prev === 2)
+      out.set(String(prev + 1), rolls[i]);
+  }
+  return out;
+}
 function sameRoll(a, b) {
   return a === b || a.replace(/^0+/, "") === b.replace(/^0+/, "");
 }
@@ -255,6 +269,9 @@ module.exports = async function handler(req, res) {
         if (isRoll && (pg.kind === "pass" || pg.kind === "subject-pass")) {
           if (pg.rolls.some((x) => sameRoll(x, q)))
             matches.push({ ...base, status: pg.kind, roll: q,
+              conflict: [...failRolls].some((x) => sameRoll(x, q)) });
+          else if (repairedAliases(pg.rolls).has(q))
+            matches.push({ ...base, status: pg.kind, roll: q, repaired: true,
               conflict: [...failRolls].some((x) => sameRoll(x, q)) });
         }
         if (isRoll || isReg) {
