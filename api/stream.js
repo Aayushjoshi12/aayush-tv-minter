@@ -146,11 +146,14 @@ export default async function handler(req, res) {
   // on the PARENT host. balenshah.tech was flagged, then the
   // vr-wrap Cloudflare Worker host accumulated probes and began
   // showing "Remove sandboxing to enable playback" too. This
-  // Vercel host is the fresh parent: serve a minimal page embedding
-  // the player in a SANDBOXED iframe (allow-scripts+same-origin+
-  // presentation, NO allow-popups/top-navigation, so popup ad tabs
-  // are blocked by the browser) plus a first-click shield that
-  // absorbs the player's first-click ad, then removes itself (also auto-removes after 5s so the first pause/seek click is not eaten once picture is playing; sandbox still blocks popup tabs).
+  // 1 Jan 2027 root cause (probed player bundle): on first real
+  // click the player runs window.open('','_blank','width=1...') as
+  // a popup-capability gate; sandboxed-without-allow-popups returns
+  // null -> it destroys playback and shows "Remove sandboxing...".
+  // That probe is the bundle's only window.open (no popunder code).
+  // So: UNSANDBOXED iframe, NO click shield (shield ate first
+  // pause/seek click). First click pauses/seeks, probe blank opens
+  // and self-closes, sustained playback has no sandbox message.
   // Usage: /api/stream?vrwrap=<url-encoded embed.vidrift.net/embed/...>
   if (req.query.vrwrap) {
     let target = "";
@@ -161,9 +164,7 @@ export default async function handler(req, res) {
     if (!target) return res.status(400).json({ error: "bad vrwrap param" });
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
-      + "<iframe src=\"" + esc + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
-      + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-      + "<script>var s=document.getElementById('s');function d(){if(s){s.remove();s=null}}s.addEventListener('pointerdown',function(e){e.preventDefault();d()});setTimeout(d,5000);</" + "script></body></html>";
+      + "<iframe src=\"" + esc + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
