@@ -290,6 +290,28 @@ export default async function handler(req, res) {
   // click never reaches the ad handler; Play/CC clicks after
   // it reach the controls. CSP pins framing to the one origin.
   // Usage: /api/stream?shieldwrap=<cinezo|vidlink|primesrc|vidprime embed url>
+
+  // Server 9 XPass data proxy (1 Jan 2027): stripped player page
+  // below is served from this origin, so its /data/<...> fetch
+  // (no CORS upstream) is rewritten here; forward with embed
+  // Referer. Allowlist: /data/(movie|tv)/... only.
+  if (req.query.xpassdata) {
+    const path = String(req.query.xpassdata || "");
+    if (!/^\/data\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?[A-Za-z0-9_=&%+.\/-]*)?$/.test(path))
+      return res.status(400).json({ error: "bad xpassdata param" });
+    try {
+      const r = await fetch("https://play.xpass.top" + path, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+          Referer: "https://play.xpass.top/", Origin: "https://play.xpass.top" },
+        signal: AbortSignal.timeout(15000) });
+      const buf = Buffer.from(await r.arrayBuffer());
+      res.setHeader("Content-Type", r.headers.get("content-type") || "text/plain; charset=UTF-8");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(r.status).send(buf);
+    } catch { return res.status(502).json({ error: "xpassdata failed" }); }
+  }
+
   if (req.query.shieldwrap) {
     let target = "", origin = "";
     try {
@@ -302,6 +324,44 @@ export default async function handler(req, res) {
       if (ok) { target = t.href; origin = t.origin; }
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad shieldwrap param" });
+    // Server 9 XPass ad-strip (1 Jan 2027, user saw ads): embed
+    // HTML carries exactly one ad script (tagivi popunder) plus
+    // Yandex/Histats trackers; absorb-1 shield only eats first
+    // click, later Play/CC clicks fire popunder. Sandbox is not
+    // an option (sandbox detector disables playback). So proxy
+    // the embed page server-side, strip ad/tracker scripts,
+    // base-pin player assets to upstream, rewrite /data fetch
+    // to xpassdata proxy above (no CORS upstream), and guard
+    // window.open/anchor popups. Player itself (JW + mainmini
+    // + subtitles) untouched = picture/controls/CC preserved.
+    // Any failure falls through to old shield iframe below.
+    if (origin === "https://play.xpass.top") {
+      try {
+        const r = await fetch(target, { headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+          Referer: "https://balenshah.tech/" }, signal: AbortSignal.timeout(8000) });
+        if (r.ok) {
+          let html = await r.text();
+          if (/vplayer|mainmini/.test(html)) {
+            html = html
+              .replace(/<script[^>]*src="https?:\/\/[^"]*(tagivi\.com|mc\.yandex\.ru|histats\.com)[^"]*"[^>]*><\/script>/gi, "")
+              .replace(/<!-- Yandex\.Metrika counter -->[\s\S]*?<!-- \/Yandex\.Metrika counter -->/gi, "")
+              .replace(/<!-- Histats\.com[\s\S]*?<!-- Histats\.com\s+END\s*-->/gi, "")
+              .replace(/var dataUrl="(\/data\/[^"]+)"/, (m, u) =>
+                'var dataUrl="/api/stream?xpassdata="+' + JSON.stringify(encodeURIComponent(u)));
+            const guard = "<script>(function(){window.open=function(){return{closed:false,close:function(){},focus:function(){},blur:function(){},document:{write:function(){},close:function(){}}}};"
+              + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a'):null;if(a&&(a.target==='_blank'||/^https?:\\/\\//.test(a.href||''))&&!(a.href||'').includes('play.xpass.top')){e.preventDefault();e.stopPropagation();}},true);"
+              + "var MO=window.MutationObserver;if(MO){new MO(function(ms){ms.forEach(function(m){m.addedNodes.forEach(function(n){if(n&&n.tagName==='SCRIPT'&&/tagivi|yandex|histats|onclickads|propeller|adsterra/i.test(n.src||''))n.remove();if(n&&n.tagName==='IFRAME'&&/tagivi|onclickads|propeller|adsterra/i.test(n.src||''))n.remove();});});}).observe(document.documentElement,{childList:true,subtree:true});}"
+              + "})();</" + "script>";
+            html = html.replace(/<head>/i, '<head><base href="https://play.xpass.top/">' + guard);
+            res.setHeader("Content-Type", "text/html; charset=UTF-8");
+            res.setHeader("Cache-Control", "no-store");
+            res.setHeader("X-Shieldwrap", "xpass-strip");
+            return res.status(200).send(html);
+          }
+        }
+      } catch { /* fall through to shield iframe */ }
+    }
     const esc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title>"
       + "<style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}#s{position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer}</style></head><body>"
