@@ -175,7 +175,7 @@ async function fetchUpstreamParallel(url, headers) {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 6000);
         try {
-          const up = await fetch(url, { headers, signal: ctrl.signal, cache: "no-store", cf: { cacheEverything: false, cacheTtl: 0 } });
+          const up = await fetch(url, { headers, signal: ctrl.signal });
           if (up.status === 429 || up.status >= 500) {
             try { await up.body.cancel(); } catch (_) {}
             throw new Error("upstream " + up.status);
