@@ -182,6 +182,7 @@ export default async function handler(req, res) {
         + "<iframe src=\"" + vrEsc + "\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe></body></html>";
       res.setHeader("Content-Type", "text/html; charset=UTF-8");
       res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Vrwrap", "fallback");
       return res.status(200).send(html);
     };
     try {
@@ -223,6 +224,7 @@ export default async function handler(req, res) {
         "default-src 'self' https://embed.vidrift.net; script-src 'unsafe-inline' https://embed.vidrift.net; " +
         "style-src 'unsafe-inline' https://embed.vidrift.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; " +
         "img-src * data: blob:; media-src * blob:; connect-src *; worker-src blob:; frame-src https:; base-uri https://embed.vidrift.net; form-action 'none'");
+      res.setHeader("X-Vrwrap", "proxy");
       return res.status(200).send(html);
     } catch { return vrFallback(); }
   }
