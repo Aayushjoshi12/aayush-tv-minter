@@ -163,6 +163,7 @@ function headingOf(lines) {
 }
 function classify(lines) {
   const text = lines.join(" ");
+  if (/re-?totaling|re-?evaluation/i.test(text) && /no change|grade/i.test(text)) return "retotal";
   if (/compartmental|GPA makeup/i.test(text)) return "compartment";
   if (/have failed|has failed/i.test(text)) return "fail";
   if (/passed in the following subject/i.test(text)) return "subject-pass";
@@ -212,17 +213,86 @@ function parsePdf(buf) {
         }
       }
     }
+    if (kind === "retotal") page.rows.push(...retotalRows(lines));
     return page;
   });
 }
-async function getPdfPages(url) {
+// Re-totaling / re-evaluation table rows, e.g.
+// "1 BAM I-II 039916-25 12022 GEM 231 Business Management F No change"
+// OCR may merge part into reg ("1039916-25") or garble part; reg is
+// recovered as the last 6 digits before -YY.
+function retotalRows(lines) {
+  const out = [];
+  for (const rawLine of lines) {
+    const line = String(rawLine).replace(/\t/g, " ").replace(/\s+/g, " ").trim();
+    const m = line.match(/\b(\d{4,7})\s+([A-Z]{2,4})\s?(\d{3})\s+(.+?)\s+([A-F][+-]?)\s+(No change|[A-F][+-]?)\s*$/i);
+    if (!m) continue;
+    const before = line.slice(0, m.index);
+    const regM = before.match(/(\d{6,7})\s*-\s*(\d{2})/);
+    const progM = before.match(/\b(BAM|BBA|BBS|BPH|MBE|MPPM|BE|BSc|BArch|BIT|MBBS|BDS)\b/i);
+    const partM = before.match(/\b(I{1,3}|IV|V)\s*-\s*(I{1,3}|IV|V)\b/);
+    const gradeBefore = m[5].toUpperCase();
+    const afterRaw = m[6];
+    const noChange = /no change/i.test(afterRaw);
+    const gradeAfter = noChange ? "No change" : afterRaw.toUpperCase();
+    const finalGrade = noChange ? gradeBefore : gradeAfter;
+    const passed = /^[A-D]/.test(finalGrade);
+    out.push({
+      reg: regM ? regM[1].slice(-6) + "-" + regM[2] : null,
+      roll: m[1],
+      program: progM ? progM[1].toUpperCase() : null,
+      part: partM ? partM[0].replace(/\s/g, "") : null,
+      courses: [m[2].toUpperCase() + " " + m[3]],
+      courseTitle: m[4].trim(),
+      gradeBefore, gradeAfter, finalGrade, passed,
+      verdict: "Re-totaling: " + m[2].toUpperCase() + " " + m[3] + " " + m[4].trim() +
+        " — grade " + gradeBefore + " before, " + gradeAfter + " after. " +
+        (passed ? "Final grade " + finalGrade + " — PASS in this course."
+                : "Final grade " + finalGrade + " — FAIL remains in this course."),
+      raw: line.slice(0, 200),
+    });
+  }
+  return out;
+}
+// Some re-totaling PDFs are pure scans with NO OCR text layer
+// (e.g. BAM 31 Dec 2026): pdfPages returns []. Fall back to a
+// public OCR API for these small notices only, cached as usual.
+async function ocrRetotalPages(pdfUrl) {
+  const body = new URLSearchParams({
+    apikey: "helloworld", url: pdfUrl, isTable: "true",
+    OCREngine: "2", isOverlayRequired: "false",
+  });
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const r = await fetch("https://api.ocr.space/parse/image", {
+      method: "POST", body, signal: ctrl.signal,
+      headers: { "User-Agent": UA },
+    });
+    if (!r.ok) return [];
+    const d = await r.json();
+    const text = d && d.ParsedResults && d.ParsedResults[0] &&
+      d.ParsedResults[0].ParsedText;
+    if (!text) return [];
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return [{ page: 1, kind: "retotal", heading: headingOf(lines),
+      rolls: [], rows: retotalRows(lines), lines }];
+  } catch { return []; } finally { clearTimeout(t); }
+}
+async function getPdfPages(url, hint) {
   const hit = pdfCache.get(url);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.pages;
   const r = await fetchT(url, 30000);
   if (!r.ok) throw new Error("pdf " + r.status);
   const buf = Buffer.from(await r.arrayBuffer());
   if (buf.length > MAX_PDF_BYTES) throw new Error("pdf too large");
-  const pages = parsePdf(buf);
+  let pages = parsePdf(buf);
+  if ((!pages.length || !pages.some((p) => p.rows && p.rows.length)) &&
+      /re-?total|re-?evaluation/i.test(String(hint || "") + " " + url) &&
+      buf.length < 3 * 1024 * 1024) {
+    const ocr = await ocrRetotalPages(url);
+    if (ocr.length && ocr[0].rows.length) pages = ocr;
+  }
   pdfCache.set(url, { at: Date.now(), pages });
   return pages;
 }
@@ -284,7 +354,7 @@ module.exports = async function handler(req, res) {
     const jobs = [];
     for (const n of notices) for (const pdf of n.pdfs) jobs.push({ notice: n, pdf });
     const scanned = await Promise.all(jobs.slice(0, 14).map(async (j) => {
-      try { return { ...j, pages: await getPdfPages(j.pdf) }; }
+      try { return { ...j, pages: await getPdfPages(j.pdf, j.notice.title) }; }
       catch (e) { return { ...j, pages: [], error: String(e.message || e) }; }
     }));
 
@@ -313,8 +383,13 @@ module.exports = async function handler(req, res) {
           for (const row of pg.rows) {
             const hit = (isRoll && row.roll && sameRoll(row.roll, q)) ||
                         (isReg && row.reg === qReg);
-            if (hit) matches.push({ ...base, status: pg.kind, roll: row.roll,
-              reg: row.reg, courses: row.courses,
+            if (hit) matches.push({ ...base,
+              status: pg.kind === "retotal" ? (row.passed ? "retotal-pass" : "retotal-fail") : pg.kind,
+              roll: row.roll, reg: row.reg, courses: row.courses,
+              ...(pg.kind === "retotal" ? { program: row.program, part: row.part,
+                courseTitle: row.courseTitle, gradeBefore: row.gradeBefore,
+                gradeAfter: row.gradeAfter, finalGrade: row.finalGrade,
+                passed: row.passed, verdict: row.verdict } : {}),
               conflict: row.roll ? [...passRolls].some((x) => sameRoll(x, row.roll)) : false });
           }
         }
@@ -339,4 +414,4 @@ module.exports = async function handler(req, res) {
     return json(res, 502, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
   }
 };
-module.exports._test = { pdfPages, parsePdf, rollTokens, normDigits, coursesOf, parsePostId, noticeOf, isResultPost };
+module.exports._test = { pdfPages, parsePdf, rollTokens, normDigits, coursesOf, parsePostId, noticeOf, isResultPost, retotalRows, classify };
