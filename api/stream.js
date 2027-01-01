@@ -150,7 +150,7 @@ export default async function handler(req, res) {
   // the player in a SANDBOXED iframe (allow-scripts+same-origin+
   // presentation, NO allow-popups/top-navigation, so popup ad tabs
   // are blocked by the browser) plus a first-click shield that
-  // absorbs the player's first-click ad and then removes itself.
+  // absorbs the player's first-click ad, then removes itself (also auto-removes after 5s so the first pause/seek click is not eaten once picture is playing; sandbox still blocks popup tabs).
   // Usage: /api/stream?vrwrap=<url-encoded embed.vidrift.net/embed/...>
   if (req.query.vrwrap) {
     let target = "";
@@ -163,7 +163,7 @@ export default async function handler(req, res) {
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
       + "<iframe src=\"" + esc + "\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
       + "<div id=\"s\" style=\"position:fixed;inset:0;z-index:9;background:transparent;cursor:pointer\"></div>"
-      + "<script>var s=document.getElementById('s');function d(){if(s){s.remove();s=null}}s.addEventListener('pointerdown',function(e){e.preventDefault();d()});</" + "script></body></html>";
+      + "<script>var s=document.getElementById('s');function d(){if(s){s.remove();s=null}}s.addEventListener('pointerdown',function(e){e.preventDefault();d()});setTimeout(d,5000);</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
     return res.status(200).send(html);
