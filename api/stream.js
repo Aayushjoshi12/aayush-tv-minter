@@ -302,7 +302,7 @@ export default async function handler(req, res) {
     try {
       const r = await fetch("https://play.xpass.top" + path, {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-          Referer: "https://play.xpass.top/", Origin: "https://play.xpass.top" },
+          Referer: "https://play.xpass.top/e" + path.replace(/^\/data/, "").split("?")[0], Origin: "https://play.xpass.top" },
         signal: AbortSignal.timeout(15000) });
       const buf = Buffer.from(await r.arrayBuffer());
       res.setHeader("Content-Type", r.headers.get("content-type") || "text/plain; charset=UTF-8");
@@ -349,7 +349,25 @@ export default async function handler(req, res) {
               .replace(/<!-- Histats\.com[\s\S]*?<!-- Histats\.com\s+END\s*-->/gi, "")
               .replace(/var dataUrl="(\/data\/[^"]+)"/, (m, u) =>
                 'var dataUrl="/api/stream?xpassdata="+' + JSON.stringify(encodeURIComponent(u)));
-            const guard = "<script>(function(){window.open=function(){return{closed:false,close:function(){},focus:function(){},blur:function(){},document:{write:function(){},close:function(){}}}};"
+            // Inline /data payload fetched in THIS invocation:
+            // token appears IP/referer-bound, a later separate
+            // xpassdata fetch returned 403 live. Guard below
+            // answers the player's dataUrl fetch from memory.
+            let inlineData = "";
+            try {
+              const dm = html.match(/xpassdata="\+ "([^"]+)"/) || html.match(/xpassdata="\+([^";]+)/);
+              const dpath = dm ? decodeURIComponent(dm[1].replace(/"/g, "")) : "";
+              if (/^\/data\//.test(dpath)) {
+                const dr = await fetch("https://play.xpass.top" + dpath, { headers: {
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                  Referer: target, Origin: "https://play.xpass.top" }, signal: AbortSignal.timeout(8000) });
+                if (dr.ok) inlineData = await dr.text();
+              }
+            } catch { /* proxy fallback remains */ }
+            const guard = "<script>(function(){var __xd=" + JSON.stringify(inlineData) + ";"
+              + "if(__xd){var F=window.fetch;window.fetch=function(i,o){var u=typeof i==='string'?i:(i&&i.url)||'';if(u.indexOf('xpassdata=')>-1)return Promise.resolve(new Response(__xd,{status:200,headers:{'Content-Type':'text/plain'}}));return F.call(this,i,o)};"
+              + "var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){this.__u=String(u);return XO.apply(this,arguments)};XMLHttpRequest.prototype.send=function(){if(this.__u&&this.__u.indexOf('xpassdata=')>-1){var x=this;setTimeout(function(){Object.defineProperty(x,'readyState',{value:4});Object.defineProperty(x,'status',{value:200});Object.defineProperty(x,'responseText',{value:__xd});Object.defineProperty(x,'response',{value:__xd});if(x.onreadystatechange)x.onreadystatechange();if(x.onload)x.onload();},0);return}return XS.apply(this,arguments)};}"
+              + "window.open=function(){return{closed:false,close:function(){},focus:function(){},blur:function(){},document:{write:function(){},close:function(){}}}};"
               + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a'):null;if(a&&(a.target==='_blank'||/^https?:\\/\\//.test(a.href||''))&&!(a.href||'').includes('play.xpass.top')){e.preventDefault();e.stopPropagation();}},true);"
               + "var MO=window.MutationObserver;if(MO){new MO(function(ms){ms.forEach(function(m){m.addedNodes.forEach(function(n){if(n&&n.tagName==='SCRIPT'&&/tagivi|yandex|histats|onclickads|propeller|adsterra/i.test(n.src||''))n.remove();if(n&&n.tagName==='IFRAME'&&/tagivi|onclickads|propeller|adsterra/i.test(n.src||''))n.remove();});});}).observe(document.documentElement,{childList:true,subtree:true});}"
               + "})();</" + "script>";
