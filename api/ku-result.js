@@ -90,35 +90,89 @@ function parsePostId(v) {
 }
 
 // ---- PDF OCR text layer -> lines per page ----
+// Two producer styles seen in KU notices:
+//  A) uncompressed streams, hex strings with absolute Tm positions
+//  B) FlateDecode streams, literal strings with relative Td moves
+// Both must parse, or whole programs silently vanish from search.
+function unescapePdfLit(t) {
+  return t.replace(/\\([()\\])/g, "$1").replace(/\\n/g, " ")
+    .replace(/\\r/g, " ").replace(/\\t/g, " ");
+}
+function linesFromStream(body) {
+  const items = [];
+  let m;
+  const hexRe = /1 0 0 1 ([\d.]+) ([\d.]+) Tm\s*<([0-9A-Fa-f]*)> Tj/g;
+  while ((m = hexRe.exec(body))) {
+    let t = "";
+    for (let i = 0; i + 1 < m[3].length; i += 2)
+      t += String.fromCharCode(parseInt(m[3].substr(i, 2), 16));
+    items.push({ y: Math.round(parseFloat(m[2])), x: parseFloat(m[1]), t });
+  }
+  if (!items.length) {
+    // Literal strings: track cumulative Td position.
+    let x = 0, y = 0;
+    const tokRe = /(-?[\d.]+)\s+(-?[\d.]+)\s+Td|\(((?:\\.|[^()\\])*)\)\s*Tj|\[((?:\\.|[^\]])*)\]\s*TJ/g;
+    while ((m = tokRe.exec(body))) {
+      if (m[1] !== undefined) { x += parseFloat(m[1]); y += parseFloat(m[2]); continue; }
+      let t = "";
+      if (m[3] !== undefined) t = unescapePdfLit(m[3]);
+      else if (m[4] !== undefined) {
+        const parts = m[4].match(/\(((?:\\.|[^()\\])*)\)/g) || [];
+        t = parts.map((q) => unescapePdfLit(q.slice(1, -1))).join("");
+      }
+      if (t) items.push({ y: Math.round(y), x, t });
+    }
+  }
+  if (!items.length) return null;
+  const lines = new Map();
+  for (const it of items) {
+    let key = null;
+    for (const k of lines.keys()) if (Math.abs(k - it.y) <= 3) { key = k; break; }
+    if (key === null) { key = it.y; lines.set(key, []); }
+    lines.get(key).push(it);
+  }
+  return [...lines.entries()].sort((a, b) => b[0] - a[0])
+    .map(([, v]) => v.sort((a, b) => a.x - b.x).map((i) => i.t).join(" ")
+      .replace(/\s+/g, " ").trim()).filter(Boolean);
+}
 function pdfPages(buf) {
   const s = buf.toString("latin1");
   const pages = [];
   const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
   let sm;
   while ((sm = streamRe.exec(s))) {
-    const body = sm[1];
-    if (!body.includes(" Tj") || !body.includes(" Tm")) continue;
-    const items = [];
-    const re = /1 0 0 1 ([\d.]+) ([\d.]+) Tm\s*<([0-9A-Fa-f]*)> Tj/g;
-    let m;
-    while ((m = re.exec(body))) {
-      let t = "";
-      const hex = m[3];
-      for (let i = 0; i + 1 < hex.length; i += 2)
-        t += String.fromCharCode(parseInt(hex.substr(i, 2), 16));
-      items.push({ y: Math.round(parseFloat(m[2])), x: parseFloat(m[1]), t });
-    }
-    if (!items.length) continue;
-    const lines = new Map();
-    for (const it of items) {
-      let key = null;
-      for (const k of lines.keys()) if (Math.abs(k - it.y) <= 3) { key = k; break; }
-      if (key === null) { key = it.y; lines.set(key, []); }
-      lines.get(key).push(it);
-    }
-    pages.push([...lines.entries()].sort((a, b) => b[0] - a[0])
-      .map(([, v]) => v.sort((a, b) => a.x - b.x).map((i) => i.t).join(" ")
-        .replace(/\s+/g, " ").trim()).filter(Boolean));
+    if (!sm[1].includes("Tj") && !sm[1].includes("TJ")) continue;
+    const lines = linesFromStream(sm[1]);
+    if (lines && lines.length) pages.push(lines);
+  }
+  return pages;
+}
+async function inflateBytes(bytes) {
+  for (const fmt of ["deflate", "deflate-raw"]) {
+    try {
+      const ds = new DecompressionStream(fmt);
+      const u8 = bytes instanceof Uint8Array ? bytes
+        : Uint8Array.from(String(bytes), (c) => c.charCodeAt(0) & 255);
+      const out = await new Response(
+        new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
+      return Buffer.from(out).toString("latin1");
+    } catch { /* try next */ }
+  }
+  return null;
+}
+// FlateDecode text streams (style B) are invisible to pdfPages.
+async function pdfPagesInflated(buf) {
+  const s = buf.toString("latin1");
+  const pages = [];
+  const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
+  let sm;
+  while ((sm = streamRe.exec(s))) {
+    const raw = sm[1].replace(/\r?\n$/, "");
+    if (raw.includes("Tj")) continue; // already handled uncompressed
+    const body = await inflateBytes(raw);
+    if (!body || (!body.includes("Tj") && !body.includes("TJ"))) continue;
+    const lines = linesFromStream(body);
+    if (lines && lines.length) pages.push(lines);
   }
   return pages;
 }
@@ -130,7 +184,18 @@ function normDigits(tok) {
 }
 function rollTokens(line) {
   // merge fragments like "1267 t," -> "12671", "r 2680" -> "12680"
-  const raw = line.split(/[\s,]+/).filter(Boolean);
+  let raw = line.split(/[\s,]+/).filter(Boolean);
+  // OCR splits a roll as "r 2303" / "I 2898" / "3208 I": rejoin a
+  // lone OCR-1 fragment with its 4-digit neighbour.
+  const joined = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (/^[tIlr|]$/.test(raw[i]) && /^\d{4}$/.test(raw[i + 1] || "")) {
+      joined.push(raw[i] + raw[i + 1]); i++;
+    } else if (/^\d{4}$/.test(raw[i]) && /^[tIlr|]$/.test(raw[i + 1] || "")) {
+      joined.push(raw[i] + raw[i + 1]); i++;
+    } else joined.push(raw[i]);
+  }
+  raw = joined;
   const merged = [];
   for (const tok of raw) {
     const clean = tok.replace(/[^0-9tIlrs|O]/g, "");
@@ -165,14 +230,19 @@ function classify(lines) {
   const text = lines.join(" ");
   if (/re-?totaling|re-?evaluation/i.test(text) && /no change|grade/i.test(text)) return "retotal";
   if (/compartmental|GPA makeup/i.test(text)) return "compartment";
-  if (/have failed|has failed/i.test(text)) return "fail";
+  // OCR garbles "failed" (lailed/fbllowing) — a Reg. No. table with
+  // course codes is a fail list whatever the heading OCR says.
+  if (/have failed|has failed|have lailed|failed in|lailed in/i.test(text)) return "fail";
+  if (/reg\.?\s*no/i.test(text) && /\d{6}\s*-\s*\d{2}/.test(text) &&
+      !/cleared all/i.test(text)) return "fail";
   if (/passed in the following subject/i.test(text)) return "subject-pass";
   if (/cleared all|successfully completed|have passed|passed in/i.test(text)) return "pass";
   return "notice";
 }
-function parsePdf(buf) {
+function parsePdf(buf) { return parsePdfPages(pdfPages(buf)); }
+function parsePdfPages(pagesIn) {
   let lastKind = "notice";
-  return pdfPages(buf).map((lines, i) => {
+  return pagesIn.map((lines, i) => {
     let kind = classify(lines);
     // Continuation pages have no heading: inherit previous kind
     // when they carry reg/roll rows.
@@ -185,8 +255,19 @@ function parsePdf(buf) {
       let after = false;
       for (const line of lines) {
         if (/ro[l1t]{2}\s*no|examination.*no\.?\s*:?$/i.test(line)) { after = true; continue; }
-        if (/^prof|controller|dhulikhel/i.test(line)) break;
+        // Header also says "Controller of Examinations" BEFORE the
+        // roll list — only stop at the footer once rolls started.
+        if (after && /^prof|controller|dhulikhel/i.test(line)) break;
         if (after) page.rolls.push(...rollTokens(line));
+      }
+      if (!page.rolls.length) {
+        // Garbled "Roll No." heading: take dense roll lines only,
+        // never date/phone/footer lines.
+        for (const line of lines) {
+          if (/date:|prof|controller|dhulikhel|fax|@|\+977/i.test(line)) continue;
+          const toks = rollTokens(line);
+          if (toks.length >= 3) page.rolls.push(...toks);
+        }
       }
       page.rolls = [...new Set(page.rolls)];
     }
@@ -257,7 +338,7 @@ function retotalRows(lines) {
 // Some re-totaling PDFs are pure scans with NO OCR text layer
 // (e.g. BAM 31 Dec 2026): pdfPages returns []. Fall back to a
 // public OCR API for these small notices only, cached as usual.
-async function ocrRetotalPages(pdfUrl) {
+async function ocrAnyPages(pdfUrl) {
   const body = new URLSearchParams({
     apikey: "helloworld", url: pdfUrl, isTable: "true",
     OCREngine: "2", isOverlayRequired: "false",
@@ -275,8 +356,7 @@ async function ocrRetotalPages(pdfUrl) {
       d.ParsedResults[0].ParsedText;
     if (!text) return [];
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    return [{ page: 1, kind: "retotal", heading: headingOf(lines),
-      rolls: [], rows: retotalRows(lines), lines }];
+    return parsePdfPages([lines]);
   } catch { return []; } finally { clearTimeout(t); }
 }
 async function getPdfPages(url, hint) {
@@ -287,11 +367,17 @@ async function getPdfPages(url, hint) {
   const buf = Buffer.from(await r.arrayBuffer());
   if (buf.length > MAX_PDF_BYTES) throw new Error("pdf too large");
   let pages = parsePdf(buf);
-  if ((!pages.length || !pages.some((p) => p.rows && p.rows.length)) &&
-      /re-?total|re-?evaluation/i.test(String(hint || "") + " " + url) &&
-      buf.length < 3 * 1024 * 1024) {
-    const ocr = await ocrRetotalPages(url);
-    if (ocr.length && ocr[0].rows.length) pages = ocr;
+  const useful = (ps) => ps.some((p) => (p.rolls && p.rolls.length) ||
+    (p.rows && p.rows.length));
+  if (!useful(pages)) {
+    const inflated = parsePdfPages(await pdfPagesInflated(buf));
+    if (useful(inflated)) pages = inflated;
+  }
+  if (!useful(pages) && buf.length < 5 * 1024 * 1024) {
+    // Pure scan, no text layer at all: OCR fallback for ANY result
+    // notice (pass/fail/retotal), not only re-totaling.
+    const ocr = await ocrAnyPages(url);
+    if (useful(ocr)) pages = ocr;
   }
   pdfCache.set(url, { at: Date.now(), pages });
   return pages;
@@ -414,4 +500,4 @@ module.exports = async function handler(req, res) {
     return json(res, 502, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
   }
 };
-module.exports._test = { pdfPages, parsePdf, rollTokens, normDigits, coursesOf, parsePostId, noticeOf, isResultPost, retotalRows, classify };
+module.exports._test = { pdfPages, pdfPagesInflated, parsePdf, parsePdfPages, rollTokens, normDigits, coursesOf, parsePostId, noticeOf, isResultPost, retotalRows, classify };
