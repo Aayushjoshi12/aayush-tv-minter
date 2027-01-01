@@ -321,7 +321,8 @@ export default async function handler(req, res) {
         ((t.hostname === "play.xpass.top" && /^\/e\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "vidlink.pro" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
          (t.hostname === "primesrc.me" && /^\/embed\/(movie|tv)$/.test(t.pathname) && /^\d+$/.test(t.searchParams.get("tmdb") || "")) ||
-         (t.hostname === "vidprime.top" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)));
+         (t.hostname === "vidprime.top" && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)) ||
+         ((t.hostname === "vidnest.fun" || t.hostname === "vidnest.org") && /^\/(movie\/\d+|tv\/\d+\/\d+\/\d+)$/.test(t.pathname)));
       if (ok) { target = t.href; origin = t.origin; }
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad shieldwrap param" });
@@ -388,9 +389,11 @@ export default async function handler(req, res) {
       + "<div id=\"s\"></div>"
       + "<script>var s=document.getElementById('s');"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "function rearm(){setTimeout(function(){s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}"
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
+      + "var p=document.getElementById('p');p.addEventListener('load',function(){setTimeout(function(){s.style.display='none';},3000);});setTimeout(function(){s.style.display='none';},12000);"
+      + "window.addEventListener('message',function(e){if(e.source!==p.contentWindow)return;var d=e.data;try{var ev=(d&&d.data&&d.data.event)||(d&&d.event)||(d&&d.type)||'';if(/play|timeupdate|progress|error/i.test(String(ev)))window.parent.postMessage({type:'atv-embed-progress',host:location.hostname,event:String(ev).slice(0,40)},'*');}catch(x){}});"
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
@@ -619,9 +622,11 @@ export default async function handler(req, res) {
       + "<script>var p=document.getElementById('p'),s=document.getElementById('s');"
       + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "function rearm(){setTimeout(function(){s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}"
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
+      + "var p=document.getElementById('p');p.addEventListener('load',function(){setTimeout(function(){s.style.display='none';},3000);});setTimeout(function(){s.style.display='none';},12000);"
+      + "window.addEventListener('message',function(e){if(e.source!==p.contentWindow)return;var d=e.data;try{var ev=(d&&d.data&&d.data.event)||(d&&d.event)||(d&&d.type)||'';if(/play|timeupdate|progress|error/i.test(String(ev)))window.parent.postMessage({type:'atv-embed-progress',host:location.hostname,event:String(ev).slice(0,40)},'*');}catch(x){}});"
       + "</" + "script></body></html>";
     return vsServe(html);
   };
