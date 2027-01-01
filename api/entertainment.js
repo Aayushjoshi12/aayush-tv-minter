@@ -175,7 +175,7 @@ async function fetchUpstreamParallel(url, headers) {
         const ctrl = new AbortController();
         const t = setTimeout(() => ctrl.abort(), 6000);
         try {
-          const up = await fetch(url, { headers, signal: ctrl.signal });
+          const up = await fetch(url, { headers, signal: ctrl.signal, cache: "no-store", cf: { cacheEverything: false, cacheTtl: 0 } });
           if (up.status === 429 || up.status >= 500) {
             try { await up.body.cancel(); } catch (_) {}
             throw new Error("upstream " + up.status);
@@ -1707,6 +1707,20 @@ async function globalSearch(q){
   let showList=[...shows.values()].filter((x)=>matches(x.name));
   epList.sort((a,b)=>(exact(b.show)-exact(a.show))||(Date.parse(b.date)-Date.parse(a.date)));
   showList.sort((a,b)=>(exact(b.name)-exact(a.name))||a.name.localeCompare(b.name));
+  // Placeholder filter: WP skins carry generated future/after-finale
+  // posts (BB19 Ep105/106 Apr 2026, finale was 7 Dec 2025). For an
+  // exact-match show, cross-check its real latest episode date via
+  // list-host category pages; drop search eps >45d newer than that.
+  for (const sh of showList.filter((x)=>exact(x.name)).slice(0,2)) {
+    try {
+      const pages = await Promise.all(LIST_HOSTS.slice(0,3).map((h)=>
+        fetchText(h+"/category/"+sh.slug+"/",{},6000).then((html)=>parseCategoryPage(html,h)).catch(()=>[])));
+      const real = pages.flat().map((e)=>Date.parse(e.date||"")).filter((t)=>!isNaN(t));
+      if (real.length) { const latestReal = Math.max(...real);
+        epList = epList.filter((e)=>!(exact(e.show) && Date.parse(e.date) > latestReal + 45*86400000)); }
+    } catch (_) {}
+  }
+  epList = epList.filter((e)=>!(Date.parse(e.date) > Date.now() + 36*3600000));
   const episodes=epList.slice(0,60);
   return {episodes,shows:showList.slice(0,60),count:episodes.length};
 }
@@ -1811,8 +1825,8 @@ module.exports = async (req, res) => {
     try {
       const epUrl2 = normalizeEpUrl(decodeURIComponent(req.query.stream));
       const part2 = Math.max(1, parseInt(req.query.part || "1", 10) || 1);
-      const CHUNK2 = 8 * 1024 * 1024;
-      const rm2 = (req.headers.range || "").match(/bytes=(\d*)-(\d*)/);
+      const CHUNK2 = 4 * 1024 * 1024;
+      const rm2 = (req.headers.range || req.query.range || "").match(/bytes=(\d*)-(\d*)/);
       let start2 = rm2 && rm2[1] !== "" ? Number(rm2[1]) : 0;
       const suffix2 = rm2 && rm2[1] === "" && rm2[2] !== "" ? Number(rm2[2]) : 0;
       const end2 = rm2 && rm2[2] !== "" ? Number(rm2[2]) : start2 + CHUNK2 - 1;
@@ -1922,20 +1936,26 @@ module.exports = async (req, res) => {
         if (!isVideo) { try{await reader.cancel();}catch(_){} if (att < candidates.length-1) { if (!serverCode) RESOLVE_CACHE.delete(ck2); else RESOLVE_CACHE.delete(ck2 + "|" + serverCode); continue; } return streamErrorHtml(res); }
         const tm2 = (up2.headers.get("content-range") || "").match(/\/(\d+)\s*$/);
         const total2 = tm2 ? Number(tm2[1]) : null;
-        const len2 = Number(up2.headers.get("content-length") || 0) || null;
+        // Upstream (streamlock) ignores Range end and returns to EOF;
+        // writing it all queues hundreds of MB in the Worker shim and
+        // truncates/freezes on seek. Cap to the requested chunk.
+        const want2 = Math.max(0, capped2 - start2 + 1);
         cors(res); res.statusCode = 206;
         res.setHeader("Content-Type", "video/mp4");
         res.setHeader("Accept-Ranges", "bytes");
-        if (len2) res.setHeader("Content-Length", String(len2));
-        if (total2) res.setHeader("Content-Range", "bytes " + start2 + "-" + (len2 ? start2+len2-1 : capped2) + "/" + total2);
+        res.setHeader("Content-Length", String(want2));
+        if (total2) res.setHeader("Content-Range", "bytes " + start2 + "-" + capped2 + "/" + total2);
         // CDN-cache range chunks (20 Dec 2026 transfer trim):
         // episode bytes are identical for every viewer, so repeat
         // views/seeks skip origin transfer. Vary: Range keys each
         // chunk separately.
         res.setHeader("Cache-Control", "public, max-age=0, s-maxage=86400, stale-while-revalidate=604800");
         res.setHeader("Vary", "Range");
-        res.write(head);
-        for (;;) { const { done, value } = await reader.read(); if (done) break; if (value) res.write(Buffer.from(value)); }
+        let sent2 = 0;
+        const writeCap = async (buf) => { if (sent2 >= want2) return; const slice = buf.subarray(0, want2 - sent2); sent2 += slice.length; const r = res.write(slice); if (r && r.then) await r; };
+        await writeCap(head);
+        while (sent2 < want2) { const { done, value } = await reader.read(); if (done) break; if (value) await writeCap(Buffer.from(value)); }
+        try { await reader.cancel(); } catch (_) {}
         return res.end();
       }
     } catch (e) { try { return streamErrorHtml(res); } catch(_){} }

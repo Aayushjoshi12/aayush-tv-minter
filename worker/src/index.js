@@ -117,8 +117,9 @@ async function runHandler(handler, request, url, ctx) {
     write(chunk) {
       const w = ensureStream();
       const bytes = typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
-      ctx.waitUntil(w.write(bytes).catch(() => {}));
-      return true;
+      const wp = w.write(bytes).catch(() => {});
+      ctx.waitUntil(wp);
+      return wp;
     },
     end(data) {
       if (streamResp) {
