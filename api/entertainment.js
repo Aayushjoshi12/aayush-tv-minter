@@ -1228,7 +1228,8 @@ async function listServers(epUrl, part) {
   // allSettled+15s cap returned NO servers, so no buttons showed.
   // Return whatever resolved within 8s.
   const done = [];
-  jobs.forEach((j) => j.then((v) => done.push(v), () => {}));
+  let settled = 0;
+  jobs.forEach((j) => j.then((v) => { done.push(v); settled++; }, () => { settled++; }));
   await Promise.race([Promise.allSettled(jobs),
     new Promise((r) => setTimeout(r, 6000))]);
   const servers = done;
@@ -1254,7 +1255,12 @@ async function listServers(epUrl, part) {
       (x.parts || [1]).some((pp) => !directParts.has(pp)));
   }
   const allParts = [...new Set(offered.flatMap((x) => x.parts || [1]))].sort((a, b) => a - b);
+  // Honest no-source verdict (1 Jan 2027): definitive only when every
+  // source answered and none resolved. A 6s partial empty list is
+  // inconclusive (slow source may still land) and must not label old.
+  const noSource = offered.length === 0 && settled >= jobs.length;
   return { servers: offered.map(({ms, ...rest}) => rest),
+           definitive: noSource, reason: noSource ? "no-source" : null,
            winner: offered.some((x) => x.code === winner) ? winner : (offered[0] && offered[0].code) || null,
            parts: allParts };
 }
@@ -1520,7 +1526,7 @@ module.exports = async (req, res) => {
       const out = await withDeadline(listServers(sUrl, Math.max(1, parseInt(req.query.part || "1", 10) || 1)), 15000);
       return json(res, 200, out, { "Cache-Control": "no-store" });
     } catch (e) {
-      return json(res, 200, { servers: [], winner: null }, { "Cache-Control": "no-store" });
+      return json(res, 200, { servers: [], winner: null, definitive: false, reason: "timeout" }, { "Cache-Control": "no-store" });
     }
   }
 
