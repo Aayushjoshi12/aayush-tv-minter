@@ -789,10 +789,16 @@ async function resolveViaApneTV(epUrl, part) {
       }
       if (epPageUrl) break;
     }
-    // All three hosts share one catalogue: a clean absence on the
-    // first reachable host is definitive — crawling the mirrors
-    // only delays the negative past the check deadline.
-    if (!epPageUrl && !inconclusive) break;
+    // Same-platform skins share one catalogue, but the WP hosts at
+    // the end of APNE_HOSTS carry a DIFFERENT catalogue (older /
+    // wider shows). A clean absence on a skin must not skip them
+    // (1 Jan 2027 audit: Bigg Boss 19 class shows never reached
+    // the WP legs). Only skip remaining skins of the same family.
+    if (!epPageUrl && !inconclusive && !wpHost) {
+      const rest = APNE_HOSTS.slice(APNE_HOSTS.indexOf(host) + 1);
+      if (!rest.some((h) => /gogoserial\.cc|yodesitv\.org\.in/.test(h))) break;
+      continue;
+    }
     if (!epPageUrl) continue;
     try {
       const page = await fetchText(epPageUrl, {}, 4000);
@@ -1365,7 +1371,7 @@ function parseLatestFeed(feedXml, numbers) {
 // Parallel across every source catalogue: WP skins, DTB mirrors,
 // ZDK, list-host search pages. Merged/deduped episodes+shows,
 // canonical episode links so existing FCFS race plays them.
-function parseSearchTitle(t){
+function parseSearchTitle(t){ t=String(t||"").replace(/&#\d+;/g," ").replace(/&[a-z]+;/gi," ");
   t=String(t||"").replace(/&amp;/g,"&").replace(/&#0?39;|&apos;/g,"'").trim();
   let m=t.match(/^(.*?)\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)\s+(\d{4})\b.*?(?:episode\s*(\d+))?/i);
   if(m) return {show:m[1].trim(),day:m[2],mon:m[3],year:m[4],episode:m[5]?Number(m[5]):null};
@@ -1409,8 +1415,19 @@ async function globalSearch(q){
       link:it.link&&/desitashan/.test(it.link)?it.link:"https://www.desitashan.su/"+showSlug+"-"+dateSlug+"-full-episode-other/",
       poster:it.poster||"",pubDate:it.date||""});
   }
-  const episodes=[...eps.values()].sort((a,b)=>Date.parse(b.date)-Date.parse(a.date)).slice(0,60);
-  return {episodes,shows:[...shows.values()].slice(0,60),count:episodes.length};
+  // Relevance (1 Jan 2027): "bigg boss 19" returned Bigg Boss 20.
+  // Every query token must appear in the show name; exact-name
+  // matches rank first. Honest empty beats the wrong show.
+  const qTokens=String(q||"").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const nameTokens=(n)=>String(n||"").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const matches=(n)=>{const t=nameTokens(n);return qTokens.every((x)=>t.includes(x));};
+  const exact=(n)=>nameTokens(n).join(" ")===qTokens.join(" ");
+  let epList=[...eps.values()].filter((e)=>matches(e.show));
+  let showList=[...shows.values()].filter((x)=>matches(x.name));
+  epList.sort((a,b)=>(exact(b.show)-exact(a.show))||(Date.parse(b.date)-Date.parse(a.date)));
+  showList.sort((a,b)=>(exact(b.name)-exact(a.name))||a.name.localeCompare(b.name));
+  const episodes=epList.slice(0,60);
+  return {episodes,shows:showList.slice(0,60),count:episodes.length};
 }
 
 module.exports = async (req, res) => {
@@ -1841,16 +1858,25 @@ module.exports = async (req, res) => {
         { "Cache-Control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" });
     const shows = new Map();
     await Promise.all(hosts.map(async (host) => {
-      try {
-        const cats = await fetchJson(host + "/wp-json/wp/v2/categories?per_page=100&_fields=name,slug,count", {}, 6000);
-        for (const c of (Array.isArray(cats) ? cats : [])) {
-          if (c && c.slug && c.count > 0 && !shows.has(c.slug))
-            shows.set(c.slug, { slug: c.slug, name: c.name, count: c.count });
-        }
-      } catch (_) {}
+      // Categories paginate at 100; shows beyond page 1 were
+      // missing from All Shows (1 Jan 2027 audit).
+      for (let pg = 1; pg <= 3; pg++) {
+        try {
+          const cats = await fetchJson(host + "/wp-json/wp/v2/categories?per_page=100&page=" + pg + "&_fields=name,slug,count", {}, 6000);
+          if (!Array.isArray(cats) || !cats.length) break;
+          for (const c of cats) {
+            if (c && c.slug && c.count > 0 && !shows.has(c.slug))
+              shows.set(c.slug, { slug: c.slug, name: c.name, count: c.count });
+          }
+          if (cats.length < 100) break;
+        } catch (_) { break; }
+      }
     }));
     const catalogData = { shows: [...shows.values()].sort((a,b)=>a.name.localeCompare(b.name)) };
-    globalThis.__showCatalog = { at: Date.now(), data: catalogData };
+    // Never cache an empty catalog: one bad-egress hour poisoned
+    // All Shows for an hour (live: 0 shows, 1 Jan 2027).
+    if (catalogData.shows.length)
+      globalThis.__showCatalog = { at: Date.now(), data: catalogData };
     return json(res, 200, catalogData,
       { "Cache-Control": "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" });
   }
@@ -1880,41 +1906,41 @@ module.exports = async (req, res) => {
       //    Short timeout so a slow API still leaves room for the fallback
       //    inside Vercel Hobby's 10s limit.
       const apiSlug = slug.split("/").pop();
-      // Bare slug = wider-catalog show: WP hosts answer fast, list
-      // hosts 502 slow (12s). Skip list hosts, go WP fallback below.
-      const listHosts = slug.includes("/") ? LIST_HOSTS : [];
-      for (const host of listHosts) {
-        if (episodes.length) break;
-        try {
-          const api = await fetchJson(
-            host + "/ajax_posts.php?category=" +
-              encodeURIComponent(apiSlug) + "&page=" + pageNum, {}, 3500);
-          if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
-            episodes = parseCategoryPage(api.posts, host);
-            const pag = typeof api.pagination === "string" ? api.pagination : "";
-            hasMore = /\/page\/\d+\//.test(pag) && /rel="next"|>Next</.test(pag);
-          }
-        } catch (_) {}
-        if (!episodes.length) {
+      // Race EVERY catalogue family in parallel (1 Jan 2027 audit:
+      // bare slugs skipped LIST_HOSTS, so 17/24 sampled catalog
+      // shows 502'd — Bigg Boss 19 exists on the listing skins but
+      // not on WP hosts, and vice versa for other shows). First
+      // non-empty answer wins; posters/guid links preferred when
+      // both answer, so list legs get a short head start only.
+      const ord = (n) => n + (n%10===1&&n%100!==11?"st":n%10===2&&n%100!==12?"nd":n%10===3&&n%100!==13?"rd":"th");
+      const listJobs = LIST_HOSTS.map(async (host) => {
+        for (const variant of slugVariants(apiSlug)) {
           try {
-            const html = await fetchText(host + catPath, {}, 4500);
-            episodes = parseCategoryPage(html, host);
-            hasMore = /\/page\/\d+\//.test(html) && /rel="next"|>Next</.test(html);
-          } catch (_) { /* next host */ }
+            const api = await fetchJson(
+              host + "/ajax_posts.php?category=" +
+                encodeURIComponent(variant) + "&page=" + pageNum, {}, 4000);
+            if (api && typeof api.posts === "string" && !api.posts.includes("empty-state")) {
+              const eps = parseCategoryPage(api.posts, host);
+              if (eps.length) return { episodes: eps, hasMore: /\/page\/\d+\//.test(api.pagination || "") && /rel="next"|>Next</.test(api.pagination || "") };
+            }
+          } catch (_) {}
+          try {
+            const html = await fetchText(host + "/category/" + variant + (pageNum > 1 ? "/page/" + pageNum + "/" : "/"), {}, 4500);
+            const eps = parseCategoryPage(html, host)
+              .filter((e) => (e.link || "").includes("/" + variant + "-"));
+            if (eps.length) return { episodes: eps, hasMore: /\/page\/\d+\//.test(html) && /rel="next"|>Next</.test(html) };
+          } catch (_) {}
         }
-      }
-      if (!episodes.length) {
-        // Wider catalog fallback (30 Dec): WP hosts category posts.
-        // Build desitashan-style link (show-date-full-episode-other)
-        // so every resolver incl. wpserials can play it.
-        const wpHosts = ["https://desiserialtv.co","https://yodesiserial.co",
-          "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
-        const ord = (n) => n + (n%10===1&&n%100!==11?"st":n%10===2&&n%100!==12?"nd":n%10===3&&n%100!==13?"rd":"th");
-        const wpJobs = wpHosts.map(async (host) => {
-          const eps = [];
+        throw new Error("none");
+      });
+      const wpHosts = ["https://desiserialtv.co","https://yodesiserial.co",
+        "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
+      const wpJobs = wpHosts.map(async (host) => {
+        const eps = [];
+        for (const variant of slugVariants(apiSlug)) {
           try {
-            const cats = await fetchJson(host + "/wp-json/wp/v2/categories?slug=" + encodeURIComponent(apiSlug) + "&_fields=id", {}, 5000);
-            if (!Array.isArray(cats) || !cats.length) throw new Error("none");
+            const cats = await fetchJson(host + "/wp-json/wp/v2/categories?slug=" + encodeURIComponent(variant) + "&_fields=id", {}, 5000);
+            if (!Array.isArray(cats) || !cats.length) continue;
             const posts = await fetchJson(host + "/wp-json/wp/v2/posts?categories=" + cats[0].id +
               "&per_page=20&page=" + pageNum + "&_fields=slug,date,title", {}, 6000);
             for (const post of (Array.isArray(posts) ? posts : [])) {
@@ -1923,19 +1949,26 @@ module.exports = async (req, res) => {
               const dateSlug = dm[1] + ord(Number(dm[1])).slice(String(dm[1]).length) + "-" + dm[2].toLowerCase() + "-" + dm[3];
               const d = new Date(post.date);
               eps.push({
-                show: apiSlug, channel: "Other",
+                show: variant, channel: "Other",
                 date: isNaN(d) ? "" : d.toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}),
-                episode: null, guid: "w" + post.slug.slice(0,15),
-                link: "https://www.desitashan.su/" + apiSlug + "-" + dateSlug + "-full-episode-other/",
+                episode: null,
+                // Unique per episode: slug.slice(0,15) collided for
+                // every episode of long-named shows (guid bug).
+                guid: "w" + require("crypto").createHash("sha1").update(variant + "|" + dateSlug).digest("hex").slice(0, 16),
+                link: "https://www.desitashan.su/" + variant + "-" + dateSlug + "-full-episode-other/",
+                url: "https://www.desitashan.su/" + variant + "-" + dateSlug + "-full-episode-other/",
                 title: (post.title && post.title.rendered) || "",
               });
             }
-            if (!eps.length) throw new Error("none");
-            return eps;
-          } catch (_) { throw new Error("none"); }
-        });
-        try { episodes = await Promise.any(wpJobs); hasMore = episodes.length >= 20; } catch (_) { episodes = []; }
-      }
+            if (eps.length) return { episodes: eps, hasMore: eps.length >= 20 };
+          } catch (_) {}
+        }
+        throw new Error("none");
+      });
+      try {
+        const winner = await Promise.any([...listJobs, ...wpJobs]);
+        episodes = winner.episodes; hasMore = winner.hasMore;
+      } catch (_) { episodes = []; }
       if (!episodes.length) throw new Error("no episodes on any list host");
       // Newest first, whichever path supplied the episodes: the API
       // returns its cards oldest-first (Dil Ki showed 24/25/26 Nov),
