@@ -234,9 +234,27 @@ function coursesOf(text) {
   return out;
 }
 function headingOf(lines) {
+  // Never show raw OCR sentences to students ("The fbllorving
+  // candidates... prescribed tbr the..."). Derive a clean program
+  // heading from the parts OCR reads reliably; if none, return ""
+  // (notice title is already shown separately).
+  const text = lines.join(" ").replace(/\s+/g, " ");
+  const school = (text.match(/School of (Science|Engineering|Management|Arts|Education|Law|Medical Sciences)/i) || [])[0];
+  let degree = (text.match(/(Bachelor|Master) of (?:Science|Engineering|Business Administration|Arts|Education|Law|Technology|Pharmacy|Architecture)(?:\s*\([^)]*\))?/i) || [])[0];
+  if (degree) degree = degree.replace(/\s+(First|Second|Third|Fourth|Fifth).*$/i, "").trim();
+  const prog = degree && degree.match(/\(([^)]*)\)/);
+  const yearSem = (text.match(/(First|Second|Third|Fourth|Fifth) Year (First|Second) Semester/i) || [])[0];
+  const parts = [];
+  if (school) parts.push(school.replace(/\b(?!of\b)\w/g, (c) => c.toUpperCase()).replace(/\bOf\b/, "of"));
+  if (degree) parts.push(degree.replace(/\s+/g, " "));
+  else if (prog) parts.push(prog[1]);
+  if (yearSem) parts.push(yearSem.replace(/\b\w/g, (c) => c.toUpperCase()));
+  if (parts.length) return [...new Set(parts)].join(" — ").slice(0, 300);
+  // Fallback: only keep a raw line if it has no garbled-looking words.
   const head = lines.filter((l) =>
-    /following|candidates|result of|compartmental|successfully|passed|cleared|failed/i.test(l) &&
-    !/controller|dhulikhel|prof\./i.test(l)).slice(0, 4);
+    /result of|compartmental/i.test(l) &&
+    !/controller|dhulikhel|prof\./i.test(l) &&
+    !/\b\w*[bcdfghjklmnpqrstvwxz]{4,}\w*\b/i.test(l.replace(/B\.?(E|Sc|Tech)\.?/gi, ""))).slice(0, 2);
   return head.join(" ").replace(/\s+/g, " ").slice(0, 300);
 }
 function classify(lines) {
