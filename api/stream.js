@@ -189,114 +189,37 @@ export default async function handler(req, res) {
       if (t.protocol==="https:" && !t.username && !t.password && !t.port && t.hostname === "embed.vidrift.net" && t.pathname.startsWith("/embed/")) target = t.href;
     } catch { /* bad url below */ }
     if (!target) return res.status(400).json({ error: "bad vrwrap param" });
-    // Ad-strip proxy (1 Jan 2027, Aayush: unsandboxed S4 has ads).
-    // Probed embed page (movie 155 + TV): ONE ad script in head,
-    // <script data-ssr onerror=fallback src=as.attrammed.rest/...>
-    // with onerror fallback vq.tubulesrecage.com — that script is
-    // the clickunder/banner layer. Player bundle has no ad domains.
-    // gateBlock is decided by the Referer of the embed fetch:
-    // CF Worker referer=false, balenshah/minter=true (measured).
-    // So fetch the embed HERE with the fresh-parent Referer, strip
-    // the ad script (and any external script not on the player
-    // host), inject a first-script window.open guard: the gate
-    // probe (''/about:blank) gets a dummy window with close() so
-    // the gate passes with NO real popup; every real ad open
-    // returns null. CSP script-src allowlist blocks re-injection.
-    // No sandbox anywhere, no shield: pause/seek first click works.
-    const vrEsc = target.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-    const vrFallback = () => {
-      // Client-side ad-strip (Worker egress fetch gets 403 "Embed
-      // this page in an iframe", measured X-Vrwrap fallback): the
-      // viewer's browser fetches the embed itself (CORS *, Referer
-      // = this fresh-parent Worker host => gateBlock:false), strips
-      // the attrammed/tubules ad script, injects base + window.open
-      // guard (dummy for gate probe, null for real ad opens), and
-      // plays it in an unsandboxed srcdoc iframe. Fetch failure
-      // falls back to the direct embed iframe (picture beats ads).
-      const guard = "(function(){"
-        +"var OF=window.fetch;function PX(u){try{var x=new URL(u,document.baseURI);if(x.hostname==='embed.vidrift.net'&&x.pathname.indexOf('/api/')===0)return location.origin+'/api/stream?vrproxy='+encodeURIComponent(x.pathname+x.search);}catch(e){}return null}"
-        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){var abs=new URL(u,document.baseURI).href;o=Object.assign({},o||{});o.credentials='omit';o.referrer=location.origin+'/';return OF(abs,o).then(function(r){return r.ok?r:OF(q,Object.assign({},o,{referrer:undefined}))}).catch(function(){return OF(q,o)});}return OF.apply(this,arguments)};"
-        +"try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var q=PX(u);if(q)arguments[1]=q;return XO.apply(this,arguments)};}catch(e){}"
-        +"try{var SB=navigator.sendBeacon&&navigator.sendBeacon.bind(navigator);if(SB)navigator.sendBeacon=function(u,d){var q=PX(u);return SB(q||u,d)};}catch(e){}"
-                + "function dummy(){var w={closed:false,close:function(){w.closed=true},focus:function(){},blur:function(){},postMessage:function(){},document:{write:function(){},writeln:function(){},close:function(){},open:function(){}},location:{href:'about:blank',replace:function(){},assign:function(){}}};return w}"
-        + "var NO=function(u){u=String(u||'');return (u===''||u==='about:blank')?dummy():null};"
-        + "try{Object.defineProperty(window,'open',{value:NO,writable:false,configurable:false})}catch(e){try{window.open=NO}catch(x){}}"
-        + "function ext(u){try{var x=new URL(u,location.href);return (x.protocol==='http:'||x.protocol==='https:')&&x.hostname!==location.hostname&&x.hostname!=='embed.vidrift.net'}catch(e){return false}}"
-        + "try{var ac=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(this.target==='_blank'||ext(this.href))return;return ac.apply(this,arguments)};}catch(e){}"
-        + "try{var fs=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){if(this.target==='_blank'||ext(this.action||location.href))return;return fs.apply(this,arguments)};}catch(e){}"
-        + "['click','auxclick'].forEach(function(t){document.addEventListener(t,function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(a&&(a.target==='_blank'||ext(a.href))){e.preventDefault();e.stopPropagation();}},true)});"
-        + "var AD=/attrammed|tubulesrecage|aclib|adcash|popunder|clickunder/i;"
-        + "function guard(n){if(!n||n.nodeType!==1)return;"
-        + "if(n.tagName==='SCRIPT'&&n.src){try{var u=new URL(n.src,location.href);if(u.hostname!=='embed.vidrift.net'&&u.hostname!==location.hostname){n.remove();return;}}catch(e){n.remove();return;}}"
-        + "if(n.tagName==='IFRAME'&&n.src&&AD.test(n.src)){n.remove();return;}"
-        + "if(n.querySelectorAll)n.querySelectorAll('script[src],iframe').forEach(guard);}"
-        + "try{new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(guard)})}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
-        + "})();";
-      const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
-        + "<iframe id=\"p\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
-        + "<script>var T=" + JSON.stringify(target) + ",G=" + JSON.stringify(guard) + ",p=document.getElementById('p');"
-        + "var fell=false;function shield(){var sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();sh.remove();},true);document.body.appendChild(sh);setTimeout(function(){sh.remove()},12000);}"
-        + "function direct(){if(fell)return;fell=true;p.removeAttribute('srcdoc');p.src=T;shield();}"
-        + "function ready(){try{var d=p.contentDocument;if(!d)return false;var v=d.querySelector('video');if(v&&(v.readyState>=2||v.currentTime>0))return true;var c=d.querySelector('[class*=control],[id*=control],button');return !!(v&&c&&d.body&&d.body.innerText&&d.body.innerText.length>20);}catch(e){return false}}"
-        + "function arm(){var t0=Date.now();var iv=setInterval(function(){if(fell){clearInterval(iv);return;}if(ready()){clearInterval(iv);return;}if(Date.now()-t0>6000){clearInterval(iv);direct();}},500);}"
-        + "fetch(T,{credentials:'omit'}).then(function(r){if(!r.ok)throw 0;return r.text()}).then(function(h){"
-        + "if(!/<video/i.test(h)||h.length<5000)throw 0;"
-        + "h=h.replace(/<script[^>]*>[\s\S]*?<\/script>/gi,function(m){var sm=m.match(/\ssrc=[\"']([^\"']+)[\"']/i);if(/data-ssr|attrammed|tubulesrecage/i.test(m))return '';if(!sm)return m;try{return new URL(sm[1],'https://embed.vidrift.net/').hostname==='embed.vidrift.net'?m:''}catch(e){return ''}});"
-        + "h=h.replace(/\/api\/subtitles\//g,'https://aayush-tv-minter.aayushjoshi592.workers.dev/api/stream?vrproxy='+encodeURIComponent('/api/subtitles/'));"
-        + "h=h.replace(/<head[^>]*>/i,function(m){return m+'<base href=\"https://embed.vidrift.net/\"><script>'+G+'<\/script>'});"
-        + "p.srcdoc=h;arm();}).catch(direct);"
-        + "</" + "script></body></html>";
-      res.setHeader("Content-Type", "text/html; charset=UTF-8");
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("X-Vrwrap", "client-strip");
-      return res.status(200).send(html);
-    };
-    try {
-      const r = await fetch(target.replace("embed.vidrift.net","embed.vidrift.in"), {
-        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-          Referer: "https://aayush-tv-minter.aayushjoshi592.workers.dev/" },
-        signal: AbortSignal.timeout(8000) });
-      let html = r.ok ? await r.text() : "";
-      if (!/<video/i.test(html) || html.length < 5000) return vrFallback();
-      html = html
-        // ad script + any external script not on the player host
-        .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, (m) => {
-          const sm = m.match(/\ssrc=["']([^"']+)["']/i);
-          if (/data-ssr|attrammed|tubulesrecage/i.test(m)) return "";
-          if (!sm) return m; // inline player config
-          try { const u = new URL(sm[1], "https://embed.vidrift.net/");
-            return u.hostname === "embed.vidrift.net" ? m : ""; } catch { return ""; }
-        })
-        .replace(/<link[^>]*(?:attrammed|tubulesrecage)[^>]*>/gi, "");
-      const vrGuard = "<script>(function(){"
-        +"var OF=window.fetch;function PX(u){try{var x=new URL(u,document.baseURI);if(x.hostname==='embed.vidrift.net'&&x.pathname.indexOf('/api/')===0)return location.origin+'/api/stream?vrproxy='+encodeURIComponent(x.pathname+x.search);}catch(e){}return null}"
-        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){var abs=new URL(u,document.baseURI).href;o=Object.assign({},o||{});o.credentials='omit';o.referrer=location.origin+'/';return OF(abs,o).then(function(r){return r.ok?r:OF(q,Object.assign({},o,{referrer:undefined}))}).catch(function(){return OF(q,o)});}return OF.apply(this,arguments)};"
-        +"try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var q=PX(u);if(q)arguments[1]=q;return XO.apply(this,arguments)};}catch(e){}"
-        +"try{var SB=navigator.sendBeacon&&navigator.sendBeacon.bind(navigator);if(SB)navigator.sendBeacon=function(u,d){var q=PX(u);return SB(q||u,d)};}catch(e){}"
-                + "function dummy(){var w={closed:false,close:function(){w.closed=true},focus:function(){},blur:function(){},blur:function(){},postMessage:function(){},document:{write:function(){},writeln:function(){},close:function(){},open:function(){}},location:{href:'about:blank',replace:function(){},assign:function(){}}};return w}"
-        + "var NO=function(u){u=String(u||'');return (u===''||u==='about:blank')?dummy():null};"
-        + "try{Object.defineProperty(window,'open',{value:NO,writable:false,configurable:false})}catch(e){try{window.open=NO}catch(x){}}"
-        + "function ext(u){try{var x=new URL(u,location.href);return (x.protocol==='http:'||x.protocol==='https:')&&x.hostname!==location.hostname&&x.hostname!=='embed.vidrift.net'}catch(e){return false}}"
-        + "try{var ac=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){if(this.target==='_blank'||ext(this.href))return;return ac.apply(this,arguments)};}catch(e){}"
-        + "try{var fs=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){if(this.target==='_blank'||ext(this.action||location.href))return;return fs.apply(this,arguments)};}catch(e){}"
-        + "['click','auxclick'].forEach(function(t){document.addEventListener(t,function(e){var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(a&&(a.target==='_blank'||ext(a.href))){e.preventDefault();e.stopPropagation();}},true)});"
-        + "var AD=/attrammed|tubulesrecage|aclib|adcash|popunder|clickunder/i;"
-        + "function guard(n){if(!n||n.nodeType!==1)return;"
-        + "if(n.tagName==='SCRIPT'&&n.src){try{var u=new URL(n.src,location.href);if(u.hostname!=='embed.vidrift.net'&&u.hostname!==location.hostname){n.remove();return;}}catch(e){n.remove();return;}}"
-        + "if(n.tagName==='IFRAME'&&n.src&&AD.test(n.src)){n.remove();return;}"
-        + "if(n.querySelectorAll)n.querySelectorAll('script[src],iframe').forEach(guard);}"
-        + "try{new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(guard)})}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}"
-        + "})();</" + "script>";
-      html = html.replace(/<head[^>]*>/i, (m) => m + '<base href="https://embed.vidrift.net/">' + vrGuard);
-      res.setHeader("Content-Type", "text/html; charset=UTF-8");
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Content-Security-Policy",
-        "default-src 'self' https://embed.vidrift.net; script-src 'unsafe-inline' https://embed.vidrift.net; " +
-        "style-src 'unsafe-inline' https://embed.vidrift.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; " +
-        "img-src * data: blob:; media-src * blob:; connect-src *; worker-src blob:; frame-src https:; base-uri https://embed.vidrift.net; form-action 'none'");
-      res.setHeader("X-Vrwrap", "proxy");
-      return res.status(200).send(html);
-    } catch { return vrFallback(); }
+    // Proven Dec config restored (1 Jan 2027): srcdoc ad-strip
+    // stayed black >25s in cloud test and fallback never switched,
+    // so primary is again the direct embed iframe through this
+    // fresh-parent wrapper host (gateBlock:false measured for the
+    // CF Worker referer; balenshah/minter/aayushlife = true).
+    // NEW: inner iframe SANDBOXED without allow-popups
+    // (allow-scripts allow-same-origin allow-presentation).
+    // Earlier "Remove sandboxing" message was because the PARENT
+    // host was gate-flagged, not sandbox itself: with gateBlock
+    // false the popup probe returning null should pass the gate,
+    // while sandbox blocks the ad script's popunder/clickunder
+    // and top-navigation. Absorb-1 shield (Dec pattern) covers
+    // banner clickunder: re-armed on blur/visibility return,
+    // auto-removes 3s after iframe load. If the sandboxed frame
+    // never loads within 6s (black), fall back to the proven
+    // unsandboxed direct embed + shield.
+    const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
+      + "<iframe id=\"p\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
+      + "<script>var T=" + JSON.stringify(target) + ",p=document.getElementById('p'),loaded=false,fell=false,sh=null,shT=null;"
+      + "function shield(){if(sh)return;sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();unshield();},true);document.body.appendChild(sh);clearTimeout(shT);shT=setTimeout(unshield,12000);}"
+      + "function unshield(){clearTimeout(shT);if(sh){sh.remove();sh=null;}}"
+      + "p.addEventListener('load',function(){loaded=true;clearTimeout(shT);shT=setTimeout(unshield,3000);});"
+      + "window.addEventListener('blur',shield);"
+      + "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')shield();});"
+      + "shield();p.src=T;"
+      + "setTimeout(function(){if(!loaded&&!fell){fell=true;p.removeAttribute('sandbox');shield();p.src=T;}},6000);"
+      + "</" + "script></body></html>";
+    res.setHeader("Content-Type", "text/html; charset=UTF-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Vrwrap", "sandbox-inner");
+    return res.status(200).send(html);
   }
 
   // Movies Server 6 nxsha API proxy (30 Dec): the nxwrap page is
