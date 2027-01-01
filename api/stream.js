@@ -215,7 +215,7 @@ export default async function handler(req, res) {
       // falls back to the direct embed iframe (picture beats ads).
       const guard = "(function(){"
         +"var OF=window.fetch;function PX(u){try{var x=new URL(u,document.baseURI);if(x.hostname==='embed.vidrift.net'&&x.pathname.indexOf('/api/')===0)return location.origin+'/api/stream?vrproxy='+encodeURIComponent(x.pathname+x.search);}catch(e){}return null}"
-        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){o=Object.assign({},o||{});delete o.credentials;return OF(q,o);}return OF.apply(this,arguments)};"
+        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){var abs=new URL(u,document.baseURI).href;o=Object.assign({},o||{});o.credentials='omit';o.referrer=location.origin+'/';return OF(abs,o).then(function(r){return r.ok?r:OF(q,Object.assign({},o,{referrer:undefined}))}).catch(function(){return OF(q,o)});}return OF.apply(this,arguments)};"
         +"try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var q=PX(u);if(q)arguments[1]=q;return XO.apply(this,arguments)};}catch(e){}"
         +"try{var SB=navigator.sendBeacon&&navigator.sendBeacon.bind(navigator);if(SB)navigator.sendBeacon=function(u,d){var q=PX(u);return SB(q||u,d)};}catch(e){}"
                 + "function dummy(){var w={closed:false,close:function(){w.closed=true},focus:function(){},blur:function(){},postMessage:function(){},document:{write:function(){},writeln:function(){},close:function(){},open:function(){}},location:{href:'about:blank',replace:function(){},assign:function(){}}};return w}"
@@ -270,7 +270,7 @@ export default async function handler(req, res) {
         .replace(/<link[^>]*(?:attrammed|tubulesrecage)[^>]*>/gi, "");
       const vrGuard = "<script>(function(){"
         +"var OF=window.fetch;function PX(u){try{var x=new URL(u,document.baseURI);if(x.hostname==='embed.vidrift.net'&&x.pathname.indexOf('/api/')===0)return location.origin+'/api/stream?vrproxy='+encodeURIComponent(x.pathname+x.search);}catch(e){}return null}"
-        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){o=Object.assign({},o||{});delete o.credentials;return OF(q,o);}return OF.apply(this,arguments)};"
+        +"if(OF)window.fetch=function(u,o){var q=(typeof u==='string'||u instanceof URL)?PX(u):null;if(q){var abs=new URL(u,document.baseURI).href;o=Object.assign({},o||{});o.credentials='omit';o.referrer=location.origin+'/';return OF(abs,o).then(function(r){return r.ok?r:OF(q,Object.assign({},o,{referrer:undefined}))}).catch(function(){return OF(q,o)});}return OF.apply(this,arguments)};"
         +"try{var XO=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var q=PX(u);if(q)arguments[1]=q;return XO.apply(this,arguments)};}catch(e){}"
         +"try{var SB=navigator.sendBeacon&&navigator.sendBeacon.bind(navigator);if(SB)navigator.sendBeacon=function(u,d){var q=PX(u);return SB(q||u,d)};}catch(e){}"
                 + "function dummy(){var w={closed:false,close:function(){w.closed=true},focus:function(){},blur:function(){},blur:function(){},postMessage:function(){},document:{write:function(){},writeln:function(){},close:function(){},open:function(){}},location:{href:'about:blank',replace:function(){},assign:function(){}}};return w}"
