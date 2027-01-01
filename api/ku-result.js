@@ -168,6 +168,7 @@ async function pdfPagesInflated(buf) {
   let sm;
   while ((sm = streamRe.exec(s))) {
     const raw = sm[1].replace(/\r?\n$/, "");
+    if (raw.length > 100000) continue; // image stream, not text
     if (raw.includes("Tj")) continue; // already handled uncompressed
     const body = await inflateBytes(raw);
     if (!body || (!body.includes("Tj") && !body.includes("TJ"))) continue;
@@ -359,7 +360,7 @@ async function ocrAnyPages(pdfUrl) {
     return parsePdfPages([lines]);
   } catch { return []; } finally { clearTimeout(t); }
 }
-async function getPdfPages(url, hint) {
+async function getPdfPages(url, hint, allowOcr) {
   const hit = pdfCache.get(url);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.pages;
   const r = await fetchT(url, 30000);
@@ -373,7 +374,7 @@ async function getPdfPages(url, hint) {
     const inflated = parsePdfPages(await pdfPagesInflated(buf));
     if (useful(inflated)) pages = inflated;
   }
-  if (!useful(pages) && buf.length < 5 * 1024 * 1024) {
+  if (!useful(pages) && allowOcr && buf.length < 5 * 1024 * 1024) {
     // Pure scan, no text layer at all: OCR fallback for ANY result
     // notice (pass/fail/retotal), not only re-totaling.
     const ocr = await ocrAnyPages(url);
@@ -440,7 +441,7 @@ module.exports = async function handler(req, res) {
     const jobs = [];
     for (const n of notices) for (const pdf of n.pdfs) jobs.push({ notice: n, pdf });
     const scanned = await Promise.all(jobs.slice(0, 14).map(async (j) => {
-      try { return { ...j, pages: await getPdfPages(j.pdf, j.notice.title) }; }
+      try { return { ...j, pages: await getPdfPages(j.pdf, j.notice.title, !!postId || /re-?total|re-?evaluation/i.test(j.notice.title)) }; }
       catch (e) { return { ...j, pages: [], error: String(e.message || e) }; }
     }));
 
