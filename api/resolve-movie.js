@@ -4223,7 +4223,8 @@ export default async function handler(req, res) {
         !/^https:\/\/nhdapi\.com\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
         !/^https:\/\/goodstream\.cc\/embed\/[A-Za-z0-9]{6,20}(\?.*)?$/.test(target) &&
         !/^https:\/\/vidsrc\.me\/embed\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target) &&
-        !/^https:\/\/primesrc\.me\/api\/v1\/s\?type=(movie|tv)&tmdb=\d+(&season=\d+&episode=\d+)?$/.test(target)
+        !/^https:\/\/primesrc\.me\/api\/v1\/s\?type=(movie|tv)&tmdb=\d+(&season=\d+&episode=\d+)?$/.test(target) &&
+        !/^https:\/\/play\.xpass\.top\/e\/(movie\/\d+|tv\/\d+\/\d+\/\d+)(\?.*)?$/.test(target)
       ) {
         return res.status(400).json({ error: "Bad embed URL" });
       }
@@ -4247,6 +4248,7 @@ export default async function handler(req, res) {
             "goodstream.cc": "https://balenshah.tech/",
             "vidsrc.me": "https://balenshah.tech/",
             "primesrc.me": "https://primesrc.me/",
+            "play.xpass.top": "https://balenshah.tech/",
           }[new URL(target).hostname] || "https://aayushlife.live/",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
