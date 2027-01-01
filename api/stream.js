@@ -186,7 +186,7 @@ export default async function handler(req, res) {
       return res.status(200).send(html);
     };
     try {
-      const r = await fetch(target, {
+      const r = await fetch(target.replace("embed.vidrift.net","embed.vidrift.in"), {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
           Referer: "https://aayush-tv-minter.aayushjoshi592.workers.dev/" },
         signal: AbortSignal.timeout(8000) });
