@@ -211,6 +211,7 @@ export default async function handler(req, res) {
       + "function shield(){if(sh)return;sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();unshield();},true);document.body.appendChild(sh);clearTimeout(shT);shT=setTimeout(unshield,12000);}"
       + "function unshield(){clearTimeout(shT);if(sh){sh.remove();sh=null;}}"
       + "p.addEventListener('load',function(){loaded=true;clearTimeout(shT);shT=setTimeout(unshield,3000);});"
+      + "window.addEventListener('message',function(e){var d=e&&e.data;if(!d||typeof d.type!=='string'||d.type.indexOf('vidrift:')!==0)return;try{window.parent.postMessage({type:d.type,tmdbId:d.tmdbId||null,currentTime:d.currentTime||0,duration:d.duration||0,reason:String(d.reason||'').slice(0,80)},'*');}catch(x){}});" // sv148 forward wont-play/progress truth signal to site (was trapped in wrapper)
       + "window.addEventListener('blur',shield);"
       + "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')shield();});"
       + "shield();p.src=T;"
@@ -218,7 +219,7 @@ export default async function handler(req, res) {
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Vrwrap", "sandbox-inner");
+    res.setHeader("X-Vrwrap", "sandbox-inner-msgfwd");
     return res.status(200).send(html);
   }
 
