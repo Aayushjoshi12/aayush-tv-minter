@@ -135,14 +135,28 @@ function linesFromStream(body) {
     .map(([, v]) => v.sort((a, b) => a.x - b.x).map((i) => i.t).join(" ")
       .replace(/\s+/g, " ").trim()).filter(Boolean);
 }
+function streamBodies(s) {
+  // Index scan, not regex over megabytes of image data (Worker CPU).
+  const out = [];
+  let i = 0;
+  while (true) {
+    const a = s.indexOf("stream", i);
+    if (a < 0) break;
+    let start = a + 6;
+    if (s[start] === "\r") start++;
+    if (s[start] === "\n") start++;
+    const b = s.indexOf("endstream", start);
+    if (b < 0) break;
+    if (b - start < 200000) out.push(s.slice(start, b).replace(/\r?\n$/, ""));
+    i = b + 9;
+  }
+  return out;
+}
 function pdfPages(buf) {
-  const s = buf.toString("latin1");
   const pages = [];
-  const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
-  let sm;
-  while ((sm = streamRe.exec(s))) {
-    if (!sm[1].includes("Tj") && !sm[1].includes("TJ")) continue;
-    const lines = linesFromStream(sm[1]);
+  for (const body of streamBodies(buf.toString("latin1"))) {
+    if (!body.includes("Tj") && !body.includes("TJ")) continue;
+    const lines = linesFromStream(body);
     if (lines && lines.length) pages.push(lines);
   }
   return pages;
@@ -162,13 +176,11 @@ async function inflateBytes(bytes) {
 }
 // FlateDecode text streams (style B) are invisible to pdfPages.
 async function pdfPagesInflated(buf) {
-  const s = buf.toString("latin1");
   const pages = [];
-  const streamRe = /stream\r?\n([\s\S]*?)endstream/g;
-  let sm;
-  while ((sm = streamRe.exec(s))) {
-    const raw = sm[1].replace(/\r?\n$/, "");
-    if (raw.length > 100000) continue; // image stream, not text
+  for (const raw of streamBodies(buf.toString("latin1"))) {
+    // Text streams are small Flate (0x78..); skip fonts/images/etc.
+    if (raw.length < 300 || raw.length > 20000) continue;
+    if ((raw.charCodeAt(0) & 255) !== 0x78) continue;
     if (raw.includes("Tj")) continue; // already handled uncompressed
     const body = await inflateBytes(raw);
     if (!body || (!body.includes("Tj") && !body.includes("TJ"))) continue;
