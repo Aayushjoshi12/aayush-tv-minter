@@ -113,7 +113,28 @@ function streamErrorHtml(res) {
 // relayed by ?hls= below (server fetch sends no Origin, segment URLs
 // rewritten back through ?hls=). Strict host allowlist, https only,
 // tokens never stored — they ride the click-time resolve only.
-const HLS_HOSTS = /^(proxy|vod)\.megaplays\.se$|^vz-[a-z0-9-]+\.b-cdn\.net$/;
+const HLS_HOSTS = /^(proxy|vod)\.megaplays\.se$|^vz-[a-z0-9-]+\.b-cdn\.net$|^[a-z0-9-]+\.cloud[a-z0-9-]+\.(xyz|pro)$|^[a-z0-9-]+\.dramiyos-cdn\.com$/;
+// Direct-MP4 hosts that must never be handed to the browser:
+// streamlock 403s without a www.gillitv.live Referer (a browser
+// <video> cannot send that), googlevideo is IP-bound to the
+// resolving egress, vkcdn5 likewise, Yandex 403s on any Referer.
+// Those bytes go through the ?stream raw Range pipe / ?video proxy
+// below, with the Referer injected server-side where required.
+function needsProxyHost(host) {
+  return /\.vkcdn5\.com$/.test(host) || host === "mds.storage.yandex.net" ||
+    /\.streamlock\.net$/.test(host) || /\.googlevideo\.com$/.test(host);
+}
+function upstreamHeadersFor(url, range) {
+  const h = { "User-Agent": UA };
+  if (range) h.Range = range;
+  try {
+    const host = new URL(url).hostname;
+    if (/\.streamlock\.net$/.test(host)) h.Referer = "https://www.gillitv.live/";
+    if (/\.cloud[a-z0-9-]+\.(xyz|pro)$/.test(host) || /\.dramiyos-cdn\.com$/.test(host))
+      h.Referer = "https://morencius.com/";
+  } catch (_) {}
+  return h;
+}
 function hlsAllowed(u) {
   try {
     const x = new URL(u);
@@ -1096,6 +1117,257 @@ async function resolveViaDtbVkspeed(epUrl, part) {
   const best=await vkspeedDirect(embedId);
   return { title:"", video:best.file, playUrl:best.file, subtitles:[], parts:[1], part:1, source:"dtbvkspeed", quality:best.label||"360p", embed:false };
 }
+
+// --- Wider sources (1 Jan 2027 hunt, wired same day) ---
+// Three proven direct legs, generic codes j/k/l, source names in
+// JSON are opaque (alt-j/alt-k/alt-l) so no provider name reaches
+// the UI; provider detail lives only in these comments.
+//  j: gillitv.live — episode page JSON-LD contentUrl is a direct
+//     streamlock MP4 (proven BB19 finale 7 Dec 2025, Anupama
+//     1 Jan 2027 + 24 Nov 2026; 206 ftyp with Referer
+//     https://www.gillitv.live/, 403 without / bare-domain).
+//     Site is slow and its search hangs: discovery is tvshow page
+//     (latest 7, covers ended shows' finales) then playlist pages
+//     (30/page, date-range guided), all serialized + cached below
+//     to keep request rate low. Never iframe their player.
+//  k: gogotvserial.com — episode page vidup.site iframes (one per
+//     part) -> Blogger video.g token -> googlevideo MP4 itag22
+//     720p / itag18 360p (proven Anupama 1 Jan 2027 both parts,
+//     206 ftyp; Nov 24 2026 page exists too). vidup page carries
+//     an ad script, so only the direct googlevideo URL is used;
+//     it is IP-bound + expires ~8h, hence needsProxy (bytes via
+//     the ?stream raw pipe from the resolving egress).
+//  l: desiserialstoday.se — wp-json search by show+date, episode
+//     page morencius.com embed (VidHide clone, ad player) ->
+//     packed JW setup unpacked server-side -> links.hls3/hls4
+//     master.txt HLS 720p on a rotating cloud*.xyz/.pro CDN
+//     (proven Anupama 1 Jan 2027: master/variant/segment 200/206
+//     video/MP2T). hls2 token URL 403s server-side and is never
+//     offered. Playback via the ?hls relay (allowlist above).
+// Match is always show slug + ordinal date, never episode number
+// (numbering disagrees across sites for the same date).
+const MONTHS = { january:0, february:1, march:2, april:3, may:4, june:5,
+  july:6, august:7, september:8, october:9, november:10, december:11 };
+function parseEpUrl(epUrl) {
+  const m = String(epUrl || "").match(
+    /\/([a-z0-9-]+)-(\d+)(st|nd|rd|th)-([a-z]+)-(\d{4})-full-episode-/i);
+  if (!m) return null;
+  const day = Number(m[2]), month = m[4].toLowerCase(), year = Number(m[5]);
+  if (!(month in MONTHS)) return null;
+  return { showSlug: m[1].toLowerCase().replace(/-season-\d+$/, ""),
+    dateSlug: (m[2] + m[3] + "-" + month + "-" + m[5]).toLowerCase(),
+    day, month, year, ord: m[2] + m[3].toLowerCase(),
+    dateMs: Date.UTC(year, MONTHS[month], day) };
+}
+function linkDateMs(link) {
+  const m = String(link).match(/-(\d+)(?:st|nd|rd|th)-([a-z]+)-(\d{4})-/i);
+  if (!m || !(m[2].toLowerCase() in MONTHS)) return null;
+  return Date.UTC(Number(m[3]), MONTHS[m[2].toLowerCase()], Number(m[1]));
+}
+
+// j: serialized, deduped, cached fetching (low rate: one request
+// at a time, >=300ms apart; listings 30m, older playlist pages and
+// episode pages 24h — contentUrl is stable).
+const GILLI = "https://www.gillitv.live";
+const GILLI_ALIASES = { "anupama": "anupamaa", "sayonee": "sayoneee",
+  "kyunki-rishton-ke-bhi-roop-badalte-hai": "kyunki-rishton-ke-bhi-roop-badalte-hain" };
+const GILLI_CACHE = new Map(); // url -> { at, ttl, html|null }
+const GILLI_INFLIGHT = new Map();
+let gilliQueue = Promise.resolve();
+let gilliLastAt = 0;
+function gilliFetch(url, ttlMs) {
+  const hit = GILLI_CACHE.get(url);
+  if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.html);
+  if (GILLI_INFLIGHT.has(url)) return GILLI_INFLIGHT.get(url);
+  const run = gilliQueue.then(async () => {
+    const wait = gilliLastAt + 300 - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    gilliLastAt = Date.now();
+    const html = await fetchTextOr404(url, {}, 8000);
+    if (GILLI_CACHE.size > 500) GILLI_CACHE.clear();
+    GILLI_CACHE.set(url, { at: Date.now(), ttl: ttlMs, html });
+    return html;
+  });
+  gilliQueue = run.catch(() => {});
+  const p = run.finally(() => { if (GILLI_INFLIGHT.get(url) === p) GILLI_INFLIGHT.delete(url); });
+  GILLI_INFLIGHT.set(url, p);
+  return p;
+}
+function gilliLinks(html) {
+  return [...new Set([...String(html || "").matchAll(
+    /href="(https:\/\/www\.gillitv\.live\/v\/[^"]+)"/g)].map((x) => x[1]))];
+}
+async function resolveViaGilli(epUrl, part) {
+  if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const ep = parseEpUrl(epUrl);
+  if (!ep) throw new Error("cannot parse show/date from episode URL");
+  const variants = [...new Set([GILLI_ALIASES[ep.showSlug], ep.showSlug,
+    ep.showSlug.endsWith("a") ? ep.showSlug + "a" : null,
+    ep.showSlug.endsWith("e") ? ep.showSlug + "e" : null].filter(Boolean))];
+  let epPageUrl = null, inconclusive = false;
+  for (const variant of variants) {
+    let tvHtml;
+    try { tvHtml = await gilliFetch(GILLI + "/tvshow/" + variant + "/", 30 * 60 * 1000); }
+    catch (_) { inconclusive = true; break; } // slow site: do not multiply load
+    if (!tvHtml) continue; // 404: try next slug variant
+    const matchIn = (links) => links.find((l) =>
+      l.includes("/v/" + variant + "-" + ep.dateSlug + "-") ||
+      l.includes("/v/" + ep.showSlug + "-" + ep.dateSlug + "-"));
+    epPageUrl = matchIn(gilliLinks(tvHtml)) || null;
+    if (!epPageUrl) {
+      // Playlist: 30 episodes/page, newest first. Start at the
+      // age-estimated page, then walk by the page's date range.
+      const daysAgo = Math.max(0, Math.floor((Date.now() - ep.dateMs) / 86400000));
+      let page = Math.floor(daysAgo / 30) + 1;
+      const tried = new Set();
+      for (let attempt = 0; attempt < 4 && !epPageUrl; attempt++) {
+        if (page < 1 || tried.has(page)) break;
+        tried.add(page);
+        let plHtml;
+        try {
+          plHtml = await gilliFetch(GILLI + "/playlist/" + variant + "/" +
+            (page > 1 ? "page/" + page + "/" : ""),
+            page === 1 ? 30 * 60 * 1000 : 24 * 60 * 60 * 1000);
+        } catch (_) { inconclusive = true; break; }
+        if (!plHtml) { if (page > 1 && !tried.has(1)) { page = 1; continue; } break; }
+        const links = gilliLinks(plHtml);
+        epPageUrl = matchIn(links) || null;
+        if (epPageUrl) break;
+        const dates = links.map(linkDateMs).filter((d) => d !== null);
+        if (!dates.length) break;
+        const newest = Math.max(...dates), oldest = Math.min(...dates);
+        if (ep.dateMs > newest) { if (page === 1) break; page -= 1; }
+        else if (ep.dateMs < oldest)
+          page += Math.max(1, Math.ceil((oldest - ep.dateMs) / (30 * 86400000)));
+        else break; // inside this page's range but absent
+      }
+    }
+    break; // show page existed: this variant is the show, stop
+  }
+  if (!epPageUrl) throw missError("episode not found", inconclusive);
+  let epHtml;
+  try { epHtml = await gilliFetch(epPageUrl, 24 * 60 * 60 * 1000); }
+  catch (_) { throw missError("episode page fetch failed", true); }
+  const cu = epHtml && (epHtml.match(/"contentUrl"\s*:\s*"(https:[^"]+\.mp4)"/) || [])[1];
+  if (!cu || !/\.streamlock\.net$/.test(new URL(cu).hostname))
+    throw missError("no direct video on episode page", true);
+  const title = ((epHtml.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
+  return { title, video: cu, playUrl: cu, subtitles: [], parts: [1], part: 1,
+    source: "alt-j", quality: "", embed: false, needsProxy: true, kind: "mp4" };
+}
+
+// k: gogotvserial vidup -> Blogger -> googlevideo (direct only).
+const GOGOTV = "https://gogotvserial.com";
+async function resolveViaGogoTv(epUrl, part) {
+  const ep = parseEpUrl(epUrl);
+  if (!ep) throw new Error("cannot parse show/date from episode URL");
+  let epPageUrl = null, page = null, inconclusive = false;
+  for (const variant of slugVariants(ep.showSlug)) {
+    const u = GOGOTV + "/" + variant + "-" + ep.dateSlug + "-full-episode/";
+    try { page = await fetchTextOr404(u, {}, 6000); } catch (_) { inconclusive = true; }
+    if (page) { epPageUrl = u; break; }
+  }
+  if (!page) {
+    // Slug may carry an episode-number suffix: wp-json search,
+    // strict show+date match on the result URL.
+    try {
+      const q = encodeURIComponent(ep.showSlug.replace(/-/g, " ") + " " +
+        ep.ord + " " + ep.month + " " + ep.year);
+      const hits = await fetchJson(GOGOTV + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
+      const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
+        slugVariants(ep.showSlug).some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-full-episode")));
+      if (hit) { epPageUrl = hit.url; page = await fetchText(epPageUrl, {}, 6000); }
+    } catch (_) { inconclusive = true; }
+  }
+  if (!page) throw missError("episode not found", inconclusive);
+  const vidups = [...new Set([...page.matchAll(
+    /https:\/\/vidup\.site\/play\?cd=[^"'\s]+/g)].map((x) => x[0].replace(/&amp;/g, "&")))];
+  if (!vidups.length) throw missError("no player on episode page", true);
+  const parts = vidups.map((_, i) => i + 1);
+  if (!vidups[part - 1]) { const e = missError("part " + part + " not available", false); e.parts = parts; throw e; }
+  const vidPage = await fetchText(vidups[part - 1], { Referer: epPageUrl }, 8000);
+  const blogger = (vidPage.match(/https:\/\/www\.blogger\.com\/video\.g\?token=[^"'&\s]+/) || [])[0];
+  if (!blogger) throw missError("no blogger player in vidup page", true);
+  const blogPage = await fetchText(blogger, { Referer: "https://vidup.site/" }, 6000);
+  const urls = [...new Set([...blogPage.matchAll(
+    /https:\/\/[^"&\s]*googlevideo\.com\/videoplayback\?[^"&\s]*(?:\\u0026[^"&\s]*)*/g)]
+    .map((x) => x[0].replace(/\\u003d/g, "=").replace(/\\u0026/g, "&").replace(/\\\//g, "/")))]
+    .filter((u) => { try { return new URL(u).searchParams.get("mime") === "video/mp4"; } catch (_) { return false; } });
+  const ITAG_Q = { "37": "1080p", "22": "720p", "59": "480p", "18": "360p", "36": "240p" };
+  urls.sort((a, b) => {
+    const rank = (u) => { const i = ["37", "22", "59", "18", "36"].indexOf(new URL(u).searchParams.get("itag")); return i < 0 ? 99 : i; };
+    return rank(a) - rank(b);
+  });
+  if (!urls.length) throw missError("no googlevideo file in blogger page", true);
+  const video = urls[0];
+  const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
+  return { title, video, playUrl: video, subtitles: [], parts, part,
+    source: "alt-k", quality: ITAG_Q[new URL(video).searchParams.get("itag")] || "",
+    embed: false, needsProxy: true, kind: "mp4" };
+}
+
+// l: desiserialstoday morencius HLS (direct extraction only).
+const DST = "https://desiserialstoday.se";
+async function resolveViaDst(epUrl, part) {
+  if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
+  const ep = parseEpUrl(epUrl);
+  if (!ep) throw new Error("cannot parse show/date from episode URL");
+  let epPageUrl = null;
+  try {
+    const q = encodeURIComponent(ep.showSlug.replace(/-/g, " ") + " " +
+      ep.ord + " " + ep.month + " " + ep.year);
+    const hits = await fetchJson(DST + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
+    const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
+      slugVariants(ep.showSlug).some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-full-episode")));
+    if (hit) epPageUrl = hit.url;
+  } catch (_) { throw missError("episode search failed", true); }
+  if (!epPageUrl) throw missError("episode not found", false);
+  const page = await fetchText(epPageUrl, {}, 6000);
+  const emb = page.match(/https:\/\/morencius\.com\/embed\/[a-z0-9]+/i);
+  if (!emb) throw missError("no player on episode page", true);
+  const embHtml = await fetchText(emb[0], { Referer: epPageUrl }, 6000);
+  const unpacked = unpackPackedJs(embHtml);
+  if (!unpacked) throw missError("player unpack failed", true);
+  // Anti-scrape: a host token may carry a literal '.split(' insert
+  // (cloudxalviro'.split('.xyz) — strip it before extracting.
+  const clean = unpacked.replace(/'\.split\('/g, "");
+  const links = {};
+  for (const m of clean.matchAll(/"(hls\d)"\s*:\s*"(https:[^"]+)"/g)) links[m[1]] = m[2];
+  // hls2 token URL 403s server-side: never offer it. But when the
+  // embed omits hls3 (observed 1 Jan 2027: same embed returned
+  // hls3+hls2, later hls2 only), hls3 is derivable from hls2:
+  // same subdomain, srv token and path, /hls3/.../master.txt on
+  // the rotating cloud CDN (both known domains serve it, 200
+  // verified). Every candidate is manifest-verified below.
+  const candidates = [links.hls4, links.hls3].filter(Boolean);
+  if (links.hls2) {
+    try {
+      const u = new URL(links.hls2);
+      const srv = u.searchParams.get("srv") || "";
+      if (/^[a-z0-9]+$/i.test(srv) && u.pathname.includes("/hls2/")) {
+        const tail = u.pathname.replace("/hls2/", "/hls3/")
+          .replace("master.m3u8", "master.txt");
+        for (const dom of ["cloudxalviro.xyz", "cloudravento.pro"])
+          candidates.push("https://" + u.hostname.split(".")[0] + "." + dom + "/" + srv + tail);
+      }
+    } catch (_) {}
+  }
+  let master = null, mtext = "";
+  for (const cand of candidates) {
+    if (!hlsAllowed(cand)) continue;
+    try {
+      const t = await fetchText(cand, upstreamHeadersFor(cand), 6000);
+      if (t.startsWith("#EXTM3U")) { master = cand; mtext = t; break; }
+    } catch (_) { /* try next candidate */ }
+  }
+  if (!master) throw missError("no direct HLS in player setup", true);
+  const resM = mtext.match(/RESOLUTION=\d+x(\d+)/);
+  const title = ((page.match(/<title>([^<]+)<\/title>/) || [])[1] || "").trim();
+  return { title, video: master, playUrl: master, subtitles: [], parts: [1], part: 1,
+    source: "alt-l", quality: resM ? resM[1] + "p" : "720p",
+    embed: false, kind: "hls" };
+}
+
 // --- Playability check (30 Nov 2026) ---
 // "If a serial can't play, it should not be there" (user, 30 Nov).
 // Same link-finding as the resolvers, but stops at "the episode link
@@ -1201,6 +1473,9 @@ const SOURCE_DEFS = [
   { code: "g", name: "dsupbolt", fn: resolveViaDesiSerialsUpBolt, delay: 0 },
   { code: "h", name: "dtbvkspeed", fn: resolveViaDtbVkspeed, delay: 0 },
   { code: "i", name: "wpserials", fn: resolveViaWpSerials, delay: 0 },
+  { code: "j", name: "alt-j", fn: resolveViaGilli, delay: 0 },
+  { code: "k", name: "alt-k", fn: resolveViaGogoTv, delay: 0 },
+  { code: "l", name: "alt-l", fn: resolveViaDst, delay: 0 },
 ];
 function sourceCode(name){ const d=SOURCE_DEFS.find(x=>x.name===name); return d?d.code:null; }
 async function resolveOneSource(code, epUrl, part) {
@@ -1231,7 +1506,7 @@ async function listServers(epUrl, part) {
   let settled = 0;
   jobs.forEach((j) => j.then((v) => { done.push(v); settled++; }, () => { settled++; }));
   await Promise.race([Promise.allSettled(jobs),
-    new Promise((r) => setTimeout(r, 6000))]);
+    new Promise((r) => setTimeout(r, 9000))]); // 9s: slow alt-j leg (1 Jan 2027)
   const servers = done;
   const cached = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
   const winner = cached && Date.now() - cached.at < 20*60*1000 ? sourceCode(cached.alt.source) : null;
@@ -1487,8 +1762,7 @@ module.exports = async (req, res) => {
     try { hlsUrl = decodeURIComponent(hlsUrl); } catch (_) {}
     if (!hlsAllowed(hlsUrl)) return json(res, 400, { error: "hls url host not allowed" });
     try {
-      const hdrs = { "User-Agent": UA };
-      if (req.headers.range) hdrs.Range = req.headers.range;
+      const hdrs = upstreamHeadersFor(hlsUrl, req.headers.range);
       const got = await fetchRelayBuffered(hlsUrl, hdrs);
       if (!got) return json(res, 502, { error: "Video unavailable" });
       const { up, buf } = got;
@@ -1557,7 +1831,7 @@ module.exports = async (req, res) => {
         }
       }
       const ck2 = canonicalEpKey(epUrl2) + "|" + part2;
-      const serverCode = /^[a-h]$/.test(req.query.server || "") ? req.query.server : null;
+      const serverCode = /^[a-l]$/.test(req.query.server || "") ? req.query.server : null;
       const cached2 = RESOLVE_CACHE.get(ck2);
       const candidates = [];
       if (serverCode) {
@@ -1588,7 +1862,7 @@ module.exports = async (req, res) => {
         const videoUrl2 = useAlt ? alt.altVideo : alt.video;
         const altStreamUrl = !useAlt
           ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
-        if (/\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
+        if (alt.kind === "hls" || /\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
         if (!req.query.raw && !req.headers.range) {
           const rawUrl = "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2
             + (serverCode ? "&server=" + serverCode : "") + (req.query.alt ? "&alt=1" : "") + "&raw=1";
@@ -1604,9 +1878,9 @@ module.exports = async (req, res) => {
           // vkcdn5 is IP-bound to the resolving invocation: proxy.
           let directHost = "";
           try { directHost = new URL(videoUrl2).hostname; } catch (_) {}
-          if (!/\.vkcdn5\.com$/.test(directHost) && directHost !== "mds.storage.yandex.net") {
+          if (!needsProxyHost(directHost)) {
             try {
-              const probe = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: "bytes=0-1023" });
+              const probe = await fetchUpstreamParallel(videoUrl2, upstreamHeadersFor(videoUrl2, "bytes=0-1023"));
               if (probe && (probe.ok || probe.status === 206) && probe.body) {
                 const pr = probe.body.getReader();
                 const pf = await pr.read();
@@ -1623,7 +1897,7 @@ module.exports = async (req, res) => {
           }
           return nativePlayerHtml(res, rawUrl, req.query.t);
         }
-        let up2 = await fetchUpstreamParallel(videoUrl2, { "User-Agent": UA, Range: upRange2 });
+        let up2 = await fetchUpstreamParallel(videoUrl2, upstreamHeadersFor(videoUrl2, upRange2));
         if (!up2 || (!up2.ok && up2.status !== 206) || !up2.body) { if (att < candidates.length-1) { if (!serverCode) RESOLVE_CACHE.delete(ck2); else RESOLVE_CACHE.delete(ck2 + "|" + serverCode); continue; } return streamErrorHtml(res); }
         const reader = up2.body.getReader();
         const first = await reader.read();
@@ -1686,7 +1960,8 @@ module.exports = async (req, res) => {
     try {
       host = new URL(videoUrl).hostname;
     } catch (_) {}
-    if (host !== "mds.storage.yandex.net" && !/\.vkcdn5\.com$/.test(host)) {
+    if (host !== "mds.storage.yandex.net" && !/\.vkcdn5\.com$/.test(host) &&
+        !/\.streamlock\.net$/.test(host) && !/\.googlevideo\.com$/.test(host)) {
       return json(res, 400, { error: "video url host not allowed" });
     }
     const CHUNK = 2 * 1024 * 1024; // 2 MB max per response
@@ -1702,7 +1977,7 @@ module.exports = async (req, res) => {
       let up;
       try {
         up = await fetch(videoUrl, {
-          headers: { "User-Agent": UA, Range: "bytes=" + start + "-" + cappedEnd },
+          headers: upstreamHeadersFor(videoUrl, "bytes=" + start + "-" + cappedEnd),
           signal: ctrl.signal,
         });
       } finally {
@@ -2024,9 +2299,21 @@ module.exports = async (req, res) => {
   // 30 Nov, so trying it first burned ~3.5s on every click before
   // the fallback race even started. Go straight to fallbacks, and
   // serve the check-warmed result instantly when present.
+  // needsProxy legs (alt-j streamlock Referer, alt-k IP-bound
+  // googlevideo) must not hand the raw URL to a browser: rewrite
+  // to the ?video proxy. The cached alt keeps the raw URL for the
+  // ?stream pipe; only the JSON copy is rewritten.
+  const publicAlt = (alt) => {
+    if (!alt || !alt.needsProxy) return alt;
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+    const prefix = /^[a-z0-9.-]+$/i.test(host) ? "https://" + host : "";
+    const proxied = prefix + "/api/entertainment?video=" + encodeURIComponent(alt.video);
+    const { needsProxy, kind, ...pub } = alt;
+    return { ...pub, video: proxied, playUrl: proxied };
+  };
   const rHit = RESOLVE_CACHE.get(canonicalEpKey(epUrl) + "|" + part);
   if (rHit && Date.now() - rHit.at < 20 * 60 * 1000) {
-    return json(res, 200, rHit.alt, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
+    return json(res, 200, publicAlt(rHit.alt), { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
   }
   try {
     throw new Error("freezod gated");
@@ -2118,7 +2405,7 @@ module.exports = async (req, res) => {
       const alt = await withDeadline(resolveFallbacks(epUrl, part), 15000);
       RESOLVE_CACHE.set(canonicalEpKey(epUrl) + "|" + part, { at: Date.now(), alt });
       if (part === 1) CHECK_CACHE.set(canonicalEpKey(epUrl), { at: Date.now(), src: alt.source });
-      return json(res, 200, alt, { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
+      return json(res, 200, publicAlt(alt), { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" });
     } catch (e2) {
       // Only a definitive all-sources-absent verdict may poison
       // the check cache; deadline/inconclusive is transient and
