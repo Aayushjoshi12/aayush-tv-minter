@@ -413,16 +413,79 @@ async function followRedirect(url, timeoutMs) {
   }
 }
 
-// Slug aliases (6 Dec 2026 audit): some shows are filed under a
-// different slug on the fallback sources than on the listing feed.
-// Verified live: Ganga Maiya Ki Betiyan episodes exist on the
-// Vkspeed index as ganga-mayi-ki-betiyan (5+6 Dec 2026 present),
-// while every source 404s the maiya spelling.
+// Slug aliases + normalization (6 Dec 2026 audit; widened
+// 1 Jan 2027 all-shows audit: 42/107 latest episodes unplayable,
+// most because the listing slug is a spelling variant of the slug
+// every fallback files the show under). Verified live that day:
+// lakshmi-niwas / tum-se-tum-tak / vasudha / mahadev-and-sons /
+// tu-hi-re-dil-mein / ganga-mai-ki-betiyan / dilon-ki-ram-leela /
+// kaun-banega-crorepati-18 / koffee-with-karan-season-9 /
+// mannat-2 episodes exist for the exact failing dates under the
+// corrected slug, while the listing slug (lakshmi-niwas-01,
+// tumsetumtak, vasuddha, mahadev-sons, tu-hi-re-dilmein,
+// gangamaikibetiyan, dilo-ki-ramleela, ...-season-18 / -s18,
+// mannat-harr-khushi-paane-ki) resolves nowhere. Original slug
+// stays first, so shows that already resolve are unchanged;
+// every leg still requires variant + exact ordinal date in the
+// episode URL, so a variant can only match the same show/date.
+// Capped at 5: sequential legs stop at the first hit, parallel
+// legs try variants in rounds (see desiserialsPage/wpserials).
 const SHOW_ALIASES = {
-  "ganga-maiya-ki-betiyan": ["ganga-mayi-ki-betiyan"],
+  "ganga-maiya-ki-betiyan": ["ganga-mayi-ki-betiyan", "ganga-mai-ki-betiyan"],
+  "ganga-mai-ki-betiyan": ["ganga-mayi-ki-betiyan"],
+  "gangamaikibetiyan": ["ganga-mayi-ki-betiyan", "ganga-mai-ki-betiyan"],
+  "tumsetumtak": ["tum-se-tum-tak"],
+  // Mannat Harr Khushi Paane Ki is filed as Mannat 2 (and plain
+  // Mannat) on current sources; the long slug is stale Oct 2026.
+  "mannat-harr-khushi-paane-ki": ["mannat-2", "mannat", "mannat-har-khushi-paane-ki"],
+  "mannat-har-khushi-paane-ki": ["mannat-2", "mannat"],
+  "mannat-khushi-paane-ki": ["mannat-2", "mannat"],
+  "dilo-ki-ram-leela": ["dilon-ki-ram-leela"],
+  "dilo-ki-ramleela": ["dilon-ki-ram-leela", "dilo-ki-ram-leela"],
+  "roadies-rebirth": ["mtv-roadies-rebirth"],
+  "ye-fitoor-tera": ["yeh-fitoor-tera"],
+  "sa-re-ga-ma-pa": ["sa-re-ga-ma-pa-2026"],
 };
 function slugVariants(showSlug) {
-  return [showSlug, ...(SHOW_ALIASES[showSlug] || [])];
+  const base = String(showSlug || "").toLowerCase();
+  const out = [], seen = new Set();
+  const add = (s) => {
+    if (s && !seen.has(s) && out.length < 5) { seen.add(s); out.push(s); }
+  };
+  add(base);
+  for (const a of SHOW_ALIASES[base] || []) add(a);
+  // Generic listing-slug noise, each also alias-expanded one level
+  // (ganga-mai-ki-betiyan-01 -> ganga-mai-ki-betiyan -> ...-mayi-...).
+  const gen = [];
+  const pushGen = (s) => { if (s && s !== base && !gen.includes(s)) gen.push(s); };
+  pushGen(base.replace(/-0\d$/, ""));              // lakshmi-niwas-01, kapil-show-01
+  pushGen(base.replace(/-hd$/, ""));               // koffee-...-season-9-hd
+  pushGen(base.replace(/-season-(\d+)$/, "-$1"));  // kbc-season-18 -> kbc-18
+  pushGen(base.replace(/-s(\d+)$/, "-season-$1")); // koffee-s9 -> ...-season-9
+  pushGen(base.replace(/-s(\d+)$/, "-$1"));        // kbc-s18 -> kbc-18
+  if (/-sons$/.test(base) && !/-and-sons$/.test(base))
+    pushGen(base.replace(/-sons$/, "-and-sons"));  // mahadev-sons
+  pushGen(base.replace(/dilmein/g, "dil-mein"));   // tu-hi-re-dilmein
+  pushGen(base.replace(/ramleela/g, "ram-leela"));
+  // Doubled-letter collapse, one run at a time (vasuddha -> vasudha,
+  // lakshmi-niwass -> lakshmi-niwas, tumm-se-tum-tak, betiyaan,
+  // mannat-harr-... -> mannat-har-...). Last: genuine doubles
+  // (bigg-boss, mannat) only cost extra 404 rounds on a miss.
+  for (const m of base.matchAll(/([a-z])\1+/g))
+    pushGen(base.slice(0, m.index) + m[1] + base.slice(m.index + m[0].length));
+  for (const g of gen) {
+    add(g);
+    for (const a of SHOW_ALIASES[g] || []) add(a);
+  }
+  return out;
+}
+// Legs that strip "-season-N" before lookup lose the season the
+// sources file under (koffee-with-karan-season-9, kbc-18): try the
+// raw slug's variants first, then the stripped slug's.
+function epSlugVariants(rawSlug) {
+  const raw = String(rawSlug || "").toLowerCase();
+  const stripped = raw.replace(/-season-\d+$/, "");
+  return [...new Set([...slugVariants(raw), ...slugVariants(stripped)])].slice(0, 6);
 }
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -658,15 +721,17 @@ async function desiserialsPage(epUrl) {
   const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-([a-z0-9-]+)\//i);
   if (!m) throw new Error("cannot parse show/date from episode URL");
   const showSlug=m[1], dateSlug=m[2].toLowerCase();
-  let inconclusive=false; const jobs=[];
+  let inconclusive=false, epPageUrl=null;
+  // Variants in rounds (original first): a playable show costs the
+  // same 2 fetches as before; extra spellings only load on a miss.
   for (const variant of slugVariants(showSlug)) {
     const vRe=new RegExp('href="(https?://desiserials\\.watch/'+escRe(variant)+"-"+escRe(dateSlug)+'-full-episode-[^"#]*)"');
     const q=encodeURIComponent(variant.replace(/-/g," "));
-    for (const u of [DESISERIALS_WATCH+"/category/"+variant+"/",DESISERIALS_WATCH+"/?s="+q])
-      jobs.push(fetchText(u,{},4000).then(html=>{const lm=html.match(vRe); if(!lm) throw missError("absent",false); return lm[1].replace(/&amp;/g,"&");}).catch(e=>{if(!isDefinitiveMiss(e)&&!(e&&e.message==="absent"))inconclusive=true; throw e;}));
+    const jobs=[DESISERIALS_WATCH+"/category/"+variant+"/",DESISERIALS_WATCH+"/?s="+q]
+      .map(u=>fetchText(u,{},4000).then(html=>{const lm=html.match(vRe); if(!lm) throw missError("absent",false); return lm[1].replace(/&amp;/g,"&");}).catch(e=>{if(!isDefinitiveMiss(e)&&!(e&&e.message==="absent"))inconclusive=true; throw e;}));
+    try{ epPageUrl=await Promise.any(jobs); break; }catch(_){ /* next variant */ }
   }
-  let epPageUrl;
-  try{ epPageUrl=await Promise.any(jobs); }catch(_){ throw missError("episode not found",inconclusive); }
+  if (!epPageUrl) throw missError("episode not found",inconclusive);
   const epHtml=await fetchText(epPageUrl,{},4000);
   return {epPageUrl,epHtml};
 }
@@ -986,7 +1051,7 @@ async function resolveViaDesiTVBox(epUrl, part) {
   let page = null, pageUrl = null;
   // 1) Predictable slug on each mirror host.
   for (const host of DTB_HOSTS) {
-    for (const variant of slugVariants(showSlug)) {
+    for (const variant of epSlugVariants(m[1])) {
       const u = host + "/" + variant + "-" + dateSlug +
         "-video-episode-update-online/";
       try {
@@ -1010,7 +1075,7 @@ async function resolveViaDesiTVBox(epUrl, part) {
             "&per_page=10&_fields=slug,link,title", {}, 5000);
         const hit = Array.isArray(posts) && posts.find((x) =>
           x && x.slug && x.slug.includes(dateSlug) &&
-          slugVariants(showSlug).some((v) => x.slug.startsWith(v + "-")));
+          epSlugVariants(m[1]).some((v) => x.slug.startsWith(v + "-")));
         if (hit && hit.link) {
           page = await fetchText(hit.link, {}, 5000);
           pageUrl = hit.link;
@@ -1076,21 +1141,26 @@ async function resolveViaWpSerials(epUrl, part) {
   if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
   if (!m) throw new Error("cannot parse show/date from episode URL");
-  const showSlug = m[1].replace(/-season-\d+$/, ""), dateSlug = m[2].toLowerCase();
-  const jobs = [];
-  for (const host of WP_SERIAL_HOSTS) for (const variant of slugVariants(showSlug)) {
-    for (const suffix of ["watch-today-episode-online", "watch-full-episode", "watch-online"]) {
-      const u = host + "/" + variant + "-" + dateSlug + "-" + suffix + "/";
-      jobs.push(fetchText(u, {}, 5000).then((html) => {
-        const ub = html.match(/upbolt\.to\/(?:emb-|e\/)([a-z0-9]+)/i);
-        const vk = html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
-        if (!ub && !vk) throw missError("absent", false);
-        return { host, u, ub: ub && ub[1], vk: vk && vk[1] };
-      }));
+  const dateSlug = m[2].toLowerCase();
+  let found = null;
+  // Variants in rounds (original first) so extra spellings do not
+  // multiply upstream load for shows that already resolve.
+  for (const variant of epSlugVariants(m[1])) {
+    const jobs = [];
+    for (const host of WP_SERIAL_HOSTS) {
+      for (const suffix of ["watch-today-episode-online", "watch-full-episode", "watch-online"]) {
+        const u = host + "/" + variant + "-" + dateSlug + "-" + suffix + "/";
+        jobs.push(fetchText(u, {}, 5000).then((html) => {
+          const ub = html.match(/upbolt\.to\/(?:emb-|e\/)([a-z0-9]+)/i);
+          const vk = html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i);
+          if (!ub && !vk) throw missError("absent", false);
+          return { host, u, ub: ub && ub[1], vk: vk && vk[1] };
+        }));
+      }
     }
+    try { found = await Promise.any(jobs); break; } catch (_) { /* next variant */ }
   }
-  let found;
-  try { found = await Promise.any(jobs); } catch (_) { throw missError("episode not found", true); }
+  if (!found) throw missError("episode not found", true);
   if (found.vk) {
     const best = await vkspeedDirect(found.vk).catch(() => null);
     if (best && best.file) return { title:"", video:best.file, playUrl:best.file, subtitles:[], parts:[1], part:1, source:"wpserials", quality:best.label||"360p", embed:false };
@@ -1107,13 +1177,15 @@ async function resolveViaDtbVkspeed(epUrl, part) {
   if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const m = epUrl.match(/\/([a-z0-9-]+)-(\d+(?:st|nd|rd|th)-[a-z]+-\d{4})-full-episode-/i);
   if (!m) throw new Error("cannot parse show/date from episode URL");
-  const showSlug=m[1].replace(/-season-\d+$/,""), dateSlug=m[2].toLowerCase(); const jobs=[];
-  for (const host of DTB_HOSTS) for (const variant of slugVariants(showSlug)) {
-    const u=host+"/"+variant+"-"+dateSlug+"-video-episode-update-online/";
-    jobs.push(fetchText(u,{},5000).then(html=>{ const vk=html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i); if(!vk) throw missError("absent",false); return vk[1]; }));
+  const dateSlug=m[2].toLowerCase(); let embedId=null;
+  for (const variant of epSlugVariants(m[1])) {
+    const jobs=DTB_HOSTS.map(host=>{
+      const u=host+"/"+variant+"-"+dateSlug+"-video-episode-update-online/";
+      return fetchText(u,{},5000).then(html=>{ const vk=html.match(/vkspeed\.com\/embed-([a-z0-9]+)\.html/i); if(!vk) throw missError("absent",false); return vk[1]; });
+    });
+    try{ embedId=await Promise.any(jobs); break; }catch(_){ /* next variant */ }
   }
-  let embedId;
-  try{ embedId=await Promise.any(jobs); }catch(_){ throw missError("episode not found",true); }
+  if (!embedId) throw missError("episode not found",true);
   const best=await vkspeedDirect(embedId);
   return { title:"", video:best.file, playUrl:best.file, subtitles:[], parts:[1], part:1, source:"dtbvkspeed", quality:best.label||"360p", embed:false };
 }
@@ -1155,6 +1227,7 @@ function parseEpUrl(epUrl) {
   const day = Number(m[2]), month = m[4].toLowerCase(), year = Number(m[5]);
   if (!(month in MONTHS)) return null;
   return { showSlug: m[1].toLowerCase().replace(/-season-\d+$/, ""),
+    rawSlug: m[1].toLowerCase(),
     dateSlug: (m[2] + m[3] + "-" + month + "-" + m[5]).toLowerCase(),
     day, month, year, ord: m[2] + m[3].toLowerCase(),
     dateMs: Date.UTC(year, MONTHS[month], day) };
@@ -1201,18 +1274,25 @@ async function resolveViaGilli(epUrl, part) {
   if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const ep = parseEpUrl(epUrl);
   if (!ep) throw new Error("cannot parse show/date from episode URL");
-  const variants = [...new Set([GILLI_ALIASES[ep.showSlug], ep.showSlug,
+  const variants = [...new Set([GILLI_ALIASES[ep.showSlug],
+    ...epSlugVariants(ep.rawSlug),
     ep.showSlug.endsWith("a") ? ep.showSlug + "a" : null,
-    ep.showSlug.endsWith("e") ? ep.showSlug + "e" : null].filter(Boolean))];
+    ep.showSlug.endsWith("e") ? ep.showSlug + "e" : null].filter(Boolean))].slice(0, 6);
+  // Episode slugs may carry a channel infix before the date
+  // (tum-se-tum-tak-zee-tv-31st-december-2026-..., vasudha-zee-tv-...,
+  // verified 1 Jan 2027). Allow Hindi channel infixes only: a
+  // regional infix (lakshmi-niwas-zee-marathi-...) is a different
+  // version of the show and must never match a Hindi episode.
+  const infix = "(?:zee-tv-|star-plus-|colors-tv-|sony-tv-|sab-tv-|dangal-tv-|sun-neo-|star-bharat-|mtv-)?";
+  const matchRes = variants.map((v) =>
+    new RegExp("/v/" + escRe(v) + "-" + infix + escRe(ep.dateSlug) + "-"));
   let epPageUrl = null, inconclusive = false;
   for (const variant of variants) {
     let tvHtml;
     try { tvHtml = await gilliFetch(GILLI + "/tvshow/" + variant + "/", 30 * 60 * 1000); }
     catch (_) { inconclusive = true; break; } // slow site: do not multiply load
     if (!tvHtml) continue; // 404: try next slug variant
-    const matchIn = (links) => links.find((l) =>
-      l.includes("/v/" + variant + "-" + ep.dateSlug + "-") ||
-      l.includes("/v/" + ep.showSlug + "-" + ep.dateSlug + "-"));
+    const matchIn = (links) => links.find((l) => matchRes.some((re) => re.test(l)));
     epPageUrl = matchIn(gilliLinks(tvHtml)) || null;
     if (!epPageUrl) {
       // Playlist: 30 episodes/page, newest first. Start at the
@@ -1261,23 +1341,28 @@ const GOGOTV = "https://gogotvserial.com";
 async function resolveViaGogoTv(epUrl, part) {
   const ep = parseEpUrl(epUrl);
   if (!ep) throw new Error("cannot parse show/date from episode URL");
+  const variants = epSlugVariants(ep.rawSlug);
   let epPageUrl = null, page = null, inconclusive = false;
-  for (const variant of slugVariants(ep.showSlug)) {
+  for (const variant of variants) {
     const u = GOGOTV + "/" + variant + "-" + ep.dateSlug + "-full-episode/";
     try { page = await fetchTextOr404(u, {}, 6000); } catch (_) { inconclusive = true; }
     if (page) { epPageUrl = u; break; }
   }
   if (!page) {
-    // Slug may carry an episode-number suffix: wp-json search,
-    // strict show+date match on the result URL.
-    try {
-      const q = encodeURIComponent(ep.showSlug.replace(/-/g, " ") + " " +
-        ep.ord + " " + ep.month + " " + ep.year);
-      const hits = await fetchJson(GOGOTV + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
-      const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
-        slugVariants(ep.showSlug).some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-full-episode")));
-      if (hit) { epPageUrl = hit.url; page = await fetchText(epPageUrl, {}, 6000); }
-    } catch (_) { inconclusive = true; }
+    // Slug may carry a suffix after the date (-watch-full-episode-
+    // online, episode number): wp-json search per variant (the
+    // corrected spelling is what search indexes), strict
+    // variant+exact-date match on the result URL.
+    for (const variant of variants.slice(0, 4)) {
+      try {
+        const q = encodeURIComponent(variant.replace(/-/g, " ") + " " +
+          ep.ord + " " + ep.month + " " + ep.year);
+        const hits = await fetchJson(GOGOTV + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
+        const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
+          variants.some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-")));
+        if (hit) { epPageUrl = hit.url; page = await fetchText(epPageUrl, {}, 6000); break; }
+      } catch (_) { inconclusive = true; }
+    }
   }
   if (!page) throw missError("episode not found", inconclusive);
   const vidups = [...new Set([...page.matchAll(
@@ -1312,16 +1397,23 @@ async function resolveViaDst(epUrl, part) {
   if (part > 1) { const e = missError("single-video source, no part " + part, false); e.parts = [1]; throw e; }
   const ep = parseEpUrl(epUrl);
   if (!ep) throw new Error("cannot parse show/date from episode URL");
-  let epPageUrl = null;
-  try {
-    const q = encodeURIComponent(ep.showSlug.replace(/-/g, " ") + " " +
-      ep.ord + " " + ep.month + " " + ep.year);
-    const hits = await fetchJson(DST + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
-    const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
-      slugVariants(ep.showSlug).some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-full-episode")));
-    if (hit) epPageUrl = hit.url;
-  } catch (_) { throw missError("episode search failed", true); }
-  if (!epPageUrl) throw missError("episode not found", false);
+  const variants = epSlugVariants(ep.rawSlug);
+  let epPageUrl = null, inconclusive = false;
+  // Search per variant: the listing spelling (mannat-harr-...,
+  // vasuddha) returns nothing, the corrected one (mannat-2,
+  // vasudha) returns the episode. Strict variant+exact-date URL
+  // match; suffix after the date is free (-full-episode-352 etc).
+  for (const variant of variants.slice(0, 4)) {
+    try {
+      const q = encodeURIComponent(variant.replace(/-/g, " ") + " " +
+        ep.ord + " " + ep.month + " " + ep.year);
+      const hits = await fetchJson(DST + "/wp-json/wp/v2/search?search=" + q + "&per_page=10", {}, 6000);
+      const hit = Array.isArray(hits) && hits.find((h) => h && h.url &&
+        variants.some((v) => h.url.includes("/" + v + "-" + ep.dateSlug + "-")));
+      if (hit) { epPageUrl = hit.url; break; }
+    } catch (_) { inconclusive = true; }
+  }
+  if (!epPageUrl) throw missError("episode not found", inconclusive);
   const page = await fetchText(epPageUrl, {}, 6000);
   const emb = page.match(/https:\/\/morencius\.com\/embed\/[a-z0-9]+/i);
   if (!emb) throw missError("no player on episode page", true);
@@ -1723,6 +1815,191 @@ async function globalSearch(q){
   epList = epList.filter((e)=>!(Date.parse(e.date) > Date.now() + 36*3600000));
   const episodes=epList.slice(0,60);
   return {episodes,shows:showList.slice(0,60),count:episodes.length};
+}
+
+// --- Catalog dedupe (1 Jan 2027 audit: 107 entries) ---
+// The wider catalog unions WP categories by slug only, so one show
+// filed under spelling variants (dilo/dilon, ganga mai/mayi,
+// lakshmi-niwas/-01/-niwass, tumsetumtak/tumm-se-tum-tak) appeared
+// 2-4 times, and channel categories (Colors TV, Star Plus, Zee TV,
+// Sony TV/Sab, MTV India, Netflix) appeared as pseudo-shows whose
+// "latest episode" is some other show. dedupeCatalogShows() groups
+// by normalized name, drops exact channel matches, and keeps one
+// slug per show: playable first, then highest count, then most
+// servers/eps, then cleanest slug. Dropped variant slugs are kept
+// in `aliases` so search/episode fallback can still reach episodes
+// filed only under a variant. Numbered seasons stay separate
+// (Pitch To Get Rich != Pitch To Get Rich 2, Mannat != Mannat 2):
+// only the word "season" before a number is dropped, so
+// "Kaun Banega Crorepati 18" == "... Season 18" == "... S18".
+// No fuzzy/edit-distance merging: spelling variants that
+// normalization cannot prove identical go in SHOW_NAME_ALIASES,
+// each observed in the audit (episode titles confirm mannat ==
+// mannat-harr-khushi-paane-ki and tum-dena-saath-mera ==
+// o-humnava-tum-dena-saath-mera on the same date).
+const CHANNEL_SLUGS = new Set([
+  "colors-tv", "colorstv", "colorstv-hd", "mtv-india", "netflix",
+  "sony-sab-tv", "sony-tv", "star-plus", "zee-tv", "zeetv",
+  "sab-tv", "dangal-tv", "star-bharat", "sony-liv", "zee5",
+  "hotstar", "jiohotstar", "voot", "mx-player", "prime-video",
+  "amazon-prime-video",
+]);
+const CHANNEL_NAMES = new Set([
+  "colors tv", "mtv india", "netflix", "sony sab tv", "sony tv",
+  "star plus", "zee tv", "sab tv", "dangal tv", "star bharat",
+  "sony liv", "zee5", "hotstar", "jiohotstar", "voot",
+  "mx player", "prime video", "amazon prime video",
+]);
+// Normalized-name -> canonical normalized-name (audit-observed).
+const SHOW_NAME_ALIASES = {
+  "bareilly ke bacchan": "bareilly ke bachchan",
+  "dilon ki ram leela": "dilo ki ram leela",
+  "ganga mayi ki betiyan": "ganga mai ki betiyan",
+  "kyunki rishton ke bhi roop badalte hain":
+    "kyunki rishton ke bhi roop badalte hai",
+  "oh humnava tum dena saath mera": "o humnava tum dena saath mera",
+  "tum dena saath mera": "o humnava tum dena saath mera",
+  "roadies rebirth": "mtv roadies rebirth",
+  "sayoneee": "sayonee",
+  "shubh shagun shehnaiyan": "shubh shagun shahnaiyaan",
+  "mannat harr khushi paane ki": "mannat",
+};
+// Audit seed (1 Jan 2027, ~/workspace/serials-all/audit.json).
+// The catalog endpoint itself has no playable field (WP categories
+// carry only name/slug/count), so without this seed the highest-
+// count slug wins even when it is the dead variant: Kaun Banega
+// Crorepati Season 18 (count 24, 0 servers) over ...-18 (count 1,
+// 3 servers), and ye-fitoor-tera (count 32, show 503) over
+// yeh-fitoor-tera (count 7, 3 servers). Seeded unplayable variants
+// rank last; a group is hidden only when EVERY variant is seeded
+// unplayable (a new unknown variant revives it as unverified).
+// Inconclusive audit results are deliberately NOT seeded
+// (vasudha, sohni-aur-nahi-koi-honi, mann-sundar: servers=0 but
+// definitive=false / 503) — they stay listed, marked unverified,
+// because hiding on an inconclusive probe hides playable shows.
+// The seed EXPIRES: after AUDIT_SEED_UNTIL it is ignored and
+// seeded groups return as unverified until re-audited, so a show
+// that gains a source is never hidden forever. Re-run the audit
+// and refresh this seed before the expiry date.
+const AUDIT_SEED_UNTIL = Date.parse("2027-01-15T00:00:00Z");
+const AUDIT_PLAYABLE_SLUGS = new Set([
+  "kaun-banega-crorepati-18", "yeh-fitoor-tera",
+  // Resolver slug-variant fix (same audit) makes this play again.
+  "tum-se-tum-tak",
+]);
+const AUDIT_UNPLAYABLE_SLUGS = new Set([
+  // Dead variants of shows that play under another slug.
+  "dilo-ki-ramleela", "dilo-ki-ram-leela-01",
+  "gangamaikibetiyan", "ganga-mai-ki-betiyan-01",
+  "ganga-mai-ki-betiyaan", "kaun-banega-crorepati-season-18",
+  "kaun-banega-crorepati-s18", "koffee-with-karan-s9",
+  "koffee-with-karan-season-9-hd", "lakshmi-niwas-01",
+  "lakshmi-niwass", "mahadev-sons", "mannat-harr-khushi-paane-ki",
+  "roadies-rebirth", "sa-re-ga-ma-pa-01",
+  "the-great-indian-kapil-show-01", "tu-hi-re-dilmein",
+  "vasuddha", "ye-fitoor-tera",
+  // Whole shows with no playable source (definitive 0 servers),
+  // plus show-endpoint 502/503 with 0 episodes listed.
+  "andheron-ka-devta", "bigg-boss-20", "hamari-bhabhi-number-1",
+  "ishq-junooni", "ishq-sarfira", "kaisi-teri-dillagi",
+  "lock-upp-season-2", "mahek-tere-ishq-ki", "mann-atisundar",
+  "mera-sindoor", "pati-brahmachari", "rimjhim",
+]);
+function normalizeShowName(name) {
+  let s = String(name || "")
+    .replace(/&amp;/gi, " and ").replace(/&/g, " and ")
+    .toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ").trim();
+  let toks = s ? s.split(" ") : [];
+  toks = toks.flatMap((t) => {
+    const m = t.match(/^s(\d+)$/);
+    return m ? ["season", m[1]] : [t];
+  });
+  toks = toks.filter((t, i) => t !== "hd" &&
+    !(t === "season" && /^\d+$/.test(toks[i + 1] || "")));
+  if (toks.length > 1 && toks[toks.length - 1] === "01") toks.pop();
+  return toks.join(" ");
+}
+function canonicalShowKey(name) {
+  const k = normalizeShowName(name);
+  return SHOW_NAME_ALIASES[k] || k;
+}
+function isChannelShow(show) {
+  return CHANNEL_SLUGS.has(String(show.slug || "").toLowerCase()) ||
+    CHANNEL_NAMES.has(normalizeShowName(show.name));
+}
+function cleanSlugScore(show) {
+  const slug = String(show.slug || "");
+  let score = 0;
+  if (/-01$/.test(slug)) score -= 3;
+  if (/-hd$/.test(slug)) score -= 3;
+  if (!slug.includes("-") && /\s/.test(String(show.name || ""))) score -= 2;
+  if (/(.)\1\1/.test(slug)) score -= 1;
+  return score;
+}
+// Pure + offline-testable. Input entries may carry audit fields
+// (playable/servers/eps/definitive/verdict); production catalog
+// entries carry only slug/name/count and rely on the audit seed.
+// Returns { shows, hidden, droppedChannels, dedupedFrom }.
+// `shows` is the render list; `hidden` is the honest no-source
+// list (never render it); unverified shows carry playable:null.
+function dedupeCatalogShows(rawShows, opts) {
+  const now = (opts && opts.now) || Date.now();
+  const seedLive = now < AUDIT_SEED_UNTIL;
+  const bySlug = new Map();
+  for (const s of rawShows || []) {
+    if (!s || !s.slug || !s.name) continue;
+    const prev = bySlug.get(s.slug);
+    if (!prev || (s.count || 0) > (prev.count || 0)) bySlug.set(s.slug, s);
+  }
+  const droppedChannels = [];
+  const groups = new Map();
+  for (const s of bySlug.values()) {
+    if (isChannelShow(s)) { droppedChannels.push(s.slug); continue; }
+    const key = canonicalShowKey(s.name) || s.slug;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  const playScore = (s) => {
+    if (s.playable === true ||
+        (seedLive && AUDIT_PLAYABLE_SLUGS.has(s.slug))) return 2;
+    if ((s.playable === false && s.definitive === true) ||
+        /^show-error:/.test(s.verdict || "") ||
+        (seedLive && AUDIT_UNPLAYABLE_SLUGS.has(s.slug))) return 0;
+    return 1; // unknown / inconclusive: never rank as dead
+  };
+  const shows = [], hidden = [];
+  for (const [key, variants] of groups) {
+    const ranked = [...variants].sort((a, b) =>
+      playScore(b) - playScore(a) ||
+      (b.count || 0) - (a.count || 0) ||
+      (b.servers || 0) - (a.servers || 0) ||
+      (b.eps || 0) - (a.eps || 0) ||
+      cleanSlugScore(b) - cleanSlugScore(a) ||
+      a.slug.localeCompare(b.slug));
+    const winner = ranked[0];
+    const anyPlayable = variants.some((s) => playScore(s) === 2);
+    const allDead = variants.every((s) => playScore(s) === 0);
+    const entry = {
+      slug: winner.slug,
+      name: String(winner.name).replace(/&amp;/gi, "&").trim(),
+      count: winner.count || 0,
+      aliases: ranked.slice(1).map((s) => s.slug),
+      playable: anyPlayable ? true : allDead ? false : null,
+    };
+    if (allDead) {
+      entry.hidden = true;
+      entry.reason = "no playable source (2027-01-01 audit)";
+      hidden.push(entry);
+    } else {
+      if (!anyPlayable) entry.unverified = true;
+      shows.push(entry);
+    }
+  }
+  shows.sort((a, b) => a.name.localeCompare(b.name));
+  hidden.sort((a, b) => a.name.localeCompare(b.name));
+  droppedChannels.sort();
+  return { shows, hidden, droppedChannels, dedupedFrom: bySlug.size };
 }
 
 module.exports = async (req, res) => {
@@ -2153,8 +2430,10 @@ module.exports = async (req, res) => {
   }
 
   // --- Wider catalog: ?catalog=1 (30 Dec 2026) ---
-  // Union of show categories across every WP serial host (107 current
-  // shows vs stale static catalog). Frontend merges into All Shows.
+  // Union of show categories across every WP serial host (107 raw
+  // categories 1 Jan 2027 -> 68 shows after dedupe/channel drop,
+  // 55 listed + 13 hidden no-source). Frontend merges .shows
+  // into All Shows; never render .hidden.
   if (req.query.showcatalog) {
     const hosts = ["https://desiserialtv.co","https://yodesiserial.co",
       "https://gogoserial.cc","https://yodesitv.org.in",...DTB_HOSTS];
@@ -2170,14 +2449,24 @@ module.exports = async (req, res) => {
           const cats = await fetchJson(host + "/wp-json/wp/v2/categories?per_page=100&page=" + pg + "&_fields=name,slug,count", {}, 6000);
           if (!Array.isArray(cats) || !cats.length) break;
           for (const c of cats) {
-            if (c && c.slug && c.count > 0 && !shows.has(c.slug))
+            if (!c || !c.slug || !(c.count > 0)) continue;
+            const prev = shows.get(c.slug);
+            // Same slug on several hosts: keep the highest count,
+            // not whichever host answered first (dedupe ranking
+            // compares counts across spelling variants).
+            if (!prev || c.count > prev.count)
               shows.set(c.slug, { slug: c.slug, name: c.name, count: c.count });
           }
           if (cats.length < 100) break;
         } catch (_) { break; }
       }
     }));
-    const catalogData = { shows: [...shows.values()].sort((a,b)=>a.name.localeCompare(b.name)) };
+    // Dedupe spelling variants + drop channel pseudo-shows +
+    // hide audit-proven no-source shows (see dedupeCatalogShows).
+    // Frontend renders catalogData.shows only; .hidden is the
+    // honest no-source list, .droppedChannels for debugging.
+    const catalogData = { catalogVersion: 2,
+      ...dedupeCatalogShows([...shows.values()]) };
     // Never cache an empty catalog: one bad-egress hour poisoned
     // All Shows for an hour (live: 0 shows, 1 Jan 2027).
     if (catalogData.shows.length)
@@ -2446,3 +2735,7 @@ module.exports = async (req, res) => {
     }
   }
 };
+
+// Offline test hooks (catalog dedupe audit).
+module.exports.dedupeCatalogShows = dedupeCatalogShows;
+module.exports.normalizeShowName = normalizeShowName;
