@@ -1,0 +1,106 @@
+// api/lightserv.js — Server 5 direct resolve (2 Jan 2027).
+// VidLink embed blocked/no picture in Chrome and its direct API
+// only gives HEVC MP4 / 15-min DASH preview on obscure titles.
+// Replacement: LightServ direct HLS (keepfast -> stellardraftnexus),
+// resolved server-side, playlists/segments/key/captions proxied
+// (no CORS upstream; foreign Origin swaps key URI, so fetch bare).
+// GET /api/lightserv?tmdb=155[&season=1&episode=1]
+//   -> { ok, playlist:"/api/lightserv?proxy=...", captions:[...] }
+// GET /api/lightserv?proxy=<encoded upstream url> -> proxied body
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+function cors(res){res.setHeader("Access-Control-Allow-Origin","*");res.setHeader("Access-Control-Allow-Methods","GET, HEAD, OPTIONS");res.setHeader("Access-Control-Allow-Headers","*");res.setHeader("Access-Control-Expose-Headers","Content-Range, Content-Length, Accept-Ranges");}
+function json(res,status,obj){cors(res);res.setHeader("Cache-Control","no-store");res.statusCode=status;res.setHeader("Content-Type","application/json; charset=utf-8");res.end(JSON.stringify(obj));}
+async function fetchT(url,opts,ms){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms||10000);try{return await fetch(url,{...(opts||{}),signal:c.signal});}finally{clearTimeout(t);}}
+const PROXY_HOSTS = /(^|\.)handmadecare\.space$|^stellardraftnexus\.com$/;
+function proxyUrl(u){return "/api/lightserv?proxy="+encodeURIComponent(u);}
+
+async function resolveLightServ(type,tmdb,season,episode){
+  const ref = type==="tv" ? `https://keepfast.st/embed/tv/${tmdb}/${season}/${episode}` : `https://keepfast.st/embed/movie/${tmdb}`;
+  const api = type==="tv"
+    ? `https://data.keepfast.st/embed/src?type=tv&id=${tmdb}&s=${season}&e=${episode}`
+    : `https://data.keepfast.st/embed/src?type=movie&id=${tmdb}`;
+  const jr = await fetchT(api,{headers:{"User-Agent":UA,Referer:ref}},9000);
+  if(!jr.ok) return null;
+  const j = await jr.json().catch(()=>null);
+  if(!j || !j.src) return null;
+  const title = (j.meta && j.meta.title) || "";
+  if(!title) return null; // empty meta = no copy (Kainan2), never guess
+  const hr = await fetchT(j.src,{headers:{"User-Agent":UA,Referer:ref}},9000);
+  if(!hr.ok) return null;
+  const html = await hr.text();
+  const m = html.match(/window\.__LSV=(\[.*?\]);<\/script>/s);
+  if(!m) return null;
+  let lsv; try{ lsv = JSON.parse(m[1]); }catch{ return null; }
+  const entries = Array.isArray(lsv[0]) ? lsv[0] : [];
+  for(const entry of entries.slice(0,3)){
+    const hash = ((entry && entry.m || "").match(/btih:([0-9A-Fa-f]{40})/) || [])[1];
+    if(!hash) continue;
+    const H = hash.toUpperCase();
+    const p = (lsv[1] && lsv[1][H] && lsv[1][H].k) || "";
+    const er = await fetchT(`https://stellardraftnexus.com/lightserv/edge?h=${H}&p=${encodeURIComponent(p)}`,{headers:{"User-Agent":UA}},9000).catch(()=>null);
+    if(!er || !er.ok) continue;
+    const edge = await er.json().catch(()=>null);
+    const playlists = (edge && edge.u) || [];
+    if(!playlists.length) continue;
+    // verify first playlist answers bare (no Origin) as HLS
+    let chosen = null;
+    for(const u of playlists.slice(0,4)){
+      const pr = await fetchT(u,{headers:{"User-Agent":UA}},7000).catch(()=>null);
+      if(pr && pr.ok){ const t = await pr.text(); if(t.startsWith("#EXTM3U")){ chosen = u; break; } }
+    }
+    if(!chosen) continue;
+    const captions = [...html.matchAll(/<track src="([^"]+)"[^>]*label="([^"]+)"/g)]
+      .map(([,src,label])=>({url:proxyUrl(new URL(src,"https://stellardraftnexus.com").href),language:label.slice(0,2).toLowerCase(),label,type:"subtitles"}));
+    return {title,quality:entry.label||entry.q||"",playlist:proxyUrl(chosen),captions};
+  }
+  return null;
+}
+
+async function proxy(req,res,raw){
+  let u; try{ u = new URL(raw); }catch{ return json(res,400,{ok:false,error:"bad proxy url"}); }
+  if(u.protocol!=="https:" || !PROXY_HOSTS.test(u.hostname)) return json(res,403,{ok:false,error:"host not allowed"});
+  const headers = {"User-Agent":UA}; // NO Origin: foreign Origin swaps AES key URI to invalid host
+  if(req.headers && req.headers.range) headers.Range = req.headers.range;
+  const r = await fetchT(u.href,{headers},20000);
+  cors(res);
+  res.statusCode = r.status;
+  const ct = r.headers.get("content-type") || "";
+  const isPlaylist = /\.m3u8($|\?)/i.test(u.pathname+u.search) || /mpegurl/i.test(ct);
+  if(isPlaylist && r.ok){
+    const text = await r.text();
+    if(!text.startsWith("#EXTM3U")){ res.setHeader("Content-Type",ct||"text/plain"); return res.end(text); }
+    const rewritten = text.split("\n").map((line)=>{
+      const t = line.trim();
+      if(!t) return line;
+      if(t.startsWith("#")) return line.replace(/URI="([^"]+)"/g,(mm,uri)=>{
+        try{ return 'URI="'+proxyUrl(new URL(uri,u).href)+'"'; }catch{ return mm; }
+      });
+      try{ return proxyUrl(new URL(t,u).href); }catch{ return line; }
+    }).join("\n");
+    res.setHeader("Content-Type","application/vnd.apple.mpegurl");
+    res.setHeader("Cache-Control","no-store");
+    return res.end(rewritten);
+  }
+  for(const h of ["content-type","content-length","content-range","accept-ranges"]){
+    const v = r.headers.get(h); if(v) res.setHeader(h,v);
+  }
+  res.setHeader("Cache-Control","no-store");
+  if(req.method==="HEAD" || !r.body) return res.end();
+  const buf = Buffer.from(await r.arrayBuffer());
+  return res.end(buf);
+}
+
+module.exports = async function handler(req,res){
+  if(req.method==="OPTIONS"){cors(res);res.statusCode=204;return res.end();}
+  const q = req.query || {};
+  try{
+    if(q.proxy) return await proxy(req,res,String(q.proxy));
+    const tmdb = String(q.tmdb||"").replace(/\D/g,"");
+    const season = parseInt(q.season,10), episode = parseInt(q.episode,10);
+    const type = (season>0 && episode>0) ? "tv" : "movie";
+    if(!tmdb) return json(res,400,{ok:false,error:"tmdb required"});
+    const ans = await resolveLightServ(type,tmdb,season,episode);
+    if(!ans) return json(res,200,{ok:false,error:"no-copy"});
+    return json(res,200,{ok:true,...ans});
+  }catch(e){ return json(res,200,{ok:false,error:String(e&&e.message||e).slice(0,120)}); }
+};

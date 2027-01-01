@@ -13,12 +13,13 @@ import stream from "../../api/stream.js";
 import kuResult from "../../api/ku-result.js";
 import cinejoy from "../../api/cinejoy.js";
 import xpass from "../../api/xpass.js";
+import lightserv from "../../api/lightserv.js";
 import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
   "resolve-movie": resolveMovie, resolve, sources, stream,
-  "ku-result": kuResult, cinejoy, xpass,
+  "ku-result": kuResult, cinejoy, xpass, lightserv,
 };
 const unwrap = (h) => (typeof h === "function" ? h : h && h.default);
 
