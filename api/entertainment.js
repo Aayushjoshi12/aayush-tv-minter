@@ -1878,7 +1878,11 @@ module.exports = async (req, res) => {
           ? "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2 + "&alt=1" : "";
         if (alt.kind === "hls" || /\.m3u8/.test(videoUrl2)) { return hlsPlayerHtml(res, "?hls=" + encodeURIComponent(videoUrl2), null, req.query.t, altStreamUrl); }
         if (!req.query.raw && !req.headers.range) {
-          const rawUrl = "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2
+          // Worker fetch strips Range to streamlock (seek returned
+          // chunk 0, freeze); Azure node fetch honors it. Route
+          // proxied MP4 raw bytes via Azure host.
+          const rawBase = /\.streamlock\.net$/.test((()=>{try{return new URL(videoUrl2).hostname}catch(_){return ""}})()) ? "https://minter.balenshah.tech" : "";
+          const rawUrl = rawBase + "/api/entertainment?stream=" + encodeURIComponent(epUrl2) + "&part=" + part2
             + (serverCode ? "&server=" + serverCode : "") + (req.query.alt ? "&alt=1" : "") + "&raw=1";
           // Transfer trim (21 Dec 2026, Vercel 90%): do NOT pipe
           // episode bytes through Vercel when the browser can play
