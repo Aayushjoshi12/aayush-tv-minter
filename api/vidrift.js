@@ -24,6 +24,20 @@ async function fetchT(url,opts,ms){const c=new AbortController();const t=setTime
 const PROXY_HOSTS = /(^|\.)darkbright6\.top$|(^|\.)getupindo\.top$|^embed\.vidrift\.(net|in)$/;
 function proxyUrl(u){return "/api/vidrift?proxy="+encodeURIComponent(u);}
 const cache = new Map();
+let httpsMod=null; try{ httpsMod=require("https"); }catch{}
+// fetch() drops Sec-Fetch-* (forbidden headers) and embed 403s
+// non-iframe fetches; raw https.request preserves them.
+function fetchEmbed(url,headers){
+  if(!httpsMod || !httpsMod.request) return fetchT(url,{headers},10000);
+  return new Promise((resolve,reject)=>{
+    const req=httpsMod.request(url,{headers,timeout:10000},(r)=>{
+      const chunks=[]; r.on("data",(c)=>chunks.push(c));
+      r.on("end",()=>resolve({ok:r.statusCode>=200&&r.statusCode<300,status:r.statusCode,text:async()=>Buffer.concat(chunks).toString("utf8")}));
+    });
+    req.on("timeout",()=>req.destroy(new Error("timeout")));
+    req.on("error",reject); req.end();
+  });
+}
 
 function field(html,name){
   const m = html.match(new RegExp('"'+name+'":"([^"]*)"'));
@@ -56,7 +70,7 @@ async function resolveVidrift(type,tmdb,season,episode){
     try{
       const embed=`https://${host}/embed/${path}`;
       // embed 403s non-iframe fetches ("Embed this page in an iframe")
-      const r=await fetchT(embed,{headers:{"User-Agent":UA,Referer:WRAP_REF,Accept:"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Accept-Language":"en-US,en;q=0.9","Sec-Fetch-Dest":"iframe","Sec-Fetch-Mode":"navigate","Sec-Fetch-Site":"cross-site","Upgrade-Insecure-Requests":"1"}},10000);
+      const r=await fetchEmbed(embed,{"User-Agent":UA,Referer:WRAP_REF,Accept:"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Accept-Language":"en-US,en;q=0.9","Sec-Fetch-Dest":"iframe","Sec-Fetch-Mode":"navigate","Sec-Fetch-Site":"cross-site","Upgrade-Insecure-Requests":"1"});
       if(globalThis.__vrDebug) globalThis.__vrDebug.push(host+" "+r.status); if(!r.ok) continue;
       const html=await r.text();
       if(!html.includes("embedMeta")) continue;
