@@ -72,7 +72,7 @@ test("sv197 schedule proof window + exact auto",()=>{
 
 test("sv197 markers",()=>{
   const idx=fs.readFileSync(new URL("../worker/src/index.js",import.meta.url),"utf8");
-  assert.match(idx,/BUILD = "sv197"/);
+  assert.match(idx,/BUILD = "sv198"/);
   const site=process.env.HOME+"/workspace/live-sv194/site/";
   assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=60/);
   assert.match(fs.readFileSync(site+"streams.html","utf8"),/listed-live-must-play/);

@@ -1255,6 +1255,7 @@ const PPV_MIRROR_API = "https://sportsbite.org/api/board/streams";
 const REED_API = "https://fixtures.st/api/streams"; // Reedstreams public API, no key, ACAO *, s-maxage=15
 const PIT_API = "https://pitsport.st/api/v1";
 const OFFSIDE_API = "https://offside.st/api/v1/public/matches?status=all";
+const AURASPORTS_API = "https://aurasports.xyz/api/schedule";
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // BinTV's old JSON API (api.bintv.link) is dead — it does not even
 // answer (verified 7 Dec 2026). The current BinTV app
@@ -2369,8 +2370,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
       // won auto): tier3, never counts proven, rescue target.
       return {s,i,...r,native:false,tier:3};
     }
-    if(s.kind==='offside'){
-      const t=offsideType(String(s.ref||''));
+    if(s.kind==='aura'||s.kind==='offside'){
+      const t=s.kind==='aura'?'aura':offsideType(String(s.ref||''));
       if(t==='aura'){
         // NOT native tier0 (29 Dec 2026 probe): the auraplay
         // manifest is referer-bound and its .image segments are
@@ -2386,9 +2387,9 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
         // failure stays soft (server kept, identity gated).
         const t0=Date.now();
         try{
-          const id=new URL(String(s.ref)).pathname.split('/')[3]||'';
+          const id=s.kind==='aura'?String(s.ref).split('/').pop():new URL(String(s.ref)).pathname.split('/')[3]||'';
           if(!/^[A-Za-z0-9._-]{1,80}$/.test(id)) throw new Error('bad aura id');
-          const r=await fetchGuarded('https://frame.embedme.cfd/offside/'+id,
+          const r=await fetchGuarded(s.kind==='aura'?String(s.ref):'https://frame.embedme.cfd/offside/'+id,
             {headers:{'User-Agent':UA,Referer:String(s.ref)}},3500,65536);
           const body=r.ok?await r.text():'';
           const title=((body.match(/"title"\s*:\s*"([^"]+)"/)||[])[1]||'');
@@ -2398,7 +2399,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
             if(!words(home).some((w)=>tw.includes(w))||!words(away).some((w)=>tw.includes(w)))
               return {s,i,v:'dead',ms:Date.now()-t0,native:false,tier:3};
           }
-          if(r.ok&&/hls\.auraplay\.cfd\/live\//.test(body)&&/segment-decoder/.test(body))
+          if(r.ok&&/auraplay/.test(body)&&/segment-decoder/.test(body))
             return {s,i,v:'good',ms:Date.now()-t0,native:false,tier:3}; // offside shell prerollRisk
         }catch(e){}
         return {s,i,v:'soft',ms:Date.now()-t0,native:false,tier:3};
@@ -2997,7 +2998,7 @@ function fillLogos(dst, src, reversed) {
 // Embed shells can carry a preroll/ad before the match picture:
 // shell-good is never segment proof and must never win/lock auto
 // ahead of a segment-proven server. Generic labels unchanged.
-const PREROLL_KINDS = new Set(["dami","huri","falcon","tap4","sf","fx2","offside","footybite","fx1","ppv","reed","pit","bintv","livetv","cdnlivetv","iframe"]); // sv189: Sydney FC footybite shell carried in-stream ad, was not flagged
+const PREROLL_KINDS = new Set(["aura","dami","huri","falcon","tap4","sf","fx2","offside","footybite","fx1","ppv","reed","pit","bintv","livetv","cdnlivetv","iframe"]); // sv189: Sydney FC footybite shell carried in-stream ad, was not flagged
 function annotateProof(src, tier, native) {
   const proof = typeof tier === "number" ? tier : 3;
   const out = { ...src, proof, native: !!native };
@@ -3444,6 +3445,9 @@ const PROVEN_KINDS = new Set([
   // channel slots excepted in hasProvenSource): an offside-only
   // live match must read live, not upcoming.
   "offside",
+  // AuraSports Admin: ESPN-event inner, live rows inner-probed
+  // in the collector before listing (2 Jan 2027).
+  "aura",
 ]);
 const KNOWN_GOOD_DEMBED_IDS = new Set(["60"]);
 function isDirectPlayerEmbed(src) {
@@ -4871,6 +4875,13 @@ async function resolveSource(kind, ref, iframeUrl) {
       return resolveTaifood(ref);
     case "offside":
       return resolveOffside(ref);
+    case "aura": {
+      // Admin inner only, host/path pinned; player proxy strips
+      // the scatter script (no ads/popunder route).
+      if (!/^https:\/\/clappr\.embedme\.cfd\/clappr\/espn-\d+$/.test(String(ref || "")))
+        return null;
+      return { kind: "iframe", url: adStrippedPlayerUrl(String(ref)) };
+    }
     case "fx1": {
       // PP direct unwrap: native HLS via the Azure-pinned
       // ?fxplay=1 minting manifest proxy (see mintFx1Manifest).
@@ -7310,6 +7321,126 @@ async function collectOffside() {
   return staleEntries(out, offsideMemo.ts);
 }
 
+
+// --- AuraSports collector (2 Jan 2027) ------------------------
+// Schedule API (found in the site bundle, verified live):
+// GET aurasports.xyz/api/schedule -> [{category_name, schedule:
+// [{id:"espn-<eventId>", title, league_name, date (ms), status,
+// teams:{home:{name,badge},away:{...}}, thumbnail, sources:
+// [{server:"admin"|"beta"|"sigma", url}]}]}] — 102 fixtures /
+// 16 live at probe, every live fixture carrying an Admin source.
+// Admin is the ad-free server (site announcement; Arsenal-
+// Ipswich exact picture + no ads verified in Aayush Chrome/MRET
+// tab 339485276); Beta/Sigma are third-party and may carry ads
+// by the site's own admission, so they are NOT wired. Admin
+// inner is clappr.embedme.cfd/clappr/espn-<id> (title = exact
+// fixture, auraplay + segment-decoder; scatter script stripped
+// by the player proxy at resolve). Listed-live-must-play: live
+// rows emit only after that inner probes good; upcoming rows
+// emit when an Admin source exists and re-gate when live.
+// Fixtures with no Admin source yet are not listed from this
+// leg (other legs may list them); generic Server labels only.
+const AURA_LEAGUE_SPORT = [
+  [/premier league|laliga|serie a|ligue 1|efl|bundesliga|champions league|europa|fa cup|eredivisie|primeira|mls/i, "football"],
+  [/\bnba\b|basketball/i, "basketball"],
+  [/\bnhl\b|ice hockey/i, "hockey"],
+  [/\bnfl\b|ncaaf|american football/i, "american-football"],
+  [/boxing|mma|ufc/i, "fighting"],
+  [/cricket/i, "cricket"], [/tennis/i, "tennis"], [/rugby/i, "rugby"],
+  [/baseball|mlb/i, "baseball"], [/golf/i, "golf"], [/darts/i, "darts"],
+  [/volleyball/i, "volleyball"], [/handball/i, "handball"],
+  [/formula|motorsport|f1/i, "motorsport"],
+];
+function auraSportForLeague(league) {
+  for (const [re, sport] of AURA_LEAGUE_SPORT)
+    if (re.test(String(league || ""))) return sport;
+  return "";
+}
+// Pure parser (unit-tested) over the schedule payload.
+function parseAuraSportsSchedule(data) {
+  const out = [];
+  const seen = new Set();
+  for (const cat of Array.isArray(data) ? data : []) {
+    for (const m of (cat && Array.isArray(cat.schedule)) ? cat.schedule : []) {
+      const espnId = String((m && (m.id || m.match_id)) || "")
+        .replace(/^espn-/, "");
+      if (!/^\d+$/.test(espnId) || seen.has(espnId)) continue;
+      const home = String(m.teams?.home?.name || "").trim();
+      const away = String(m.teams?.away?.name || "").trim();
+      if (!home || !away || norm(home) === norm(away)) continue;
+      const admin = (Array.isArray(m.sources) ? m.sources : [])
+        .some((x) => x && x.server === "admin");
+      if (!admin) continue; // beta/sigma may carry ads: not wired
+      const league = String(m.league_name || cat.category_name || "").trim();
+      const sport = auraSportForLeague(league + " " + (cat.category_name || ""));
+      const startTs = m.date ? Math.floor(Number(m.date) / 1000) : null;
+      const status = startTs ? statusFor(startTs, null, sport + " " + league)
+        : (m.status === "live" ? "live" : null);
+      if (!status) continue;
+      seen.add(espnId);
+      out.push({ espnId, home, away, league, sport, startTs, status,
+        poster: m.thumbnail || "",
+        homeLogo: m.teams?.home?.badge || "",
+        awayLogo: m.teams?.away?.badge || "" });
+    }
+  }
+  return out;
+}
+async function auraInnerPlayable(espnId, home, away) {
+  try {
+    const r = await fetchGuarded(
+      "https://clappr.embedme.cfd/clappr/espn-" + espnId,
+      { headers: { "User-Agent": UA,
+        Referer: "https://play.aurasportsplayer.cfd/" } }, 3500, 65536);
+    if (!r.ok) return false;
+    const body = await r.text();
+    if (!/auraplay/.test(body) || !/segment-decoder/.test(body))
+      return false;
+    const title = ((body.match(/"title"\s*:\s*"([^"]+)"/) || [])[1] || "");
+    if (title && home && away) {
+      const words = (x) => String(x).toLowerCase().split(/[^a-z]+/)
+        .filter((w) => w.length > 2);
+      const tw = title.toLowerCase();
+      if (!words(home).some((w) => tw.includes(w)) ||
+          !words(away).some((w) => tw.includes(w))) return false;
+    }
+    return true;
+  } catch (e) { return false; }
+}
+let auraMemo = { ts: 0, out: null };
+async function collectAuraSports() {
+  if (auraMemo.out && Date.now() - auraMemo.ts < EMBED_LEG_MEMO_MS)
+    return staleEntries(auraMemo.out, auraMemo.ts);
+  let rows;
+  try {
+    rows = parseAuraSportsSchedule(await fetchJson(AURASPORTS_API, 5000));
+    if (rows.length < 10)
+      throw new Error("implausible aurasports payload " + rows.length);
+  } catch (e) {
+    if (auraMemo.out && Date.now() - auraMemo.ts < 10 * 60 * 1000)
+      return staleEntries(auraMemo.out, auraMemo.ts);
+    throw e;
+  }
+  const checked = await mapLimit(rows, 8, async (r) => {
+    if (r.status === "live" &&
+        !(await auraInnerPlayable(r.espnId, r.home, r.away)))
+      return null; // listed live must play: dead inner = unlisted
+    return r;
+  });
+  const out = checked.filter(Boolean).map((r) => ({
+    home: r.home, away: r.away, league: r.league, sport: r.sport,
+    startTs: r.startTs, status: r.status,
+    ...entryLogos(r.poster, r.homeLogo, r.awayLogo),
+    src: { kind: "aura",
+      ref: "https://clappr.embedme.cfd/clappr/espn-" + r.espnId,
+      iframe: "https://clappr.embedme.cfd/clappr/espn-" + r.espnId,
+      quality: "HD",
+      _programme: r.home + " vs " + r.away },
+  }));
+  auraMemo = { ts: Date.now(), out };
+  return staleEntries(out, auraMemo.ts);
+}
+
 // --- SportivoNow collector (29 Dec 2026) -------------------------
 // Fixtures API has NO sources field: /api/streamed/matches/all
 // (330 rows, 147 football / 1 cricket at probe; collector
@@ -7773,6 +7904,7 @@ const RANK = {
   falcon: 8.15,
   tap4: 8.25, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
   huri: 5.5, // sv195 event-row embed, links publish near kickoff; ahead of pit/preroll shells so Brighton top6 includes it
+  aura: 8.2, // AuraSports Admin ad-free inner, ad-stripped at resolve
   offside: 8.3, // event-row embeds, ad-stripped inner at resolve; aura inner-probes tier2 (WebP segments, not native)
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
@@ -7811,7 +7943,9 @@ function dedupeSources(list) {
     // identity also covers a duplicate carried only as iframe.
     const refUrl = /^https?:\/\//i.test(String(s.ref || ""))
       ? String(s.ref).split("#")[0] : "";
-    const k = refUrl ? "embed|" + refUrl : s.kind + "|" + s.ref;
+    const espnAura = refUrl.match(/\/(?:clappr|embed\/aura)\/(espn-\d+)$/);
+    const k = espnAura ? "aura|" + espnAura[1]
+      : refUrl ? "embed|" + refUrl : s.kind + "|" + s.ref;
     const kept = seen.get(k) ||
       (s.iframe && /^https?:\/\//i.test(String(s.iframe))
         ? seen.get("embed|" + String(s.iframe).split("#")[0]) : null);
@@ -8128,6 +8262,8 @@ function eventRefProof(src,home,away){
   if((src.kind==='tvapp'||src.kind==='footybite'||src.kind==='pit')&&
      /^[A-Za-z0-9._-]{1,64}$/.test(ref)) return true; // collector event/program id
   if(src.kind==='sf'&&ref&&!/^https?:\/\//i.test(ref)) return true; // stream_key
+  if(src.kind==='aura'&&/\/clappr\/espn-\d+$/.test(ref)) return true; // AuraSports ESPN event id (2 Jan 2027 Arsenal exact/no-ads verified)
+  if(src.kind==='offside'&&/\/embed\/aura\/espn-\d+$/.test(ref)) return true;
   return !!(home&&away&&refNamesFixture(src,home,away));
 }
 // sv194 exact-auto eligibility: event-ref OR segment-proven
@@ -9769,7 +9905,8 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
   stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion, diverseCap,
-  daddySportForTitle, parseDaddyTitle, parseDaddySchedule, ppvEntries, listedLivePlayable, isDaddy };
+  daddySportForTitle, parseDaddyTitle, parseDaddySchedule, ppvEntries, listedLivePlayable, isDaddy,
+  parseAuraSportsSchedule, auraSportForLeague, collectAuraSports };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
@@ -9811,6 +9948,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // second-wave mirror walks can eat the budget (29 Dec 2026
   // offside=0 cold-isolate snapshot).
   add("offside", collectOffside);
+  add("aurasports", collectAuraSports);
   add("pitsport", collectPitsport);
   add("flyembed", collectFlyembed);
   add("sportivo", collectSportivo);
