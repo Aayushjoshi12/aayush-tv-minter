@@ -1085,6 +1085,90 @@ function hlsUrlOk(u) {
     host !== "localhost" && !host.endsWith(".local") && !host.endsWith(".internal") &&
     !/(^|\.)workers\.dev$/.test(host) && host !== "minter.balenshah.tech";
 }
+
+/* sv191 Adelaide: tvapp segments are ~5MB PNG-prefixed TS from
+   TikTok-EU CDN; direct browser download + strip missed the
+   12-13s race timers. No lower variant exists upstream
+   (q/quality params ignored, probed). Proxy manifest+segments
+   via Azure (PLAYER_PROXY_BASE), strip PNG prefix server-side,
+   stream chunks (never buffer whole segment on Node). Segment
+   proxy is TikTok-CDN-only: no open proxy. */
+function tvSegUrlOk(u) {
+  const host = u.hostname.toLowerCase();
+  return u.protocol === "https:" && safePublicHost(host) &&
+    /(^|\.)tiktokcdn(-[a-z]+)?\.com$/.test(host) &&
+    /\.(image|png|webp|jpg|jpeg|ts)$/i.test(u.pathname);
+}
+function rewriteTvappPlaylist(text) {
+  return String(text).split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!/^https?:\/\//i.test(t)) return line;
+    try {
+      const u = new URL(t);
+      return tvSegUrlOk(u)
+        ? PLAYER_PROXY_BASE + "/api/sources?tvseg=1&mu=" + encodeURIComponent(u.href)
+        : line;
+    } catch { return line; }
+  }).join("\n");
+}
+function stripTsPrefix(buf) {
+  const limit = Math.min(buf.length - 377, 8192);
+  for (let i = 0; i <= limit; i++)
+    if (buf[i] === 0x47 && buf[i + 188] === 0x47 && buf[i + 376] === 0x47)
+      return buf.subarray(i);
+  return buf;
+}
+async function serveTvappProxy(req, res, q) {
+  if (q.tvplay === "1" || q.tvplay === 1) {
+    const id = String(q.id || "");
+    if (!/^\d{1,12}$/.test(id)) { playerError(req, res, 400, "bad-tvapp-id", "Bad stream id."); return; }
+    try {
+      const r = await fetchGuarded(TVAPP_API + "/stream?id=" + encodeURIComponent(id),
+        { headers: { "User-Agent": UA } }, 6000, 512 * 1024);
+      if (!r.ok) { playerError(req, res, 502, "tvapp-manifest-failed", "Manifest fetch failed."); return; }
+      const text = await r.text();
+      if (!/^#EXTM3U/m.test(text)) { playerError(req, res, 502, "tvapp-manifest-failed", "Not a playlist."); return; }
+      cors(res); res.statusCode = 200;
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.end(rewriteTvappPlaylist(text));
+    } catch { playerError(req, res, 502, "tvapp-manifest-failed", "Manifest fetch failed."); }
+    return;
+  }
+  let u;
+  try { u = new URL(String(q.mu || "")); } catch { playerError(req, res, 400, "bad-tvseg-url", "Bad segment url."); return; }
+  if (!tvSegUrlOk(u)) { playerError(req, res, 400, "bad-tvseg-url", "Segment proxy is allowlisted."); return; }
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    let r;
+    try {
+      r = await subFetch(u.href, { headers: { "User-Agent": UA }, signal: ctl.signal });
+    } catch (e) { clearTimeout(timer); throw e; }
+    if (!r.ok || !r.body) { clearTimeout(timer); playerError(req, res, 502, "tvseg-fetch-failed", "Segment fetch failed."); return; }
+    cors(res); res.statusCode = 200;
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Cache-Control", "no-store");
+    const reader = r.body.getReader();
+    let head = Buffer.alloc(0), stripped = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let chunk = Buffer.from(value);
+        if (!stripped) {
+          head = Buffer.concat([head, chunk]);
+          if (head.length < 8192 + 377) continue;
+          chunk = stripTsPrefix(head); head = Buffer.alloc(0); stripped = true;
+        }
+        if (typeof res.write === "function") res.write(chunk);
+        else head = Buffer.concat([head, chunk]);
+      }
+      if (!stripped) head = stripTsPrefix(head);
+      res.end(typeof res.write === "function" ? (head.length ? head : undefined) : head);
+    } finally { clearTimeout(timer); }
+  } catch { try { res.end(); } catch {} }
+}
 async function serveHlsProxy(req, res, q) {
   let u;
   try { u = new URL(String(q.mu || "")); } catch { playerError(req, res, 400, "bad-hls-url", "Bad hls url."); return; }
@@ -2043,6 +2127,10 @@ function identityOk(src,home,away,sport,upcoming){
       String(src._cardLeague||''))) return true;
  if(src.kind==='fx1'){
    if(src._playing) return true;
+   // sv191 Thunder: event-row assignment is programme proof
+   // even when upstream playing flag is false/absent; a
+   // channel claimed by 2 fixtures still _conflicts above.
+   if(hasProgrammeProof(src,home,away,sport)) return true;
    // Peer fx1: playing flag is internal/stripped, but an
    // event-id ref the peer segment/shell-proved (proof<=2)
    // keeps identity; an unproven peer channel copy does not.
@@ -4715,7 +4803,7 @@ async function resolveSource(kind, ref, iframeUrl) {
       // instead of handing the player a 404 playlist.
       if (!/^\d{1,12}$/.test(String(ref || ""))) return null;
       if (!(await nativeManifestOk("tvapp", String(ref)))) return null;
-      return { kind: "hls", url: TVAPP_API + "/stream?id=" + encodeURIComponent(ref), strip: true };
+      return { kind: "hls", url: PLAYER_PROXY_BASE + "/api/sources?tvplay=1&id=" + encodeURIComponent(ref), strip: true }; // sv191 Azure segment proxy+strip
     }
     case "footybite": {
       if (!/^\d{1,12}$/.test(String(ref || ""))) return null;
@@ -6021,7 +6109,7 @@ async function collectBintv() {
           info.teamBLogo || info.awayLogo || ev.awayLogo),
         ...(scoreFrom(info) || scoreFrom(ev) || {}),
         ...(feedAt ? { _staleAt: feedAt } : {}),
-        src: { kind: "bintv", ref, quality, _channel: ch, ...(starProof || {}) },
+        src: { kind: "bintv", ref, quality, _channel: ch, _programme: teams.home + " vs " + teams.away, ...(starProof || {}) }, // sv191 event-row programme proof (Thunder manual-only regression)
       });
       emitted++;
     }
@@ -6055,7 +6143,7 @@ async function collectBintv() {
         league: String(ev.event_name || ev.category || ""),
         sport: String(ev.category || ""), startTs, status,
         ...entryLogos(ev.poster || ev.thumbnail, ev.team1_logo || ev.homeLogo, ev.team2_logo || ev.awayLogo),
-        src: { kind: "bintv", ref: url, quality: /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "", _channel: ch, ...(starProof || {}) },
+        src: { kind: "bintv", ref: url, quality: /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "", _channel: ch, _programme: String(ev.team1).trim() + " vs " + String(ev.team2).trim(), ...(starProof || {}) },
       });
       emitted++;
     }
@@ -6947,6 +7035,7 @@ async function collectDamitv() {
             s.teams && s.teams.away && (s.teams.away.logo || s.teams.away.logo_url)),
           ...(scoreFrom(s) || {}),
           src: { kind: "dami", ref: src.url, quality: src.quality, iframe: src.url,
+            _programme: home + " vs " + away, // sv191 event-row proof; _channel conflict still demotes shared channels
             ...(src.channel ? { _channel: src.channel } : {}) },
         });
       }
@@ -7424,6 +7513,7 @@ async function collectFlixivo1() {
             ? String(c.quality).toUpperCase() : "",
           _channel: String(c.name || ""),
           _channelId: String(c.id),
+          _programme: home + " vs " + away, // sv191 event-row proof
           _playing: !!c.playing,
         },
       });
@@ -7867,7 +7957,10 @@ function identityDemotable(src,home,away,sport){
 }
 function conflictClash(claims,key,mineId,mine,src,home,away,sport){
   if(!key) return false;
-  if(hasProgrammeProof(src,home,away,sport)) return false;
+  // sv191: plain event-row _programme stamp must NOT bypass
+  // conflict (same channel on 2 fixtures = wrong-match risk);
+  // only verified schedule proof (_programmeProof) bypasses.
+  if(src._programmeProof&&hasProgrammeProof(src,home,away,sport)) return false;
   if(titleHasTeam(norm(key),home)&&titleHasTeam(norm(key),away)) return false;
   return (claims.get(key)||[]).some((c)=>c.id!==mineId&&windowsOverlap(c,mine));
 }
@@ -8988,6 +9081,10 @@ async function sourcesHandler(req, res) {
   const home = String(q.home || "").trim();
   const away = String(q.away || "").trim();
 
+  if (q.tvplay === "1" || q.tvplay === 1 || q.tvseg === "1" || q.tvseg === 1) {
+    await serveTvappProxy(req, res, q);
+    return;
+  }
   if (q.hls === "1" || q.hls === 1) {
     await serveHlsProxy(req, res, q);
     return;
@@ -9393,7 +9490,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   conflictKey, chanKey, windowsOverlap, identityOk, identityDemotable,
   playerHtmlValid, playerFallback, applyConflictDemotion,
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
-  huriGridPath, huriDataChunk, huriFeedConstants, huriLinks,
+  huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
   stabilizeSnapshot, LIST_TTL_MS, annotateProof };
 
