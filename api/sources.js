@@ -10014,7 +10014,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           if (PROVEN_KINDS.has(e.src.kind)) proven = true;
         }
       }
-      if (refs.size >= 3 && proven && completed.length >= 6) {
+      if (refs.size >= 6 && proven && completed.length >= 6) { // sv199 was >=3: early exit before aura/tvapp legs landed, single Arsenal reed/offside only
         earlyExit = completed.length < jobs.length;
         break;
       }
