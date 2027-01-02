@@ -194,19 +194,20 @@ export default async function handler(req, res) {
     // so primary is again the direct embed iframe through this
     // fresh-parent wrapper host (gateBlock:false measured for the
     // CF Worker referer; balenshah/minter/aayushlife = true).
-    // NEW: inner iframe SANDBOXED without allow-popups
-    // (allow-scripts allow-same-origin allow-presentation).
-    // Earlier "Remove sandboxing" message was because the PARENT
-    // host was gate-flagged, not sandbox itself: with gateBlock
-    // false the popup probe returning null should pass the gate,
-    // while sandbox blocks the ad script's popunder/clickunder
-    // and top-navigation. Absorb-1 shield (Dec pattern) covers
-    // banner clickunder: re-armed on blur/visibility return,
-    // auto-removes 3s after iframe load. If the sandboxed frame
-    // never loads within 6s (black), fall back to the proven
-    // unsandboxed direct embed + shield.
+    // sv166+ (2 Jan 2027, Aayush phone: sandbox thing again):
+    // inner iframe UNSANDBOXED — the proven Dec config. The
+    // sandboxed-inner theory (gateBlock false => popup probe
+    // null passes) no longer holds on his phone: the player's
+    // window.open probe returns null in a sandbox without
+    // allow-popups and it shows "Remove sandboxing" AFTER load/
+    // click, so the old never-loaded fallback never triggered.
+    // Unsandboxed inner on this fresh-parent wrapper host is
+    // what played with pause/seek and no sandbox message.
+    // Ad protection stays: absorb-1 shield (Dec pattern),
+    // re-armed on blur/visibility return, auto-removes 3s
+    // after iframe load; wont-play/progress forwarded to site.
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
-      + "<iframe id=\"p\" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
+      + "<iframe id=\"p\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
       + "<script>var T=" + JSON.stringify(target) + ",p=document.getElementById('p'),loaded=false,fell=false,sh=null,shT=null;"
       + "function shield(){if(sh)return;sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();unshield();},true);document.body.appendChild(sh);clearTimeout(shT);shT=setTimeout(unshield,12000);}"
       + "function unshield(){clearTimeout(shT);if(sh){sh.remove();sh=null;}}"
@@ -215,11 +216,11 @@ export default async function handler(req, res) {
       + "window.addEventListener('blur',shield);"
       + "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')shield();});"
       + "shield();p.src=T;"
-      + "setTimeout(function(){if(!loaded&&!fell){fell=true;p.removeAttribute('sandbox');shield();p.src=T;}},6000);"
+      + "setTimeout(function(){if(!loaded&&!fell){fell=true;shield();p.src=T;}},6000);"
       + "</" + "script></body></html>";
     res.setHeader("Content-Type", "text/html; charset=UTF-8");
     res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Vrwrap", "sandbox-inner-msgfwd");
+    res.setHeader("X-Vrwrap", "unsandboxed-inner-msgfwd");
     return res.status(200).send(html);
   }
 
