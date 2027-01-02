@@ -71,7 +71,7 @@ async function resolveVidrift(type,tmdb,season,episode){
       const embed=`https://${host}/embed/${path}`;
       // embed 403s non-iframe fetches ("Embed this page in an iframe")
       const r=await fetchEmbed(embed,{"User-Agent":UA,Referer:WRAP_REF,Accept:"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Accept-Language":"en-US,en;q=0.9","Sec-Fetch-Dest":"iframe","Sec-Fetch-Mode":"navigate","Sec-Fetch-Site":"cross-site","Upgrade-Insecure-Requests":"1"});
-      if(globalThis.__vrDebug) globalThis.__vrDebug.push(host+" "+r.status); if(!r.ok) continue;
+      if(!r.ok) continue;
       const html=await r.text();
       if(!html.includes("embedMeta")) continue;
       const lanes=[field(html,"bigbangUrl"),field(html,"bigbangFallback"),field(html,"bigbangLast")].filter(Boolean);
@@ -140,7 +140,7 @@ module.exports=async function handler(req,res){
     const season=parseInt(q.season,10),episode=parseInt(q.episode,10);
     const type=(season>0&&episode>0)?"tv":"movie";
     if(!tmdb) return json(res,400,{ok:false,error:"tmdb required"});
-    globalThis.__vrDebug=q.debug?[]:null; const ans=await resolveVidrift(type,tmdb,season,episode); if(q.debug) return json(res,200,{ok:!!ans,debug:globalThis.__vrDebug,ans});
+    const ans=await resolveVidrift(type,tmdb,season,episode);
     if(!ans) return json(res,200,{ok:false,error:"no-copy"});
     return json(res,200,{ok:true,...ans});
   }catch(e){ return json(res,200,{ok:false,error:String(e&&e.message||e).slice(0,120)}); }
