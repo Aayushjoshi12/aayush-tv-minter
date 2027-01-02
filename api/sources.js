@@ -342,6 +342,11 @@ function isAdShellEmbed(url) {
     // sf/tap4 raw embeds carry aclib/popunder (2 Jan audit):
     // keep the server, always ad-strip proxy, never raw.
     if (/(^|\.)(strmfree\.st|tap4sport\.st)$/.test(h)) return true;
+    // Falcon iframeStreams also carry embdlol embeds (10/133
+    // srcs, 2 Jan census): plum.js popunder + sandbox guard,
+    // same keep-server/strip-ads proxy (resolve normally
+    // routes the slug to the pit browser-mint instead).
+    if (/(^|\.)embdlol\.st$/.test(h)) return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -748,9 +753,9 @@ async function serveStrippedPlayer(req, res, rawUrl, opts) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://embdlol.st https://*.embdlol.st https://strmfree.st https://*.strmfree.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://embdlol.st https://*.embdlol.st https://strmfree.st https://*.strmfree.st; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://embdlol.st https://*.embdlol.st https://strmfree.st https://*.strmfree.st; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -1175,6 +1180,167 @@ async function serveTvappProxy(req, res, q) {
       res.end(typeof res.write === "function" ? (head.length ? head : undefined) : head);
     } finally { clearTimeout(timer); }
   } catch { try { res.end(); } catch {} }
+}
+/* Falcon kingdome direct HLS (2 Jan 2027 probe): the embed
+   page is a shell around dovomin.cyou/<ch>?x=.m3u8 (ch from
+   /new-stream-embed/<ch> or ?ch=). Playlist is CORS *; its
+   segments are TikTok-CDN .image files in two families:
+   PNG-prefixed TS (web713-721/726/735: TS sync at offset 63,
+   stripTsPrefix recovers clean TS — same shape as tvapp) and
+   WebP/ALPH-wrapped TS (web728/746 aura-gate channels: no TS
+   sync in the head, only the page's segment-decoder unwraps
+   them). So resolve probes playlist + first segment head and
+   only hands out the direct route for the PNG/TS family;
+   WebP/unknown/dead channels keep the server as the
+   ad-stripped embed (never a black direct URL). Direct route
+   is the Azure-pinned ?kingplay=1 playlist proxy: it mints
+   the channel's play/secure token server-side (web510-549
+   X-Play-Token, web557-594 secure_link e/st — the page's own
+   lists), rewrites TikTok segments to ?kingseg=1, and that
+   segment proxy strips the PNG prefix server-side (shared
+   with tvseg). Signed segment URLs stay in the playlist
+   response only; resolve returns the ch-only transform. */
+const KING_ALT_CH = new Set(["web565","web571","web573","web574","web575",
+  "web576","web577","web578","web579","web580","web585","web586"]);
+const KING_PLAY_TOKEN_CH = new Set(["web510","web511","web512","web513",
+  "web514","web515","web516","web517","web518","web519","web520","web521",
+  "web522","web523","web524","web528","web531","web532","web533","web534",
+  "web535","web536","web537","web538","web539","web540","web541","web542",
+  "web543","web544","web545","web546","web547","web548","web549"]);
+function kingChannel(ref) {
+  let u;
+  try { u = new URL(String(ref || "")); } catch { return ""; }
+  if (u.protocol !== "https:" || !hostIs(u, "kingdome.top")) return "";
+  const m = u.pathname.match(/^\/(?:new-stream-embed|embed)\/([A-Za-z0-9_-]{1,32})\/?$/);
+  const ch = (u.searchParams.get("ch") || (m && m[1]) || "")
+    .replace(/[^A-Za-z0-9_-]/g, "");
+  return /^[A-Za-z0-9_-]{1,32}$/.test(ch) ? ch : "";
+}
+function kingPlaylistUrl(ch) {
+  return "https://dovomin.cyou/" + encodeURIComponent(ch) + "?" +
+    (KING_ALT_CH.has(ch.toLowerCase()) ? "alt=1&" : "") + "x=.m3u8";
+}
+async function fetchKingPlaylist(ch) {
+  const referer = "https://kingdome.top/new-stream-embed/" + ch;
+  const lower = ch.toLowerCase();
+  const secure = /^web(?:55[7-9]|5[6-8][0-9]|59[0-4])$/.test(lower);
+  const playTok = KING_PLAY_TOKEN_CH.has(lower);
+  const attempt = async () => {
+    let url = kingPlaylistUrl(ch);
+    const headers = { "User-Agent": UA, Referer: referer };
+    if (secure || playTok) {
+      const tokUrl = "https://dovomin.cyou/" +
+        (secure ? "secure-token" : "play-token") +
+        "?ch=" + encodeURIComponent(lower);
+      const tr = await fetchGuarded(tokUrl, { headers }, 3500, 65536,
+        (u) => u.protocol === "https:" && u.hostname === "dovomin.cyou");
+      if (!tr.ok) throw new Error("king token " + tr.status);
+      const d = JSON.parse(await tr.text());
+      if (secure) {
+        if (d.e == null || !d.st) throw new Error("king token shape");
+        const su = new URL(url);
+        su.searchParams.set("e", String(d.e));
+        su.searchParams.set("st", String(d.st));
+        url = su.href;
+      } else {
+        if (!d.token) throw new Error("king token shape");
+        headers["X-Play-Token"] = String(d.token);
+      }
+    }
+    const r = await fetchGuarded(url, { headers }, 5000, 512 * 1024,
+      (u) => u.protocol === "https:" && u.hostname === "dovomin.cyou");
+    if (!r.ok) throw new Error("king playlist " + r.status);
+    const text = await r.text();
+    if (!/^#EXTM3U/m.test(text)) throw new Error("king not a playlist");
+    return { text, url };
+  };
+  try { return await attempt(); }
+  catch (e) {
+    // Token channels 403 on a stale/rotated token: one fresh
+    // mint retry, exactly as the embed page's loader does.
+    if ((secure || playTok) && /\b403\b/.test(String((e && e.message) || e)))
+      return attempt();
+    throw e;
+  }
+}
+function rewriteKingPlaylist(text, baseUrl) {
+  return String(text).split(/\r?\n/).map((line) => {
+    const t = line.trim();
+    if (!t) return line;
+    const abs = (uri) => {
+      try {
+        const a = new URL(uri, baseUrl);
+        return tvSegUrlOk(a)
+          ? PLAYER_PROXY_BASE + "/api/sources?kingseg=1&mu=" +
+            encodeURIComponent(a.href)
+          : a.href;
+      } catch { return uri; }
+    };
+    if (t.startsWith("#"))
+      return line.replace(/URI="([^"]+)"/g, (m, uri) => 'URI="' + abs(uri) + '"');
+    return abs(t);
+  }).join("\n");
+}
+async function serveKingdomeProxy(req, res, q) {
+  if (q.kingseg === "1" || q.kingseg === 1) {
+    // Same TikTok-CDN allowlist + PNG-prefix strip as tvseg.
+    await serveTvappProxy(req, res, { tvseg: "1", mu: q.mu });
+    return;
+  }
+  const ch = String(q.ch || "");
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(ch)) {
+    playerError(req, res, 400, "bad-kingplay", "Bad kingplay params.");
+    return;
+  }
+  try {
+    const { text, url } = await fetchKingPlaylist(ch);
+    cors(res); res.statusCode = 200;
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.end(rewriteKingPlaylist(text, url));
+  } catch { playerError(req, res, 502, "king-manifest-failed", "Manifest fetch failed."); }
+}
+async function resolveKingdome(ref) {
+  const fallback = { kind: "iframe", url: adStrippedPlayerUrl(ref) };
+  const ch = kingChannel(ref);
+  if (!ch) return fallback;
+  try {
+    const { text, url } = await fetchKingPlaylist(ch);
+    const segLine = text.split(/\r?\n/).map((l) => l.trim())
+      .find((l) => l && !l.startsWith("#"));
+    if (!segLine) return fallback;
+    const seg = new URL(segLine, url);
+    // Direct only for the segment family the strip proxy can
+    // prove: TikTok-CDN .image with a TS sync in its head.
+    // WebP/ALPH (aura-gate) and anything else keep the embed.
+    if (!tvSegUrlOk(seg)) return fallback;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 4000);
+    let head;
+    try {
+      const r = await subFetch(seg.href, {
+        headers: { "User-Agent": UA, Range: "bytes=0-8191" },
+        signal: ctl.signal,
+      });
+      if (!r.ok || !r.body) return fallback;
+      const reader = r.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (total < 8192) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(value));
+        total += value.byteLength;
+      }
+      try { await reader.cancel(); } catch {}
+      head = Buffer.concat(chunks).subarray(0, 8192);
+    } finally { clearTimeout(timer); }
+    if (head.length < 377 || stripTsPrefix(head)[0] !== 0x47)
+      return fallback;
+    return { kind: "hls",
+      url: PLAYER_PROXY_BASE + "/api/sources?kingplay=1&ch=" +
+        encodeURIComponent(ch) };
+  } catch { return fallback; }
 }
 async function serveHlsProxy(req, res, q) {
   let u;
@@ -2568,9 +2734,19 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
   const finishProof = (list) => list.map((x) => {
     const o = annotateProof(x.s, x.tier ?? 3, x.native);
     if (o.proof >= 3) o.unresolved = true; // §5 honest resolvability
+    // sv202 listed-live-must-play audit: soft/unprobed dead-prone
+    // kinds (footybite 19/19 dead, tap4 12/12 unavailable,
+    // cdnlivetv 8/8 502) are manual-only, never auto/ad-loop.
+    // Card with only such servers hides via listed-live gate;
+    // server kept for manual tap if upstream revives.
+    if (x.v !== 'good' && !o.segmentProven &&
+        ['footybite','tap4','cdnlivetv'].includes(o.kind)) {
+      o.channel = true; o.manualOnly = true; o.auto = false;
+      delete o.programmeProven;
+    }
     // sv194: exact-auto (segment/event-ref/schedule) must not
     // carry a stale peer/channel demotion into the card label.
-    if (exactAutoProof(o, home, away)) {
+    if (exactAutoProof(o, home, away) && !(x.v !== 'good' && ['footybite','tap4','cdnlivetv'].includes(o.kind))) { // sv202 dead-prone soft stays manual
       delete o.channel; delete o.manualOnly; delete o.auto;
       if (o.segmentProven) delete o.unresolved;
     }
@@ -3710,6 +3886,10 @@ function validateResolveInput(kind, ref, iframeUrl) {
       const u = parsePublicUrl(ref, true);
       return u && (["kingdome.top","streamec.st","streamer.st","hls.st"].some((d)=>hostIs(u,d)) ||
         (u.hostname === "rigiy.st" && /^\/event\/[A-Za-z0-9_-]{1,160}$/.test(u.pathname)) ||
+        // Falcon iframeStreams census (2 Jan 2027): 10 embdlol
+        // + 10 strmfree srcs were listed but resolve 400'd.
+        (hostIs(u,"embdlol.st") && /^\/embed\/[A-Za-z0-9_-]{1,128}$/.test(u.pathname)) ||
+        (hostIs(u,"strmfree.st") && /^\/embed\/[A-Za-z0-9_-]{1,32}\/[A-Za-z0-9._-]{1,160}$/.test(u.pathname)) ||
         (hostIs(u,"falconstreams.st") && /^\/live\/[^/]+\/match\/[^/]+\/[0-9a-f]{24}$/.test(u.pathname))) &&
         !isLandingEmbedUrl(ref) ? {ref, iframeUrl:""} : null;
     }
@@ -4521,6 +4701,147 @@ function offsideType(ref) {
   if (/^\/embed\/[^/]+\/\d{4}-\d{2}-\d{2}\/[^/]+\/\d+$/.test(p)) return "league";
   return "";
 }
+/* Offside league PC-only extraction (2 Jan 2027 probe):
+   league rows interleave normal sources with "PC only" rows
+   (public API numbering = filtered player sourceIndex+1;
+   e.g. Levante/Valencia 1,3,5 normal, 2,4,6 PC-only). The
+   normal rows resolve via the player's WASM fetch (OSF), but
+   a PC-only row carries enc: an AES-GCM blob (iv.ct, b64url)
+   whose key is HMAC-SHA256(PC_BLOB_SECRET, "pcblob:"+id) —
+   the league page's own pcDecrypt, secret included in the
+   page. Mirror it server-side for the EXACT picked index
+   (never another source/feed): fetch events/resolve for the
+   slug, filter aura/ppv/tim/echo rows exactly as the player,
+   decrypt, and return the direct DASH (+ClearKey) / HLS.
+   The secret is parsed from the league page at runtime and
+   memoised 1h (never logged/stored in the resolve cache);
+   any failure — non-PC row, missing enc, decrypt/shape —
+   keeps the server as the ad-stripped league embed. */
+let offsidePcSecret = { ts: 0, secret: "" };
+async function offsidePcBlobSecret(ref) {
+  if (offsidePcSecret.secret &&
+      Date.now() - offsidePcSecret.ts < 3600000)
+    return offsidePcSecret.secret;
+  try {
+    const r = await fetchGuarded(ref,
+      { headers: { "User-Agent": UA, Referer: "https://offside.st/" } },
+      4000, 512 * 1024,
+      (u) => u.protocol === "https:" && hostIs(u, "offside.st"));
+    if (!r.ok) throw new Error("league page " + r.status);
+    const html = await r.text();
+    const secret = (html.match(
+      /PC_BLOB_SECRET\s*=\s*'([^']{8,128})'/) || [])[1] || "";
+    if (!secret) throw new Error("no pc secret");
+    offsidePcSecret = { ts: Date.now(), secret };
+    return secret;
+  } catch {
+    // Stale secret beats none: rotation is rare and a wrong
+    // secret simply fails GCM auth -> iframe fallback.
+    return offsidePcSecret.secret || "";
+  }
+}
+function offsideB64UrlBytes(t) {
+  const s = String(t || "");
+  if (!s || s.length > 8192 || !/^[A-Za-z0-9_-]+={0,2}$/.test(s))
+    return null;
+  try {
+    const b = Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+    return b.length ? b : null;
+  } catch { return null; }
+}
+async function offsidePcDecrypt(secret, sourceId, blob) {
+  const parts = String(blob || "").split(".");
+  if (parts.length !== 2 || !secret) return null;
+  const iv = offsideB64UrlBytes(parts[0]);
+  const ct = offsideB64UrlBytes(parts[1]);
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!iv || !ct || !subtle) return null;
+  try {
+    const enc = new TextEncoder();
+    const hk = await subtle.importKey("raw", enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const kb = await subtle.sign("HMAC", hk,
+      enc.encode("pcblob:" + String(sourceId || "")));
+    const ak = await subtle.importKey("raw", kb,
+      { name: "AES-GCM" }, false, ["decrypt"]);
+    const pt = await subtle.decrypt({ name: "AES-GCM", iv }, ak, ct);
+    const obj = JSON.parse(new TextDecoder().decode(pt));
+    if (!obj || !obj.url) return null;
+    let key = String(obj.key || "").trim().toLowerCase();
+    let kid = String(obj.kid || "").trim().toLowerCase().replace(/-/g, "");
+    if (key.includes(":")) {
+      const kp = key.split(":");
+      if (!kid) kid = kp[0].trim().replace(/-/g, "");
+      key = kp[1].trim();
+    }
+    return { url: String(obj.url),
+      type: String(obj.type || "dash").toLowerCase(), key, kid };
+  } catch { return null; }
+}
+async function resolveOffsidePc(ref, u) {
+  const m = u.pathname.match(
+    /^\/embed\/[^/]+\/\d{4}-\d{2}-\d{2}\/([^/]+)\/(\d{1,3})$/);
+  if (!m) return null;
+  let rawSlug = m[1];
+  try { rawSlug = decodeURIComponent(rawSlug); } catch {}
+  const slug = rawSlug.toLowerCase().replace(/[^\w\s-]/g, "")
+    .trim().replace(/\s+/g, "-");
+  const sourceIndex = Math.max(0, Number(m[2]) - 1);
+  if (!slug) return null;
+  const headers = { "User-Agent": UA, Referer: ref,
+    Accept: "application/json" };
+  const hostOk = (x) => x.protocol === "https:" && hostIs(x, "offside.st");
+  const [evJson, secret] = await Promise.all([
+    fetchGuarded("https://offside.st/api/v1/events/resolve?slug=" +
+        encodeURIComponent(slug), { headers }, 4000, 512 * 1024, hostOk)
+      .then(async (r) => (r.ok ? JSON.parse(await r.text()) : null))
+      .catch(() => null),
+    offsidePcBlobSecret(ref),
+  ]);
+  const ev = evJson && evJson.success ? evJson.data : null;
+  let sources = ev && Array.isArray(ev.sources) ? ev.sources : [];
+  // Player's own filter: aura/ppv/tim/echo rows are separate
+  // servers in our list; league numbering counts only the rest.
+  sources = sources.filter((x) => !(x && (x.aura === true ||
+    x.ppv === true || x.tim === true || x.echo === true ||
+    (String(x.name || "") === "Alpha" &&
+      String(x.url || "").includes("/embed/aura/")) ||
+    (String(x.name || "") === "Charlie" &&
+      String(x.url || "").includes("/embed/ppv/")) ||
+    (String(x.name || "") === "Bravo" &&
+      String(x.url || "").includes("/embed/tim/")) ||
+    (String(x.name || "") === "Echo" &&
+      String(x.url || "").includes("/embed/echo/")))));
+  if (!sources.length) {
+    // Player fallback when events/resolve carries no league
+    // rows: /api/v1/sources/<clean_slug> (unfiltered there).
+    try {
+      const r = await fetchGuarded("https://offside.st/api/v1/sources/" +
+          encodeURIComponent((ev && ev.clean_slug) || slug),
+        { headers }, 4000, 512 * 1024, hostOk);
+      const j = r.ok ? JSON.parse(await r.text()) : null;
+      if (j && Array.isArray(j.sources)) sources = j.sources;
+    } catch {}
+  }
+  const picked = sources[sourceIndex];
+  if (!picked || !picked.pc_only || !picked.enc) return null;
+  const dec = await offsidePcDecrypt(secret, picked.id || "", picked.enc);
+  if (!dec) return null;
+  const du = parsePublicUrl(dec.url, true);
+  if (!du) return null;
+  const isDash = dec.type === "dash" || /\.mpd($|\?)/i.test(du.pathname + du.search);
+  const isHls = dec.type === "hls" || /\.m3u8($|\?)/i.test(du.pathname + du.search);
+  if (isDash && !isHls) {
+    const key = /^[0-9a-f]{32}$/.test(dec.kid) &&
+      /^[0-9a-f]{32}$/.test(dec.key) ? [dec.kid, dec.key] : null;
+    // A kid without its key (or vice versa) cannot decrypt:
+    // keep the embed instead of a black direct manifest.
+    if ((dec.kid || dec.key) && !key) return null;
+    return { kind: "dash", url: du.href, key };
+  }
+  if (isHls) return { kind: "hls", url: du.href };
+  return null;
+}
 const offsideShellCache = new Map(); // shellUrl -> {ts, inner}
 async function resolveOffside(ref) {
   const raw = String(ref || "");
@@ -4528,7 +4849,12 @@ async function resolveOffside(ref) {
   let u;
   try { u = new URL(raw); } catch { return null; }
   if (!hostIs(u, "offside.st") || !t) return null;
-  if (t === "league") return { kind: "iframe", url: adStrippedPlayerUrl(raw) };
+  if (t === "league") {
+    // PC-only row: direct DASH/HLS extraction; normal row or
+    // any extraction failure keeps the ad-stripped embed.
+    const pc = await resolveOffsidePc(raw, u).catch(() => null);
+    return pc || { kind: "iframe", url: adStrippedPlayerUrl(raw) };
+  }
   if (t === "echo") {
     const hash = u.pathname.split("/")[3] || "";
     if (!/^[a-f0-9]{16,64}$/i.test(hash)) return null;
@@ -4961,6 +5287,24 @@ async function resolveSource(kind, ref, iframeUrl) {
         url: /\/\/reedstreams\.pk\/embed\//i.test(String(ref)) ? adStrippedPlayerUrl(ref) : String(ref) };
     case "falcon": {
       if (!ref || !String(ref).startsWith("http") || isLandingEmbedUrl(ref)) return null;
+      // Kingdome: direct HLS strip proxy when the segment
+      // family proves PNG/TS, else ad-stripped embed inside.
+      if (kingChannel(ref)) return resolveKingdome(String(ref));
+      // Embdlol slug is the pit watchId: browser-mint contract
+      // ({kind:"pit",watchId,iframe}) instead of the raw
+      // plum/sandbox-guard embed.
+      const embM = String(ref).match(
+        /^https:\/\/(?:www\.)?embdlol\.st\/embed\/([A-Za-z0-9_-]{1,128})$/);
+      if (embM) return { kind: "pit", watchId: embM[1], iframe: String(ref) };
+      // Strmfree embed carries the sf stream key (+quality
+      // suffix): same resolver as kind "sf" (proxy HLS or
+      // ad-stripped embed, never raw aclib).
+      const sfM = String(ref).match(
+        /^https:\/\/(?:www\.)?strmfree\.st\/embed\/[A-Za-z0-9_-]{1,32}\/([A-Za-z0-9._-]{1,160})$/);
+      if (sfM) {
+        const key = sfM[1].replace(/\d{3,4}p$/i, "");
+        if (key) return resolveStreamfree(key, String(ref));
+      }
       if (/^https:\/\/(www\.)?falconstreams\.st\/live\//.test(String(ref))) {
         try {
           const html = await fetchText(String(ref), 3000, 1024 * 1024);
@@ -4971,6 +5315,12 @@ async function resolveSource(kind, ref, iframeUrl) {
             .flatMap((m) => [...m[1].matchAll(/"src"\s*:\s*"(https:[^"]+)"/g)].map((x) => x[1]))
             .filter((r) => !isLandingEmbedUrl(r));
           if (srcs.length) { const u = srcs[0];
+            // Known families get their direct/native route
+            // (kingdome strip proxy, embdlol pit mint, strmfree
+            // sf), not a wrapped iframe of the embed.
+            if (kingChannel(u) ||
+                /^https:\/\/(?:www\.)?(?:embdlol|strmfree)\.st\/embed\//.test(u))
+              return resolveSource("falcon", u);
             return { kind: "iframe", url: isAdShellEmbed(u) ? adStrippedPlayerUrl(u) : u }; }
         } catch (e) {}
         // Streams not filled in page data yet (30 Dec 2026: live
@@ -5060,12 +5410,21 @@ function resolveTtlMs(kind, val) {
   // PP mint happens at playlist fetch on Azure, signed URL
   // memoised there only) — cacheable like offside; no token,
   // pass or manifest ever enters this cache.
-  if (["huri", "dami", "hls", "dash", "offside", "fx1", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
+  if (["huri", "dami", "hls", "dash", "fx1", "fx2", "tvapp", "footybite"].includes(kind)) return 60000; // tvapp/footybite URL is id-only; mint happens on playlist fetch
+  // Offside league PC extraction returns a minted DASH/HLS +
+  // ClearKey: 30s like reed direct; iframe fallback 60s.
+  if (kind === "offside")
+    return (val.kind === "dash" || val.kind === "hls") ? 30000 : 60000;
   if (kind === "reed") return (val.kind === "dash" || val.kind === "hls") ? 30000 : 15000; // Alpha direct vs negative-cached embed fallback
   // falcon/tap4 iframe resolves are deterministic (match page /
   // ad-stripped embed): 60s like other deterministic kinds.
   // A minted HLS from either keeps the shorter window below.
   if ((kind === "falcon" || kind === "tap4") && val.kind === "iframe") return 60000;
+  // Kingplay URL is a ch-only transform (token mint + signed
+  // segments happen at playlist fetch on Azure): 60s.
+  if (kind === "falcon" && val.kind === "hls" &&
+      /[?&]kingplay=1(&|$)/.test(String(val.url || ""))) return 60000;
+  if (kind === "falcon" && val.kind === "pit") return 60000;
   if (["iframe", "fly"].includes(kind)) return 30000; // ppv may mint (taifood): 5s below
   // sf embed/proxy URLs are deterministic per ref (not signed):
   // 60s cache so repeat taps/races skip the mint legs. A minted
@@ -9509,7 +9868,7 @@ async function sourcesHandler(req, res) {
   // Legit use: ?list=1 polls every 15s (4/min) and a resolve race
   // fires a handful of ?resolve=1 calls per tap; 180/min/IP with
   // a 60 burst is comfortably above that, even behind shared NAT.
-  if (!((req.query||{}).hls==="1"||(req.query||{}).mproxy==="1"||(req.query||{}).fxplay==="1") && rateLimited(req, 180, 60)) {
+  if (!((req.query||{}).hls==="1"||(req.query||{}).mproxy==="1"||(req.query||{}).fxplay==="1"||(req.query||{}).kingplay==="1"||(req.query||{}).kingseg==="1") && rateLimited(req, 180, 60)) {
     res.setHeader("Retry-After", "60");
     jsonNoStore(res, 429, { error: "Too many requests" });
     return;
@@ -9534,6 +9893,11 @@ async function sourcesHandler(req, res) {
   }
   if (q.fxplay === "1" || q.fxplay === 1) {
     await serveFx1Manifest(req, res, q);
+    return;
+  }
+  if (q.kingplay === "1" || q.kingplay === 1 ||
+      q.kingseg === "1" || q.kingseg === 1) {
+    await serveKingdomeProxy(req, res, q);
     return;
   }
   if (q.papi === "1" || q.papi === 1) {
