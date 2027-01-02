@@ -2880,7 +2880,7 @@ function fillLogos(dst, src, reversed) {
 // Embed shells can carry a preroll/ad before the match picture:
 // shell-good is never segment proof and must never win/lock auto
 // ahead of a segment-proven server. Generic labels unchanged.
-const PREROLL_KINDS = new Set(["dami","huri","falcon","tap4","sf","fx2","offside"]);
+const PREROLL_KINDS = new Set(["dami","huri","falcon","tap4","sf","fx2","offside","footybite","fx1","ppv","reed","pit","bintv","livetv","cdnlivetv","iframe"]); // sv189: Sydney FC footybite shell carried in-stream ad, was not flagged
 function annotateProof(src, tier, native) {
   const proof = typeof tier === "number" ? tier : 3;
   const out = { ...src, proof, native: !!native };
@@ -8317,11 +8317,19 @@ function parseTimeMs(v) {
 function snapshotDegraded(prev, data) {
   if (!prev || !prev.data || Date.now() - prev.ts >= GUARD_WINDOW_MS)
     return false;
+  // sv189 stale deadlock: Azure prev aged 319s+ because every
+  // fresh build was dropped (one kind shrank while total held).
+  // A prev older than 120s never blocks a fresh build: truthful
+  // fresh list beats a perfect-count stale one (69-151s label).
+  if (Date.now() - prev.ts > 120000) return false;
   const pc = snapshotCount(prev.data), nc = snapshotCount(data);
   if (pc > 0 && (nc === 0 || nc < pc * 0.85)) return true;
   const pk = snapshotKindCounts(prev.data), nk = snapshotKindCounts(data);
   for (const k of Object.keys(pk))
-    if (pk[k] >= 8 && (nk[k] || 0) < pk[k] * 0.5) return true;
+    // Kind flap alone (peer merge missing one leg) is not a
+    // collapse when the total held; only near-extinction counts.
+    if (pk[k] >= 8 && (nk[k] || 0) < pk[k] * 0.5 &&
+        (nc < pc * 0.95 || (nk[k] || 0) < pk[k] * 0.25)) return true;
   const pl = (prev.data.matches || []).filter((m) => m.status === "live").length;
   const nl = ((data && data.matches) || []).filter((m) => m.status === "live").length;
   if (pl >= 3 && nl < pl * 0.6) return true;
@@ -9387,7 +9395,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
