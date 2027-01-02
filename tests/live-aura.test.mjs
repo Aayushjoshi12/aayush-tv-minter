@@ -48,3 +48,12 @@ test("aura dedupes against offside aura same espn id", () => {
   ]);
   assert.equal(out.length, 2);
 });
+test("sv199 aura reserve reaches top6, never displaces proof0", () => {
+  const mk = (kind, proof, segmentProven) => ({ kind, ref: kind + proof, proof, segmentProven: !!segmentProven });
+  const list = [mk("tvapp",0,true), mk("reed",3), mk("footybite",3), mk("sf",3),
+    mk("fx1",3), mk("pit",3), mk("aura",3)];
+  const out = _test.diverseCap(list, 6, 2);
+  assert.equal(out.length, 6);
+  assert.ok(out.some(x => x.kind === "aura"), "aura in top6");
+  assert.ok(out.some(x => x.kind === "tvapp" && x.proof === 0), "proof0 kept");
+});

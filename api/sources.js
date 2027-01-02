@@ -7904,7 +7904,7 @@ const RANK = {
   falcon: 8.15,
   tap4: 8.25, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
   huri: 5.5, // sv195 event-row embed, links publish near kickoff; ahead of pit/preroll shells so Brighton top6 includes it
-  aura: 8.2, // AuraSports Admin ad-free inner, ad-stripped at resolve
+  aura: 5.6, // sv199 AuraSports Admin ad-free exact inner-probed; ahead of pit/preroll shells (was 8.2, crowded out of live top6: Arsenal aura 0)
   offside: 8.3, // event-row embeds, ad-stripped inner at resolve; aura inner-probes tier2 (WebP segments, not native)
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
@@ -8042,18 +8042,21 @@ function diverseCap(list, cap, perKind) {
     if (seen.has(x)) continue;
     seen.add(x); out.push(x);
   }
-  // sv195 huri reserve: event-row links publish only near
-  // kickoff and are the Nepal/NPL leg; a peer/manual copy sorted
-  // last (channel demotion) must still reach the card top6.
-  // Swap the last non-segment-proven slot; never displace proof0.
-  if (max >= 6 && !out.some((x) => kindOf(x) === "huri")) {
-    const huri = (list || []).find((x) => kindOf(x) === "huri" && !seen.has(x));
-    if (huri) {
-      for (let i = out.length - 1; i >= 0; i--) {
-        const o = out[i] && out[i].s ? out[i].s : out[i];
-        if (o && (o.segmentProven || o.proof === 0)) continue;
-        out[i] = huri; break;
-      }
+  // sv195 huri reserve + sv199 aura reserve: event-row links
+  // publish only near kickoff (huri Nepal/NPL leg) and Aura
+  // Admin is ad-free exact inner-probed; both sorted last
+  // (channel demotion / proof3 preroll) must still reach the
+  // card top6 (Arsenal live aura was crowded out, Azure peer
+  // merge then carried aura 0). Swap the last
+  // non-segment-proven slot; never displace proof0.
+  for (const reserveKind of ["huri", "aura"]) {
+    if (max < 6 || out.some((x) => kindOf(x) === reserveKind)) continue;
+    const cand = (list || []).find((x) => kindOf(x) === reserveKind && !seen.has(x));
+    if (!cand) continue;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const o = out[i] && out[i].s ? out[i].s : out[i];
+      if (o && (o.segmentProven || o.proof === 0)) continue;
+      seen.delete(out[i]); out[i] = cand; seen.add(cand); break;
     }
   }
   return out;

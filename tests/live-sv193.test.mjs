@@ -37,8 +37,8 @@ test("sv193 stale59: edge fresh is remaining life, root wrangler + build stamp",
  const root=fs.readFileSync(new URL("../wrangler.toml",import.meta.url),"utf8");
  assert.match(root,/main = "worker\/src\/index\.js"/);
  const idx=fs.readFileSync(new URL("../worker/src/index.js",import.meta.url),"utf8");
- assert.match(idx,/BUILD = "sv198"/);assert.match(idx,/x-atv-build/);
+ assert.match(idx,/BUILD = "sv199"/);assert.match(idx,/x-atv-build/);
  const site=process.env.HOME+"/workspace/live-sv194/site/";
- assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=60/);
- assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102n/);
+ assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=61/);
+ assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102o/);
 });
