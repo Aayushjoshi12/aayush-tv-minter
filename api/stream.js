@@ -209,11 +209,11 @@ export default async function handler(req, res) {
     const html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Player</title><style>html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}iframe{border:0;width:100%;height:100%;display:block}</style></head><body>"
       + "<iframe id=\"p\" allow=\"autoplay; encrypted-media; fullscreen; picture-in-picture\" allowfullscreen></iframe>"
       + "<script>var T=" + JSON.stringify(target) + ",p=document.getElementById('p'),loaded=false,fell=false,sh=null,shT=null;"
-      + "function shield(){if(sh)return;sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();unshield();},true);document.body.appendChild(sh);clearTimeout(shT);shT=setTimeout(unshield,12000);}"
+      + "function shield(){if(sh)return;sh=document.createElement('div');sh.style.cssText='position:absolute;inset:0;z-index:6;background:transparent;cursor:pointer';sh.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();unshield();},true);document.body.appendChild(sh);clearTimeout(shT);shT=setTimeout(unshield,3000);}"
       + "function unshield(){clearTimeout(shT);if(sh){sh.remove();sh=null;}}"
       + "p.addEventListener('load',function(){loaded=true;clearTimeout(shT);shT=setTimeout(unshield,3000);});"
       + "window.addEventListener('message',function(e){var d=e&&e.data;if(!d||typeof d.type!=='string'||d.type.indexOf('vidrift:')!==0)return;try{window.parent.postMessage({type:d.type,tmdbId:d.tmdbId||null,currentTime:d.currentTime||0,duration:d.duration||0,reason:String(d.reason||'').slice(0,80)},'*');}catch(x){}});" // sv148 forward wont-play/progress truth signal to site (was trapped in wrapper)
-      + "window.addEventListener('blur',shield);"
+      + "window.addEventListener('blur',function(){setTimeout(function(){if(document.activeElement!==p)shield();},50);});" // sv168: tapping player focuses iframe = wrapper blur; re-arming then ate every other tap (stuck/untouchable). Only genuine window loss (popunder) re-arms.
       + "document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')shield();});"
       + "shield();p.src=T;"
       + "setTimeout(function(){if(!loaded&&!fell){fell=true;shield();p.src=T;}},6000);"
@@ -390,7 +390,7 @@ export default async function handler(req, res) {
       + "<div id=\"s\"></div>"
       + "<script>var s=document.getElementById('s');"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}"
+      + "function rearm(){setTimeout(function(){if(document.activeElement===document.getElementById('p'))return;s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}" // sv168 focus-into-player is not popunder
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "var p=document.getElementById('p');p.addEventListener('load',function(){setTimeout(function(){s.style.display='none';},3000);});setTimeout(function(){s.style.display='none';},12000);"
@@ -465,7 +465,7 @@ export default async function handler(req, res) {
       // merely-paused-awaiting-Play player.
       + "function heal(){}"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';},800);}"
+      + "function rearm(){setTimeout(function(){if(document.activeElement===p)return;s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}" // sv168 was: shield forever after blur, tap eaten
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "window.addEventListener('message',function(e){"
@@ -623,7 +623,7 @@ export default async function handler(req, res) {
       + "<script>var p=document.getElementById('p'),s=document.getElementById('s');"
       + "p.addEventListener('load',function(){try{parent.postMessage({vswrap:'loaded'},'*')}catch(e){}});"
       + "s.addEventListener('pointerdown',function(e){e.preventDefault();e.stopPropagation();s.style.display='none';});"
-      + "function rearm(){setTimeout(function(){s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}"
+      + "function rearm(){setTimeout(function(){if(document.activeElement===document.getElementById('p'))return;s.style.display='block';setTimeout(function(){s.style.display='none';},3000);},800);}" // sv168 focus-into-player is not popunder
       + "window.addEventListener('blur',rearm);"
       + "document.addEventListener('visibilitychange',function(){if(document.hidden)rearm();});"
       + "var p=document.getElementById('p');p.addEventListener('load',function(){setTimeout(function(){s.style.display='none';},3000);});setTimeout(function(){s.style.display='none';},12000);"
