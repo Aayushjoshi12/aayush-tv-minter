@@ -2059,6 +2059,8 @@ async function probeManifestPlayable(url, extras) {
     const body = (await r.text().catch(() => "")).slice(0, 400000);
     if (/\.mpd(\?|#|$)/i.test(url)) {
       if (!/<MPD[\s>]/.test(body)) return { v: "dead", ms: Date.now() - t0 };
+      // sv205 static/short MPD = ad loop, not live
+      if (/type="static"/i.test(body)) { const dm=body.match(/mediaPresentationDuration="PT(?:(\d+)H)?(?:(\d+)M)?([0-9.]+)S"/i); const dd=dm?((+dm[1]||0)*3600+(+dm[2]||0)*60+parseFloat(dm[3]||0)):0; if (!dd || dd < 300) return { v: "dead", ms: Date.now() - t0, short: true }; }
       const kids = [...body.matchAll(/default_KID="([^"]+)"/gi)].map((m) => m[1].replace(/-/g, "").toLowerCase());
       const kid = String((extras && extras.k) || "").replace(/-/g, "").toLowerCase();
       const key = String((extras && extras.s) || "").toLowerCase();
@@ -2149,10 +2151,15 @@ async function probeManifestPlayable(url, extras) {
       return { v: checked ? "good" : "soft", ms: Date.now() - t0 };
     }
     if (!body.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
-    if (/#EXT-X-ENDLIST/.test(body)) {
-      const dur = [...body.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
-      if (dur < 180) return { v: "dead", ms: Date.now() - t0 };
-    }
+    // sv205 Roma short loop: finite VOD/ENDLIST <300s is an ad
+    // loop, never a live server. Check master AND variant below
+    // (variant ENDLIST escaped the old master-only check).
+    const shortFinite = (b) => {
+      if (!/#EXT-X-ENDLIST|#EXT-X-PLAYLIST-TYPE:\s*VOD/i.test(b)) return false;
+      const dur = [...b.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((a, m) => a + parseFloat(m[1]), 0);
+      return dur > 0 && dur < 300;
+    };
+    if (shortFinite(body)) return { v: "dead", ms: Date.now() - t0, short: true };
     let mediaUrl = url, mediaBody = body;
     if (/#EXT-X-STREAM-INF/.test(body)) {
       const variant = body.split(/\r?\n/).find((l) => l && !l.startsWith("#"));
@@ -2163,6 +2170,7 @@ async function probeManifestPlayable(url, extras) {
       mediaBody = (await mr.text().catch(() => "")).slice(0, 200000);
       if (!mediaBody.startsWith("#EXTM3U")) return { v: "dead", ms: Date.now() - t0 };
     }
+    if (shortFinite(mediaBody)) return { v: "dead", ms: Date.now() - t0, short: true }; // sv205 variant short loop
     const segs = mediaBody.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
     if (!segs.length) return { v: "dead", ms: Date.now() - t0 };
     const segBuf = await segBytes(new URL(segs[segs.length - 1].trim(), mediaUrl).href);
