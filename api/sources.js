@@ -7985,7 +7985,7 @@ function qualKey(name) {
   const key = String(name || "");
   let v = _qualCache.get(key);
   if (v === undefined) {
-    const qual = ["bk","basketball","women","woman","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
+    const qual = ["bk","basketball","women","woman","w","ii","iii","u17","u18","u19","u20","u21","u23","reserve","reserves","youth","academy"];
     v = qual.filter((q) => norm(key).split(" ").includes(q)).join(",");
     if (_qualCache.size > 5000) _qualCache.clear();
     _qualCache.set(key, v);
@@ -8614,6 +8614,32 @@ function dedupeMatchList(input) {
       namesMatch(hit.home, m.away) && namesMatch(hit.away, m.home) &&
       !(namesMatch(hit.home, m.home) && namesMatch(hit.away, m.away)));
   }
+  // Generic channel cards (BBL vs BBL, D3 T20 vs D3 T20, "Live
+  // event") are programme rows, not fixtures: fold their servers
+  // into the exact fixture in same sport+competition near start.
+  const genericCard=(m)=>{const h=norm(m.home),a=norm(m.away),lg=norm(m.competition||m.league||"");
+    return h===a||h==="live event"||a==="live event"||(lg&&(h===lg||a===lg))||
+      /^(live|event|match|stream|t20|odi|test)$/.test(h)&&h===a;};
+  for(let i=out.length-1;i>=0;i--){const g=out[i];if(!genericCard(g))continue;
+    const exact=out.filter((x,j)=>j!==i&&!genericCard(x)&&
+      !sportsConflict(x.sport,x.league,g.sport,g.league)&&
+      (norm(x.competition||x.league||"")===norm(g.competition||g.league||"")||
+       namesMatch(x.league||"",g.home)||namesMatch(x.competition||"",g.home))&&
+      (!x.startTs||!g.startTs||Math.abs(x.startTs-g.startTs)<6*3600))
+      .sort((x,y)=>((y.status==="live")-(x.status==="live"))||
+        Math.abs((x.startTs||0)-(g.startTs||0))-Math.abs((y.startTs||0)-(g.startTs||0)))[0];
+    if(exact){exact.sources=dedupeSources([...exact.sources,...(g.sources||[])]);
+      if(g.status==="live")exact.status="live";out.splice(i,1);}}
+  // Women/men alias duplicate: Wanderers/United suffix variants
+  // with (W)/Women league are one fixture.
+  for(let i=out.length-1;i>=0;i--){const g=out[i];
+    const strip=(n)=>String(n||"").toLowerCase().replace(/[^a-z0-9 ]+/g," ").replace(/\b(w|women|woman|wanderers|united|fc|sc)\b/g,"").replace(/\s+/g," ").trim();
+    const hit=out.find((x,j)=>j<i&&strip(x.home)===strip(g.home)&&strip(x.away)===strip(g.away)&&
+      strip(x.home)&&(!x.startTs||!g.startTs||Math.abs(x.startTs-g.startTs)<3*3600)&&
+      /women|\bw\b/i.test((x.league||"")+" "+x.home+" "+x.away+" "+(g.league||"")+" "+g.home+" "+g.away));
+    if(hit){hit.sources=dedupeSources([...hit.sources,...(g.sources||[])]);
+      if(g.status==="live")hit.status="live";
+      if(!hit.league&&g.league)hit.league=g.league;out.splice(i,1);}}
   const EVENT_KINDS = new Set(["offside","falcon","tap4","sf","reed","ppv","fx1"]);
   const owners = new Map();
   out.forEach((m, mi) => (m.sources || []).forEach((s) => {
@@ -9279,7 +9305,7 @@ module.exports = async (req, res) => {
     : (q.bintv === "1" || q.bintv === 1) ? 10 : 24;
   return withSubBudget(() => sourcesHandler(req, res), probeLimit);
 };
-module.exports._test = { competitionInfo, scoreFrom, decorateMatch,
+module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMatch,
   medianStart, annotateProof, taxonomyScore, snapshotDegraded, legMemo,
   conflictKey, chanKey, windowsOverlap, identityOk, identityDemotable,
   playerHtmlValid, playerFallback, applyConflictDemotion,
