@@ -17,6 +17,7 @@ import lightserv from "../../api/lightserv.js";
 import vidrift from "../../api/vidrift.js";
 import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
+const BUILD = "sv193"; // deploy verification: /health + x-atv-build
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
   "resolve-movie": resolveMovie, resolve, sources, stream,
@@ -156,6 +157,7 @@ export default {
     // every response, streaming bodies pass through untouched.
     const headers = new Headers(resp.headers);
     headers.set("cloudflare-cdn-cache-control", cdnCacheControl(url, resp));
+    headers.set("x-atv-build", BUILD);
     const body = resp.status === 204 || resp.status === 304 ? null : resp.body;
     return new Response(body, { status: resp.status, statusText: resp.statusText, headers });
   },
@@ -204,7 +206,7 @@ async function route(request, url, ctx) {
     const m = url.pathname.match(/^\/api\/([a-z-]+)\/?$/);
     if (m && HANDLERS[m[1]]) return runCached(unwrap(HANDLERS[m[1]]), request, url, ctx);
     if (url.pathname === "/" || url.pathname === "/health")
-      return Response.json({ ok: true, service: "aayush-tv-minter", host: "cloudflare-workers" },
+      return Response.json({ ok: true, service: "aayush-tv-minter", host: "cloudflare-workers", build: BUILD },
         { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } });
     return Response.json({ error: "not found" },
       { status: 404, headers: { "access-control-allow-origin": "*", "cache-control": "public, max-age=60" } });

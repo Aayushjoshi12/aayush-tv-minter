@@ -2,11 +2,11 @@ import test from "node:test";import assert from "node:assert/strict";
 import {createRequire} from "node:module";import fs from "node:fs";
 const {_test}=createRequire(import.meta.url)("../api/sources.js");
 const H="Sydney Thunder",A="Perth Scorchers";
-test("sv191 Thunder event-row programme proof identity (bintv/dami/fx1)",()=>{
- for(const kind of ["bintv","dami","fx1"]){
-  const src={kind,ref:kind==="fx1"?"https://matchora.pro/embed/match/2620657?ch=636918":"https://example.com/x.m3u8",
-   _channel:"Sky Sport 1",_programme:H+" vs "+A};
-  assert.equal(_test.identityOk(src,H,A,"cricket"),true,kind);
+test("sv191/193 event-row proof: fx1 event ref only, named channel manual",()=>{
+ assert.equal(_test.identityOk({kind:"fx1",ref:"https://matchora.pro/embed/match/2620657?ch=636918",_channel:"Sky Sport 1",_programme:H+" vs "+A},H,A,"cricket"),true);
+ for(const kind of ["bintv","dami"]){
+  const src={kind,ref:"https://example.com/x.m3u8",_channel:"Sky Sport 1",_programme:H+" vs "+A};
+  assert.equal(_test.identityOk(src,H,A,"cricket"),false,kind); // sv193 Sydney wrong programme
  }
  // no programme stamp: generic channel still manual-only identity fail
  assert.equal(_test.identityOk({kind:"bintv",ref:"https://example.com/x.m3u8",_channel:"Sky Sport 1"},H,A,"cricket"),false);
@@ -35,6 +35,6 @@ test("sv191 tvapp playlist rewrite + TS strip + allowlist",()=>{
 test("sv191 frontend markers",()=>{
  const root=process.env.HOME+"/workspace/live-sv191/site/";
  const st=fs.readFileSync(root+"stream.html","utf8"),ss=fs.readFileSync(root+"streams.html","utf8"),ix=fs.readFileSync(root+"index.html","utf8");
- assert.match(st,/20270102j/);assert.match(ss,/__streamsSv=56/);assert.match(ix,/__streamsSv!==56/);
+ assert.match(st,/20270102k/);assert.match(ss,/__streamsSv=57/);assert.match(ix,/__streamsSv!==57/);
  assert.match(st,/sv191 Adelaide/);assert.match(st,/segmentProven \? 18000/);
 });

@@ -243,7 +243,12 @@ export function storeDecision(resp, policy, bytes) {
   // digits-only regex never matched, so this guard was dead).
   const snap = /"snapshotAt"\s*:\s*"?([^",}]+)"?/.exec(text);
   if (snap) { const t = Date.parse(snap[1]) || (+snap[1] > 1e12 ? +snap[1] : +snap[1] * 1000);
-    if (t && Date.now() - t > 30000) fresh = Math.min(fresh, 5); }
+    // sv193 stale59: fresh window is REMAINING life from
+    // snapshotAt, never reset by re-storing a handler cache
+    // hit (15s edge refresh re-pinned the same body, age
+    // climbed to 59s). Old body: 1s fresh, refresh again.
+    if (t) { const ageS = (Date.now() - t) / 1000;
+      fresh = Math.max(1, Math.min(fresh, Math.ceil(policy.fresh - ageS))); } }
   return { fresh, degraded };
 }
 
@@ -275,7 +280,7 @@ function payloadDegraded(bytes, existing) {
 }
 
 const INFLIGHT_MAX = 200;
-const REFRESH_BACKOFF_MS = 30000;
+const REFRESH_BACKOFF_MS = 10000; // sv193: 30s backoff pinned stale59
 
 export function createEdgeCache({ cache, now = Date.now } = {}) {
   const inflight = new Map();      // key -> Promise<materialised|null>
@@ -317,8 +322,13 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       // a fresh-but-shrunk build never overwrites a good entry.
       const degradedCount = !!(decision && hasExisting && policy.restamp &&
         payloadDegraded(bytes, existing));
-      const degradedKept = !!((decision && decision.degraded && hasExisting) ||
-        degradedCount);
+      // sv193: degraded/shrunk guard must not pin an old
+      // entry forever (stale59+): existing older than 45s
+      // yields to a fresh build, mirroring handler sv189.
+      const existingOld = !!(existing && existing.age > 45);
+      const degradedKept = !!(!existingOld &&
+        ((decision && decision.degraded && hasExisting) ||
+        degradedCount));
       if (decision && cache && !degradedKept) {
         const h = new Headers(resp.headers);
         const total = decision.fresh + policy.swr + policy.sie;
@@ -425,7 +435,7 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
         try {
           const bytes = new Uint8Array(await hit.clone().arrayBuffer());
           existing = { count: payloadCount(bytes),
-            kinds: payloadKindCounts(bytes) };
+            kinds: payloadKindCounts(bytes), age };
         } catch { existing = null; }
       }
       const etag = hit.headers.get("etag");

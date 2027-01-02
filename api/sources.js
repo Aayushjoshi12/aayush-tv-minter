@@ -7676,7 +7676,8 @@ function dedupeSources(list) {
         kept.proof = s.proof;
       if (s.native === true) kept.native = true;
       if (!kept._conflict && ((typeof kept.proof === "number" && kept.proof <= 2) ||
-          kept._programme)) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; } // sv192 programme copy clears peer demotion
+          kept._programmeProof ||
+          (kept._programme && eventRefProof(kept)))) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; } // sv193 plain channel stamp must not clear demotion
       continue;
     }
     const copy = { ...s };
@@ -7906,6 +7907,21 @@ function windowsOverlap(a,b){
   const slot=Math.max(slotSecForSport(a.sport),slotSecForSport(b.sport));
   return Math.abs(a.startTs-b.startTs)<slot;
 }
+// sv193 Sydney wrong programme: a plain event-row _programme
+// stamp is self-asserted by the collector/peer, not proof a
+// named generic channel currently airs that fixture (Sky
+// Sport 1 assigned to Sydney row, other programme playing).
+// Plain stamp counts only for an event-specific ref (fixture
+// slug, fx1 /embed/match/<id>, livetv gowm eid=) or when no
+// channel is named. Named channel + generic ref = manual-only
+// unless verified schedule proof (_programmeProof) applies.
+function eventRefProof(src,home,away){
+  if(!src) return false;
+  const ref=String(src.ref||'');
+  if(/\/embed\/match\/\d+/.test(ref)) return true;
+  if(/[?&]eid=\d+/.test(ref)) return true;
+  return !!(home&&away&&refNamesFixture(src,home,away));
+}
 function hasProgrammeProof(src,home,away,sport){
   if(!src) return false;
   if(src._programmeProof==='motorsport-schedule'&&
@@ -7923,7 +7939,8 @@ function hasProgrammeProof(src,home,away,sport){
       typeof src._proofUntil==='number'&&nowS<=src._proofUntil+30*60&&
       (typeof src._proofStart!=='number'||nowS>=src._proofStart-45*60);
   }
-  return true;
+  if(src._programmeProof) return true;
+  return eventRefProof(src,home,away)||!ch0;
 }
 function refNamesFixture(src,home,away){
   if(!src||!home||!away) return false;
@@ -8465,8 +8482,12 @@ function cacheSet(key, data) {
   // ts = store time (TTL/guard), dataAt = oldest contributing
   // data time (age truth, §2) — kept separate so an old-data
   // snapshot neither restamps fresh nor rebuild-stampedes.
+  // sv193 stale59: TTL clock starts at build start
+  // (fetchedAt), not store time after a 10-17s build+peer
+  // merge, else age reaches TTL+build before any rebuild.
+  const builtAtMs = parseTimeMs(data && data.fetchedAt) || Date.now();
   cache.set(key, {
-    ts: empty ? Date.now() - (CACHE_TTL_MS - 10000) : Date.now(),
+    ts: empty ? Date.now() - (CACHE_TTL_MS - 10000) : builtAtMs,
     dataAt: parseTimeMs(data && data.dataAt) || Date.now(),
     data,
   });
@@ -8845,9 +8866,13 @@ let peerMergeMemo = { key: "", ts: 0, out: null };
 // A copy the peer already demoted (channel/manualOnly, e.g.
 // shared-channel conflict) stays manual-only. Channel-mapped
 // kinds (cdnlivetv etc.) stay unproven peer copies.
-const PEER_EVENT_ROW_KINDS = new Set(["livetv","bintv","dami","fx1","huri"]);
+// sv193: peer stamp only for event-specific refs (livetv
+// eid, fx1 match id, fixture slug). bintv/dami/huri peer
+// copies are named-channel feeds: assignment on the peer is
+// not programme proof here (Sydney wrong programme auto).
 function peerSource(x, pm) {
-  if (PEER_EVENT_ROW_KINDS.has(x.kind) && !x.channel && !x.manualOnly && x.auto !== false)
+  if (!x.channel && !x.manualOnly && x.auto !== false &&
+      eventRefProof(x, pm.home, pm.away))
     return { ...x, _programme: pm.home + " vs " + pm.away };
   return (x.ck || x.channel || isChannelFeed(x))
     ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
@@ -9501,7 +9526,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};

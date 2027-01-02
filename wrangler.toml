@@ -1,0 +1,16 @@
+# sv193: root config so a Workers Build rooted at the repo
+# (not worker/) deploys THIS worker instead of leaving the
+# previous version active. Keep in sync with worker/wrangler.toml.
+name = "aayush-tv-minter"
+main = "worker/src/index.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+SELF_BASE = "https://aayush-tv-minter.aayushjoshi592.workers.dev"
+
+[observability]
+enabled = true
+
+[cache]
+enabled = true

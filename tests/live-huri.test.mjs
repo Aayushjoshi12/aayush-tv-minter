@@ -14,7 +14,7 @@ test("huri discovery shapes from 2 Jan 2027 MRET capture",()=>{
  assert.equal(fc.keyB64.length,44);
 });
 
-test("huri channel-labelled event link passes identity via programme proof",()=>{
+test("sv193 huri channel-labelled link manual-only, unlabelled passes",()=>{
  const links=_test.huriLinks({zones:[{links:[
   {label:"Sky Sports HD",url:"https://embed.example/watch/123"},
   {label:"HD",url:"https://embed.example/watch/456"},
@@ -23,7 +23,8 @@ test("huri channel-labelled event link passes identity via programme proof",()=>
  const src={kind:"huri",ref:links[0].url,iframe:links[0].url,
   _channel:links[0].channel,
   _programme:"Brighton & Hove Albion vs Man United"};
- assert.equal(_test.identityOk(src,"Brighton & Hove Albion","Man United","football"),true);
+ assert.equal(_test.identityOk(src,"Brighton & Hove Albion","Man United","football"),false); // sv193 named channel, plain stamp
+ assert.equal(_test.identityOk({...src,_channel:""},"Brighton & Hove Albion","Man United","football"),true);
  // Wrong fixture still rejected.
  assert.equal(_test.identityOk(src,"Arsenal","Chelsea","football"),false);
  // Collector must stamp the proof, not just the test fixture.

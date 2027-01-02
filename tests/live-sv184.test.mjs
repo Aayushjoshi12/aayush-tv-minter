@@ -76,7 +76,8 @@ test("identity: named channel needs programme proof, sport channel demotes", () 
     _channel: "ESPN" };
   assert.equal(identityOk(src, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
   const prog = { ...src, _programme: "Illawarra Hawks vs Cairns Taipans" };
-  assert.equal(identityOk(prog, "Illawarra Hawks", "Cairns Taipans", "basketball"), true);
+  // sv193: plain stamp on named generic channel is not proof
+  assert.equal(identityOk(prog, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
   const sportCh = { kind: "bintv", ref: "https://x.test/a.m3u8",
     _channel: "NBA TV" };
   assert.equal(identityOk(sportCh, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
