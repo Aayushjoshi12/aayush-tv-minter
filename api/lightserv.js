@@ -14,6 +14,69 @@ async function fetchT(url,opts,ms){const c=new AbortController();const t=setTime
 const PROXY_HOSTS = /(^|\.)handmadecare\.space$|^stellardraftnexus\.com$/;
 function proxyUrl(u){return "/api/lightserv?proxy="+encodeURIComponent(u);}
 
+// sv173: a playlist answering #EXTM3U proves nothing — lane
+// segment CDNs rotate hosts and dead lanes served playlists
+// while every segment 403'd (Dark Knight lane2/4, Interstellar
+// lane1/2, Harry lane1/2 in Chrome). Prove a lane by fetching
+// real segments at start AND mid-position (Range) before it is
+// listed or ordered first.
+async function probeLaneSegments(masterUrl,masterText,headers){
+  try{
+    const lines=masterText.split("\n").map(s=>s.trim());
+    let variant=null,bestBw=-1;
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].startsWith("#EXT-X-STREAM-INF")){
+        const bw=+(lines[i].match(/BANDWIDTH=(\d+)/)||[])[1]||0;
+        if(bw>bestBw&&lines[i+1]){bestBw=bw;variant=new URL(lines[i+1],masterUrl).href;}
+      }
+    }
+    let text=masterText,base=masterUrl;
+    if(variant){
+      const vr=await fetchT(variant,{headers},8000).catch(()=>null);
+      if(!vr||!vr.ok)return null;
+      text=await vr.text();base=variant;
+      if(!text.startsWith("#EXTM3U"))return null;
+    }
+    const segs=[];let t=0;
+    const ls=text.split("\n").map(s=>s.trim());
+    for(let i=0;i<ls.length;i++){
+      if(ls[i].startsWith("#EXTINF:")){
+        const d=parseFloat(ls[i].slice(8))||0;const u=ls[i+1];
+        if(u&&!u.startsWith("#"))segs.push({t,url:new URL(u,base).href});
+        t+=d;
+      }
+    }
+    if(!segs.length||t<60)return null;
+    const picks=[segs[0],segs.find(s=>s.t>=t/2)||segs[segs.length-1]];
+    for(const seg of picks){
+      const sr=await fetchT(seg.url,{headers:{...headers,Range:"bytes=0-1023"}},8000).catch(()=>null);
+      if(!sr||(sr.status!==200&&sr.status!==206))return null;
+      const buf=await sr.arrayBuffer().catch(()=>null);
+      if(!buf||buf.byteLength<100)return null;
+    }
+    return {duration:Math.round(t)};
+  }catch{return null;}
+}
+function isPrivateHost(h){
+  h=String(h||"").toLowerCase().replace(/^\[|\]$/g,"");
+  if(h==="localhost"||h.endsWith(".local")||h.endsWith(".internal"))return true;
+  const v4=h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if(v4){const a=+v4[1],b=+v4[2];return a===0||a===10||a===127||a>=224||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===100&&b>=64&&b<=127);}
+  if(h.includes(":"))return true;
+  return false;
+}
+// Segment CDNs rotate random domains per lane/title, so a fixed
+// host allowlist 403s most lanes (our own proxy was the bug).
+// Allow https media-shaped paths on public hosts only.
+const MEDIA_PATH=/\.(m3u8|ts|m4s|mp4|aac|vtt|srt|key)(\.(jpe?g|png))?$/i;
+function mediaProxyAllowed(u,hostRe){
+  if(u.protocol!=="https:"||u.username||u.password)return false;
+  if(u.port&&u.port!=="443")return false;
+  if(isPrivateHost(u.hostname))return false;
+  return hostRe.test(u.hostname)||MEDIA_PATH.test(u.pathname);
+}
+
+
 async function resolveLightServ(type,tmdb,season,episode){
   const ref = type==="tv" ? `https://keepfast.st/embed/tv/${tmdb}/${season}/${episode}` : `https://keepfast.st/embed/movie/${tmdb}`;
   const api = type==="tv"
@@ -55,11 +118,13 @@ async function resolveLightServ(type,tmdb,season,episode){
       const t=await pr.text();
       if(!t.startsWith("#EXTM3U"))return null;
       const qualities=[...new Set([...t.matchAll(/RESOLUTION=\d+x(\d+)/g)].map(m=>+m[1]))].sort((x,y)=>y-x);
-      return {url:u,qualities};
+      const segProof=await probeLaneSegments(u,t,{"User-Agent":UA});
+      if(!segProof)return null; // sv173 playlist-only mirror: segments dead
+      return {url:u,qualities,duration:segProof.duration};
     }))).filter(Boolean);
     if(!proven.length) continue;
     const lanes=proven.map((l,i)=>({id:"lane-"+(i+1),label:"Server 5 · "+(i+1),
-      playlist:proxyUrl(l.url),qualities:l.qualities,audios:[],captions}));
+      playlist:proxyUrl(l.url),qualities:l.qualities,audios:[],duration:l.duration,proven:true,captions}));
     return {title,quality:entry.label||entry.q||"",playlist:lanes[0].playlist,captions,lanes};
   }
   return null;
@@ -67,7 +132,7 @@ async function resolveLightServ(type,tmdb,season,episode){
 
 async function proxy(req,res,raw){
   let u; try{ u = new URL(raw); }catch{ return json(res,400,{ok:false,error:"bad proxy url"}); }
-  if(u.protocol!=="https:" || !PROXY_HOSTS.test(u.hostname)) return json(res,403,{ok:false,error:"host not allowed"});
+  if(!mediaProxyAllowed(u,PROXY_HOSTS)) return json(res,403,{ok:false,error:"host not allowed"});
   const headers = {"User-Agent":UA}; // NO Origin: foreign Origin swaps AES key URI to invalid host
   if(req.headers && req.headers.range) headers.Range = req.headers.range;
   const r = await fetchT(u.href,{headers},20000);

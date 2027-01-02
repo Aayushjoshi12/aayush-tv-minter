@@ -27,6 +27,69 @@ function json(res,status,obj){cors(res);res.setHeader("Cache-Control","no-store"
 async function fetchT(url,opts,ms){const c=new AbortController();const t=setTimeout(()=>c.abort(),ms||10000);try{return await fetch(url,{...(opts||{}),signal:c.signal});}finally{clearTimeout(t);}}
 const PROXY_HOSTS = /(^|\.)darkbright6\.top$|(^|\.)getupindo\.top$|^embed\.vidrift\.(net|in)$/;
 function proxyUrl(u){return "/api/vidrift?proxy="+encodeURIComponent(u);}
+
+// sv173: a playlist answering #EXTM3U proves nothing — lane
+// segment CDNs rotate hosts and dead lanes served playlists
+// while every segment 403'd (Dark Knight lane2/4, Interstellar
+// lane1/2, Harry lane1/2 in Chrome). Prove a lane by fetching
+// real segments at start AND mid-position (Range) before it is
+// listed or ordered first.
+async function probeLaneSegments(masterUrl,masterText,headers){
+  try{
+    const lines=masterText.split("\n").map(s=>s.trim());
+    let variant=null,bestBw=-1;
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].startsWith("#EXT-X-STREAM-INF")){
+        const bw=+(lines[i].match(/BANDWIDTH=(\d+)/)||[])[1]||0;
+        if(bw>bestBw&&lines[i+1]){bestBw=bw;variant=new URL(lines[i+1],masterUrl).href;}
+      }
+    }
+    let text=masterText,base=masterUrl;
+    if(variant){
+      const vr=await fetchT(variant,{headers},8000).catch(()=>null);
+      if(!vr||!vr.ok)return null;
+      text=await vr.text();base=variant;
+      if(!text.startsWith("#EXTM3U"))return null;
+    }
+    const segs=[];let t=0;
+    const ls=text.split("\n").map(s=>s.trim());
+    for(let i=0;i<ls.length;i++){
+      if(ls[i].startsWith("#EXTINF:")){
+        const d=parseFloat(ls[i].slice(8))||0;const u=ls[i+1];
+        if(u&&!u.startsWith("#"))segs.push({t,url:new URL(u,base).href});
+        t+=d;
+      }
+    }
+    if(!segs.length||t<60)return null;
+    const picks=[segs[0],segs.find(s=>s.t>=t/2)||segs[segs.length-1]];
+    for(const seg of picks){
+      const sr=await fetchT(seg.url,{headers:{...headers,Range:"bytes=0-1023"}},8000).catch(()=>null);
+      if(!sr||(sr.status!==200&&sr.status!==206))return null;
+      const buf=await sr.arrayBuffer().catch(()=>null);
+      if(!buf||buf.byteLength<100)return null;
+    }
+    return {duration:Math.round(t)};
+  }catch{return null;}
+}
+function isPrivateHost(h){
+  h=String(h||"").toLowerCase().replace(/^\[|\]$/g,"");
+  if(h==="localhost"||h.endsWith(".local")||h.endsWith(".internal"))return true;
+  const v4=h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if(v4){const a=+v4[1],b=+v4[2];return a===0||a===10||a===127||a>=224||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===100&&b>=64&&b<=127);}
+  if(h.includes(":"))return true;
+  return false;
+}
+// Segment CDNs rotate random domains per lane/title, so a fixed
+// host allowlist 403s most lanes (our own proxy was the bug).
+// Allow https media-shaped paths on public hosts only.
+const MEDIA_PATH=/\.(m3u8|ts|m4s|mp4|aac|vtt|srt|key)(\.(jpe?g|png))?$/i;
+function mediaProxyAllowed(u,hostRe){
+  if(u.protocol!=="https:"||u.username||u.password)return false;
+  if(u.port&&u.port!=="443")return false;
+  if(isPrivateHost(u.hostname))return false;
+  return hostRe.test(u.hostname)||MEDIA_PATH.test(u.pathname);
+}
+
 const cache = new Map();
 let httpsMod=null; try{ httpsMod=require("https"); }catch{}
 // fetch() drops Sec-Fetch-* (forbidden headers) and embed 403s
@@ -106,7 +169,9 @@ async function resolveVidrift(type,tmdb,season,episode){
             .map((m)=>(m[0].match(/NAME="([^"]+)"/)||[])[1]||"").filter(Boolean);
           if(l.audioHint && !audios.some((a)=>a.toLowerCase().includes(l.audioHint.toLowerCase()))) audios.push(l.audioHint);
           const subCount=[...text.matchAll(/#EXT-X-MEDIA:TYPE=SUBTITLES/g)].length;
-          return {order,url:l.url,qualities,audios,subCount};
+          const segProof=await probeLaneSegments(l.url,text,{"User-Agent":UA,Referer:embed});
+          if(!segProof) return null; // playlist-only lane: segments dead, never list it
+          return {order,url:l.url,qualities,audios,subCount,duration:segProof.duration};
         }catch{ return null; }
       }))).filter(Boolean);
       if(proven.length){
@@ -116,7 +181,7 @@ async function resolveVidrift(type,tmdb,season,episode){
         const lanes=proven.map((l,i)=>({
           id:"lane-"+(i+1), label:"Server 4 · "+(i+1),
           playlist:proxyUrl(l.url),
-          qualities:l.qualities, audios:l.audios,
+          qualities:l.qualities, audios:l.audios, duration:l.duration, proven:true,
           captions, subtitleCount:l.subCount,
         }));
         const ans={playlist:lanes[0].playlist,captions,lanes};
@@ -124,7 +189,7 @@ async function resolveVidrift(type,tmdb,season,episode){
         return ans;
       }
       // embed answered but no direct lane for this title: honest no-copy
-      cache.set(key,{at:Date.now(),ans:null});
+      cache.set(key,{at:Date.now()-540000,ans:null}); // sv173 no-copy cached 60s only
       return null;
     }catch{ /* try mirror */ }
   }
@@ -133,7 +198,7 @@ async function resolveVidrift(type,tmdb,season,episode){
 
 async function proxy(req,res,raw){
   let u; try{ u=new URL(raw); }catch{ return json(res,400,{ok:false,error:"bad proxy url"}); }
-  if(u.protocol!=="https:" || !PROXY_HOSTS.test(u.hostname)) return json(res,403,{ok:false,error:"host not allowed"});
+  if(!mediaProxyAllowed(u,PROXY_HOSTS)) return json(res,403,{ok:false,error:"host not allowed"});
   const headers={"User-Agent":UA,Referer:"https://embed.vidrift.net/"}; // NO Origin: foreign Origin 404s playlists
   if(req.headers && req.headers.range) headers.Range=req.headers.range;
   const r=await fetchT(u.href,{headers},20000);

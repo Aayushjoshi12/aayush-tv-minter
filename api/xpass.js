@@ -46,6 +46,69 @@ async function decrypt(payload,pathname,token,build){
   return JSON.parse(new TextDecoder().decode(pt));
 }
 
+
+// sv173: a playlist answering #EXTM3U proves nothing — lane
+// segment CDNs rotate hosts and dead lanes served playlists
+// while every segment 403'd (Dark Knight lane2/4, Interstellar
+// lane1/2, Harry lane1/2 in Chrome). Prove a lane by fetching
+// real segments at start AND mid-position (Range) before it is
+// listed or ordered first.
+async function probeLaneSegments(masterUrl,masterText,headers){
+  try{
+    const lines=masterText.split("\n").map(s=>s.trim());
+    let variant=null,bestBw=-1;
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].startsWith("#EXT-X-STREAM-INF")){
+        const bw=+(lines[i].match(/BANDWIDTH=(\d+)/)||[])[1]||0;
+        if(bw>bestBw&&lines[i+1]){bestBw=bw;variant=new URL(lines[i+1],masterUrl).href;}
+      }
+    }
+    let text=masterText,base=masterUrl;
+    if(variant){
+      const vr=await fetchT(variant,{headers},8000).catch(()=>null);
+      if(!vr||!vr.ok)return null;
+      text=await vr.text();base=variant;
+      if(!text.startsWith("#EXTM3U"))return null;
+    }
+    const segs=[];let t=0;
+    const ls=text.split("\n").map(s=>s.trim());
+    for(let i=0;i<ls.length;i++){
+      if(ls[i].startsWith("#EXTINF:")){
+        const d=parseFloat(ls[i].slice(8))||0;const u=ls[i+1];
+        if(u&&!u.startsWith("#"))segs.push({t,url:new URL(u,base).href});
+        t+=d;
+      }
+    }
+    if(!segs.length||t<60)return null;
+    const picks=[segs[0],segs.find(s=>s.t>=t/2)||segs[segs.length-1]];
+    for(const seg of picks){
+      const sr=await fetchT(seg.url,{headers:{...headers,Range:"bytes=0-1023"}},8000).catch(()=>null);
+      if(!sr||(sr.status!==200&&sr.status!==206))return null;
+      const buf=await sr.arrayBuffer().catch(()=>null);
+      if(!buf||buf.byteLength<100)return null;
+    }
+    return {duration:Math.round(t)};
+  }catch{return null;}
+}
+function isPrivateHost(h){
+  h=String(h||"").toLowerCase().replace(/^\[|\]$/g,"");
+  if(h==="localhost"||h.endsWith(".local")||h.endsWith(".internal"))return true;
+  const v4=h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if(v4){const a=+v4[1],b=+v4[2];return a===0||a===10||a===127||a>=224||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===100&&b>=64&&b<=127);}
+  if(h.includes(":"))return true;
+  return false;
+}
+// Segment CDNs rotate random domains per lane/title, so a fixed
+// host allowlist 403s most lanes (our own proxy was the bug).
+// Allow https media-shaped paths on public hosts only.
+const MEDIA_PATH=/\.(m3u8|ts|m4s|mp4|aac|vtt|srt|key)(\.(jpe?g|png))?$/i;
+function mediaProxyAllowed(u,hostRe){
+  if(u.protocol!=="https:"||u.username||u.password)return false;
+  if(u.port&&u.port!=="443")return false;
+  if(isPrivateHost(u.hostname))return false;
+  return hostRe.test(u.hostname)||MEDIA_PATH.test(u.pathname);
+}
+
 async function probeBackup(b){
   // returns {playlist} for plain HLS only
   try{
@@ -65,7 +128,9 @@ async function probeBackup(b){
       if(acao!=="*"&&!/balenshah/.test(acao)) continue;
       const text=await mr.text();
       if(!text.startsWith("#EXTM3U")) continue;
-      return {playlist:f,name:b.name||""};
+      const segProof=await probeLaneSegments(f,text,{"User-Agent":UA,"Origin":"https://balenshah.tech"});
+      if(!segProof) continue; // sv173 playlist-only backup: segments dead
+      return {playlist:f,name:b.name||"",duration:segProof.duration};
     }
   }catch{}
   return null;
@@ -125,7 +190,7 @@ module.exports=async function handler(req,res){
     if(!proven.length) return json(res,200,{ok:false,error:"no-plain-hls",backups:backups.length});
     const caps=await captions(type,tmdb,season,episode);
     const lanes=proven.map((r,i)=>({id:"lane-"+(i+1),label:"Server 9 · "+(i+1),
-      playlist:r.playlist,qualities:[],audios:[],captions:caps}));
+      playlist:r.playlist,qualities:[],audios:[],duration:r.duration,proven:true,captions:caps}));
     return json(res,200,{ok:true,playlist:proven[0].playlist,captions:caps,backup:proven[0].name,lanes});
   }catch(e){return json(res,200,{ok:false,error:String(e&&e.message||e).slice(0,120)});}
 };
