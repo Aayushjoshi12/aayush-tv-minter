@@ -8,7 +8,7 @@ test("sv188 stabilize keeps one-build vanished card, drops finished/old",()=>{
  const out=_test.stabilizeSnapshot(prev,{matches:[m("Liverpool","Everton")]});
  assert.equal(out.matches.length,2);
  assert.ok(out.matches.some(x=>x.home==="Arsenal"));
- assert.equal(_test.LIST_TTL_MS,30000);
+ assert.equal(_test.LIST_TTL_MS,20000);
  const stale=_test.stabilizeSnapshot({ts:Date.now()-999999,data:prev.data},{matches:[m("Liverpool","Everton")]});
  assert.equal(stale.matches.length,1);
 });

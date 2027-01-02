@@ -33,8 +33,8 @@ test("sv191 tvapp playlist rewrite + TS strip + allowlist",()=>{
  assert.equal(stripped[0],0x47);assert.equal(stripped.length,ts.length);
 });
 test("sv191 frontend markers",()=>{
- const root=process.env.HOME+"/workspace/live-sv191/site/";
+ const root=process.env.HOME+"/workspace/live-sv194/site/";
  const st=fs.readFileSync(root+"stream.html","utf8"),ss=fs.readFileSync(root+"streams.html","utf8"),ix=fs.readFileSync(root+"index.html","utf8");
- assert.match(st,/20270102k/);assert.match(ss,/__streamsSv=57/);assert.match(ix,/__streamsSv!==57/);
+ assert.match(st,/20270102l/);assert.match(ss,/__streamsSv=58/);assert.match(ix,/__streamsSv!==58/);
  assert.match(st,/sv191 Adelaide/);assert.match(st,/segmentProven \? 18000/);
 });

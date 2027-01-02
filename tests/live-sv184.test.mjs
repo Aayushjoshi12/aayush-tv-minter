@@ -76,8 +76,12 @@ test("identity: named channel needs programme proof, sport channel demotes", () 
     _channel: "ESPN" };
   assert.equal(identityOk(src, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
   const prog = { ...src, _programme: "Illawarra Hawks vs Cairns Taipans" };
-  // sv193: plain stamp on named generic channel is not proof
-  assert.equal(identityOk(prog, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
+  // sv194: event-id ref + programme assignment is exact auto;
+  // plain stamp on a named generic channel ref is not proof
+  assert.equal(identityOk(prog, "Illawarra Hawks", "Cairns Taipans", "basketball"), true);
+  assert.equal(identityOk({kind:"dami",ref:"https://ondemand.st/player/hls/?v=1&name=ESPN",
+    _channel:"ESPN",_programme:"Illawarra Hawks vs Cairns Taipans"},
+    "Illawarra Hawks", "Cairns Taipans", "basketball"), false);
   const sportCh = { kind: "bintv", ref: "https://x.test/a.m3u8",
     _channel: "NBA TV" };
   assert.equal(identityOk(sportCh, "Illawarra Hawks", "Cairns Taipans", "basketball"), false);

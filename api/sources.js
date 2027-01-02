@@ -1236,7 +1236,7 @@ const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most l
 // (status recompute + ESPN FT check at age>=5s) still runs on
 // every serve, so finished matches still drop immediately.
 const CACHE_TTL_MS = 60000;
-const LIST_TTL_MS = 30000; // sv188: poll15 + edge15; 60 made age climb 65s
+const LIST_TTL_MS = 20000; // sv194 stale max49: TTL30+build17+edge/poll reached 59s
 
 const TVAPP_API = "https://mret.balenshah.tech/tvapp-api";
 const FB_API = "https://mret.balenshah.tech/footybite-api";
@@ -2309,7 +2309,25 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
     // or drop every server — timeout = soft (kept only if no
     // verified server exists, native first). Identity gate stays.
     const runProbe = async () => {
-    if(!identityOk(s,home,away,sport)) return {s,i,v:'dead',ms:0,native:false};
+    if(!identityOk(s,home,away,sport)){
+      // sv194 segment restore: a demotable named-channel
+      // manifest assigned to this exact fixture row may earn
+      // auto ONLY by segment proof (manifest+segment good).
+      // Shell/unprobed/wrong-pair/conflict stays manual/dead.
+      const ref0=String(s.ref||'').split('#')[0];
+      const progOk=s._programme&&titleHasTeam(norm(s._programme),home)&&
+        titleHasTeam(norm(s._programme),away);
+      if(identityDemotable(s,home,away,sport)&&progOk&&!s._conflict&&
+         /^https?:\/\//i.test(ref0)&&/\.(m3u8|mpd)(\?|$)/i.test(ref0)){
+        const bm0=String(s.ref||'').match(/#btv=([A-Za-z0-9_-]+)/);
+        let ex0=null;
+        if(bm0){try{ex0=JSON.parse(Buffer.from(bm0[1],"base64url").toString("utf8"));}catch{}}
+        const r0=await probeManifestPlayable(ref0,ex0);
+        if(r0.v==='good') return {s,i,...r0,native:true,tier:0};
+        return {s,i,v:'dead',ms:r0.ms||0,native:true,tier:3};
+      }
+      return {s,i,v:'dead',ms:0,native:false};
+    }
     if(s.kind==='tvapp'||s.kind==='footybite'){
       const api=s.kind==='tvapp'?TVAPP_API:FB_API;
       const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
@@ -2536,6 +2554,12 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
   const finishProof = (list) => list.map((x) => {
     const o = annotateProof(x.s, x.tier ?? 3, x.native);
     if (o.proof >= 3) o.unresolved = true; // §5 honest resolvability
+    // sv194: exact-auto (segment/event-ref/schedule) must not
+    // carry a stale peer/channel demotion into the card label.
+    if (exactAutoProof(o, home, away)) {
+      delete o.channel; delete o.manualOnly; delete o.auto;
+      if (o.segmentProven) delete o.unresolved;
+    }
     return o;
   });
   if (good.length) {
@@ -7675,9 +7699,12 @@ function dedupeSources(list) {
           (typeof kept.proof !== "number" || s.proof < kept.proof))
         kept.proof = s.proof;
       if (s.native === true) kept.native = true;
-      if (!kept._conflict && ((typeof kept.proof === "number" && kept.proof <= 2) ||
-          kept._programmeProof ||
-          (kept._programme && eventRefProof(kept)))) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; } // sv193 plain channel stamp must not clear demotion
+      if (kept.segmentProven === true || s.segmentProven === true)
+        kept.segmentProven = true;
+      // sv194: demotion clears ONLY for exact-auto proof
+      // (event-ref / segment / schedule), never shell proof<=2
+      // and never a plain channel stamp (sv193 Sydney).
+      if (!kept._conflict && exactAutoProof(kept)) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; }
       continue;
     }
     const copy = { ...s };
@@ -7918,9 +7945,30 @@ function windowsOverlap(a,b){
 function eventRefProof(src,home,away){
   if(!src) return false;
   const ref=String(src.ref||'');
-  if(/\/embed\/match\/\d+/.test(ref)) return true;
-  if(/[?&]eid=\d+/.test(ref)) return true;
+  if(/\/embed\/match\/\d+/.test(ref)) return true; // fx1 event id
+  if(/[?&]eid=\d+/.test(ref)) return true; // livetv event id
+  // sv194: sv193 definition was too narrow -- every live card
+  // read Try unverified because real event-id refs were not
+  // recognised and peer/dedupe demotion stuck. Event-specific
+  // ref shapes only; a named generic channel manifest/embed
+  // (bintv/dami name=/cdnlivetv channel) is still NOT proof.
+  if(src.kind==='dami'&&/\/embed\/?\?id=[^&]+/.test(ref)&&
+     !/[?&]name=/.test(ref)) return true; // ondemand event id/code
+  if((src.kind==='ppv'||src.kind==='taifood')&&
+     (/\/embed\/\d{4}-\d{2}-\d{2}\//.test(ref)||
+      /\/embed\/f1\/\d{4}\//.test(ref))) return true; // dated event slug
+  if((src.kind==='tvapp'||src.kind==='footybite'||src.kind==='pit')&&
+     /^[A-Za-z0-9._-]{1,64}$/.test(ref)) return true; // collector event/program id
+  if(src.kind==='sf'&&ref&&!/^https?:\/\//i.test(ref)) return true; // stream_key
   return !!(home&&away&&refNamesFixture(src,home,away));
+}
+// sv194 exact-auto eligibility: event-ref OR segment-proven
+// (proof0) OR verified schedule proof. Nothing else auto.
+function exactAutoProof(src,home,away){
+  if(!src||src._conflict) return false;
+  if(src.segmentProven===true||src.proof===0) return true;
+  if(src._programmeProof) return true;
+  return eventRefProof(src,home,away);
 }
 function hasProgrammeProof(src,home,away,sport){
   if(!src) return false;
@@ -8002,7 +8050,7 @@ function applyConflictDemotion(matches){
         mineId,mine,src,m.home,m.away,m.sport));
     if(!conflicted.length) continue;
     const clean=(m.sources||[]).filter((src)=>!conflicted.includes(src));
-    if(clean.some((src)=>!src.channel)) m.sources=clean;
+    if(clean.some((src)=>!src.channel||exactAutoProof(src,m.home,m.away))) m.sources=clean; // sv194
     else m.sources=diverseCap(sortProofRank([...clean,
       ...conflicted.map((src)=>({...src,proof:3,channel:true,manualOnly:true,auto:false,
         unresolved:true}))]),6,2);
@@ -9526,7 +9574,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};

@@ -5,7 +5,7 @@ import { policyFor, staticPolicy, normalizeCacheKey, createEdgeCache } from "../
 const U = (s) => new URL(s, "https://worker.example");
 
 test("allowlist: safe routes cached, signed/player/proxy never", () => {
-  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 15);
+  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 10);
   assert.equal(policyFor(U("/api/sources?home=A&away=B")).fresh, 12);
   assert.equal(policyFor(U("/api/onexbet?mode=scoreboard")).fresh, 5);
   assert.ok(policyFor(U("/api/entertainment?latest=1")));
@@ -94,7 +94,7 @@ test("miss stores, hit serves without produce, dedupe shares one run", async () 
   const c = await edge.serve({ request: req(), url, ctx: null, produce });
   assert.equal(runs, 1);
   assert.equal(c.headers.get("x-atv-cache"), "hit");
-  assert.match(c.headers.get("cache-control"), /s-maxage=15/);
+  assert.match(c.headers.get("cache-control"), /s-maxage=10/);
 });
 
 test("stale hit serves immediately and refreshes once in background", async () => {
@@ -179,9 +179,9 @@ test("degraded snapshot stored with shortened fresh window", async () => {
 // --- 30 Dec: per-colo cold-miss fix ---
 import { cdnCacheControl, storeDecision } from "../worker/src/cache.js";
 
-test("list window: 15 fresh + 60 SWR + 120 SIE (2 Jan audit, was 45/300/300)", () => {
+test("list window sv194 stale max49: 10 fresh + 25 SWR + 60 SIE", () => {
   const p = policyFor(U("/api/sources?list=1&limit=600"));
-  assert.deepEqual([p.fresh, p.swr, p.sie], [15, 60, 120]);
+  assert.deepEqual([p.fresh, p.swr, p.sie], [10, 25, 60]);
 });
 
 test("list key: unknown params dropped, limit clamped to paginate cap", () => {
@@ -222,9 +222,9 @@ test("ISO snapshotAt older than 30s shortens fresh (guard was dead)", () => {
   const body = (iso) => new TextEncoder().encode(JSON.stringify(
     { matches: [{ home: "A" }], snapshotAt: iso, stale: false }));
   const resp = new Response("{}", { headers: { "content-type": "application/json" } });
-  assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 15);
+  assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 10);
   assert.equal(storeDecision(resp, p,
-    body(new Date(Date.now() - 120000).toISOString())).fresh, 5);
+    body(new Date(Date.now() - 120000).toISOString())).fresh, 1);
 });
 
 // --- sv184 edge guard / age truth ---

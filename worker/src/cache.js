@@ -97,13 +97,13 @@ export function policyFor(url) {
   switch (url.pathname) {
     case "/api/sources": {
       if (has("list")) {
-        // Live list: 15s fresh + 60s SWR + 120s SIE (2 Jan 2027
+        // Live list sv194 stale max49: 10s fresh + 25s SWR + 60s SIE (2 Jan 2027
         // audit: 45+300 served a minutes-old body claiming
         // ageSec:0/stale:false). Restamp ageSec/stale/servedAt
         // at edge serve so the body never lies about its age;
         // stale still serves instantly while ONE background
         // refresh runs. Peer nofallback = separate entry.
-        return pol(15, 60, { sie: 120, emptyAll: [RX.matchesEmpty], degradeShorten: true, restamp: true });
+        return pol(10, 25, { sie: 60, emptyAll: [RX.matchesEmpty], degradeShorten: true, restamp: true });
       }
       if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
       if (p.get("home") && p.get("away")) {
@@ -322,10 +322,10 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       // a fresh-but-shrunk build never overwrites a good entry.
       const degradedCount = !!(decision && hasExisting && policy.restamp &&
         payloadDegraded(bytes, existing));
-      // sv193: degraded/shrunk guard must not pin an old
-      // entry forever (stale59+): existing older than 45s
+      // sv194 stale max49: degraded/shrunk guard must not pin
+      // an old entry forever: existing older than 35s
       // yields to a fresh build, mirroring handler sv189.
-      const existingOld = !!(existing && existing.age > 45);
+      const existingOld = !!(existing && existing.age > 35);
       const degradedKept = !!(!existingOld &&
         ((decision && decision.degraded && hasExisting) ||
         degradedCount));

@@ -17,7 +17,7 @@ import lightserv from "../../api/lightserv.js";
 import vidrift from "../../api/vidrift.js";
 import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
-const BUILD = "sv193"; // deploy verification: /health + x-atv-build
+const BUILD = "sv194"; // deploy verification: /health + x-atv-build
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
   "resolve-movie": resolveMovie, resolve, sources, stream,
