@@ -1152,6 +1152,7 @@ const FETCH_MS = 7500; // 26 Dec: parallel legs 2-3s solo, 5s cap aborted most l
 // (status recompute + ESPN FT check at age>=5s) still runs on
 // every serve, so finished matches still drop immediately.
 const CACHE_TTL_MS = 60000;
+const LIST_TTL_MS = 30000; // sv188: poll15 + edge15; 60 made age climb 65s
 
 const TVAPP_API = "https://mret.balenshah.tech/tvapp-api";
 const FB_API = "https://mret.balenshah.tech/footybite-api";
@@ -4237,14 +4238,25 @@ async function mintCdnlivetv(ref) {
 // rule as the other probes — unknown is not absent). The
 // channel player page is NOT kept as an iframe fallback: it
 // plays the same capped playlist behind unsandboxed ad scripts.
+function cdnlivetvStateFrom(status, text) {
+  if (status >= 200 && status < 300 && String(text).startsWith("#EXTM3U"))
+    return "ok";
+  // 2 Jan 2027: provider cap now arrives wrapped as HTTP 502
+  // with body "Request failed with status code 453" — that is
+  // proven dead, not egress-flaky retry (peer retry also 453,
+  // and cdn-only live cards listed playable then 502 on tap).
+  if (/provider-cap|status code 453|\b453\b/i.test(String(text)) ||
+      status === 404 || status === 410 || status === 453)
+    return "dead";
+  if (status === 502 || status === 503) return "retry";
+  return "unknown";
+}
 async function cdnlivetvPlaylistState(url) {
   try {
     const r = await fetchWithTimeout(url, 2500, { maxBytes: 64 * 1024 });
     const text = await r.text().catch(() => "");
-    if (r.ok && text.startsWith("#EXTM3U")) return "ok";
-    if (/provider-cap/i.test(text) || r.status === 404 || r.status === 410 ||
-        r.status === 453) // 453 = provider-cap answer (30 Dec audit)
-      return "dead";
+    const state = cdnlivetvStateFrom(r.status, text);
+    if (state !== "unknown") return state;
     if (r.status === 502 || r.status === 503) return "retry"; // egress-flaky: peer retry
     return "unknown";
   } catch (e) {
@@ -8315,6 +8327,30 @@ function snapshotDegraded(prev, data) {
   if (pl >= 3 && nl < pl * 0.6) return true;
   return false;
 }
+// sv188 count stability: a card vanishing for ONE build (leg
+// flap 282<->286) is kept from prev snapshot for one grace
+// cycle; finished/old rows never resurrect (revalidate drops).
+function stabilizeSnapshot(prev, data) {
+  if (!prev || !prev.data || !Array.isArray(prev.data.matches) ||
+      !data || !Array.isArray(data.matches)) return data;
+  if (Date.now() - prev.ts > 180000) return data;
+  const now = Math.floor(Date.now() / 1000);
+  const key = (m) => [norm(expandAliases(m.home)), norm(expandAliases(m.away))].sort().join("|") +
+    "|" + (sportFamily(m.sport, m.league) || norm(m.sport || ""));
+  const have = new Set(data.matches.map(key));
+  const add = [];
+  for (const m of prev.data.matches) {
+    if (add.length >= 12) break;
+    if (!m || !m.home || !m.away || have.has(key(m))) continue;
+    if (m.status === "finished" || m.status === "FT") continue;
+    if (m.startTs && m.startTs < now - 3 * 3600) continue;
+    if (!m.sources || !m.sources.length) continue;
+    add.push(m); have.add(key(m));
+  }
+  if (!add.length) return data;
+  return { ...data, matches: dedupeMatchList([...data.matches, ...add]),
+    stabilized: add.length };
+}
 function cacheSet(key, data) {
   const prev = cache.get(key);
   if (snapshotDegraded(prev, data)) return false;
@@ -9119,7 +9155,7 @@ async function sourcesHandler(req, res) {
   // ~6-8s, inside the client's 15s bulk timeout; a failed
   // rebuild serves the last snapshot revalidated (cap + FT
   // filtered) up to 10 min.
-  const ttlMs = listMode ? CACHE_TTL_MS : 20000;
+  const ttlMs = listMode ? LIST_TTL_MS : 20000;
   if (!debug) {
     const entry = cacheEntry(cacheKey);
     // Degraded-build backoff: last rebuild was dropped by the
@@ -9310,6 +9346,8 @@ async function sourcesHandler(req, res) {
       }
     }
   }
+  if (!debug && listMode && !degradedDropped)
+    built = { ...built, out: stabilizeSnapshot(prevEntry, built.out) };
   // Store exactly once, after peer merge (§1b).
   const kept = degradedDropped ||
     (!debug && cacheSet(cacheKey, built.out) === false);
@@ -9347,7 +9385,9 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   conflictKey, chanKey, windowsOverlap, identityOk, identityDemotable,
   playerHtmlValid, playerFallback, applyConflictDemotion,
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
-  huriGridPath, huriDataChunk, huriFeedConstants, huriLinks };
+  huriGridPath, huriDataChunk, huriFeedConstants, huriLinks,
+  cdnlivetvStateFrom,
+  stabilizeSnapshot, LIST_TTL_MS };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
