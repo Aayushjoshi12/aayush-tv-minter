@@ -42,16 +42,25 @@ async function resolveLightServ(type,tmdb,season,episode){
     const edge = await er.json().catch(()=>null);
     const playlists = (edge && edge.u) || [];
     if(!playlists.length) continue;
-    // verify first playlist answers bare (no Origin) as HLS
-    let chosen = null;
-    for(const u of playlists.slice(0,4)){
-      const pr = await fetchT(u,{headers:{"User-Agent":UA}},7000).catch(()=>null);
-      if(pr && pr.ok){ const t = await pr.text(); if(t.startsWith("#EXTM3U")){ chosen = u; break; } }
-    }
-    if(!chosen) continue;
+    // Prove every mirror playlist in parallel (internal lanes:
+    // same copy, different hosts — resilience switching inside
+    // Server 5). Dedupe by host.
     const captions = [...html.matchAll(/<track src="([^"]+)"[^>]*label="([^"]+)"/g)]
       .map(([,src,label])=>({url:proxyUrl(new URL(src,"https://stellardraftnexus.com").href),language:label.slice(0,2).toLowerCase(),label,type:"subtitles"}));
-    return {title,quality:entry.label||entry.q||"",playlist:proxyUrl(chosen),captions};
+    const seenHost=new Set();
+    const mirrors=playlists.filter(u=>{try{const h=new URL(u).hostname;if(seenHost.has(h))return false;seenHost.add(h);return true;}catch{return false;}}).slice(0,8);
+    const proven=(await Promise.all(mirrors.map(async(u)=>{
+      const pr=await fetchT(u,{headers:{"User-Agent":UA}},7000).catch(()=>null);
+      if(!pr||!pr.ok)return null;
+      const t=await pr.text();
+      if(!t.startsWith("#EXTM3U"))return null;
+      const qualities=[...new Set([...t.matchAll(/RESOLUTION=\d+x(\d+)/g)].map(m=>+m[1]))].sort((x,y)=>y-x);
+      return {url:u,qualities};
+    }))).filter(Boolean);
+    if(!proven.length) continue;
+    const lanes=proven.map((l,i)=>({id:"lane-"+(i+1),label:"Server 5 · "+(i+1),
+      playlist:proxyUrl(l.url),qualities:l.qualities,audios:[],captions}));
+    return {title,quality:entry.label||entry.q||"",playlist:lanes[0].playlist,captions,lanes};
   }
   return null;
 }

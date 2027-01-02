@@ -115,13 +115,17 @@ module.exports=async function handler(req,res){
     // Prefer plain-HLS friendly backups first, probe in parallel batches
     const rank=(b)=>/vxr|vip/i.test(b.name||b.url)?0:/tok|tik|fil|wis/i.test(b.name||b.url)?9:1;
     const sorted=backups.slice().sort((a,b)=>rank(a)-rank(b)).slice(0,14);
-    let found=null;
-    for(let i=0;i<sorted.length&&!found;i+=5){
+    // Probe every candidate backup: each proven plain-HLS one
+    // is an internal lane the player can switch/failover to.
+    const proven=[];
+    for(let i=0;i<sorted.length;i+=5){
       const results=await Promise.all(sorted.slice(i,i+5).map(probeBackup));
-      found=results.find(Boolean)||null;
+      results.filter(Boolean).forEach(r=>{if(!proven.some(x=>x.playlist===r.playlist))proven.push(r);});
     }
-    if(!found) return json(res,200,{ok:false,error:"no-plain-hls",backups:backups.length});
+    if(!proven.length) return json(res,200,{ok:false,error:"no-plain-hls",backups:backups.length});
     const caps=await captions(type,tmdb,season,episode);
-    return json(res,200,{ok:true,playlist:found.playlist,captions:caps,backup:found.name});
+    const lanes=proven.map((r,i)=>({id:"lane-"+(i+1),label:"Server 9 · "+(i+1),
+      playlist:r.playlist,qualities:[],audios:[],captions:caps}));
+    return json(res,200,{ok:true,playlist:proven[0].playlist,captions:caps,backup:proven[0].name,lanes});
   }catch(e){return json(res,200,{ok:false,error:String(e&&e.message||e).slice(0,120)});}
 };

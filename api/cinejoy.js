@@ -259,12 +259,27 @@ async function handleResolve(req, res) {
         label: String(c.label || c.name || ""),
         type: /caption/i.test(String(c.type || "")) ? "captions" : "subtitles",
       }));
+    // Internal lanes: every stream entry the envelope carries
+    // (samples carry one; picker honestly shows one then).
+    const allStreams = (env && env.data && Array.isArray(env.data.stream)) ? env.data.stream : [stream];
+    const lanes = allStreams.filter((st) => st && /^https?:\/\//i.test(String(st.playlist || "")))
+      .map((st, i) => ({
+        id: "lane-" + (i + 1),
+        label: "Server · " + (i + 1),
+        playlist: viaProxy ? proxyUrl(String(st.playlist)) : String(st.playlist),
+        qualities: [], audios: [],
+        captions: (Array.isArray(st.captions) ? st.captions : []).filter((c) => c && /^https?:\/\//i.test(String(c.url || "")))
+          .map((c) => ({ url: viaProxy ? proxyUrl(String(c.url)) : String(c.url),
+            language: String(c.language || c.lang || ""), label: String(c.label || c.name || ""),
+            type: /caption/i.test(String(c.type || "")) ? "captions" : "subtitles" })),
+      }));
     return json(res, 200, {
       ok: true,
       server,
       type: String(stream.type || "hls"),
       playlist: viaProxy ? proxyUrl(String(stream.playlist)) : String(stream.playlist),
       captions,
+      lanes: lanes.length ? lanes : null,
       skip: skipOf(stream, env && env.data),
     });
   } catch (e) {

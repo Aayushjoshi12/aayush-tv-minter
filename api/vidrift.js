@@ -14,7 +14,11 @@
 // Orion Hindi lane on some. Playlists/segments have no CORS and
 // a foreign Origin is 404'd, so proxy bare with embed Referer.
 // GET /api/vidrift?tmdb=155[&season=1&episode=1]
-//   -> { ok, playlist:"/api/vidrift?proxy=...", captions:[...] }
+//   -> { ok, playlist, captions, lanes:[{id,label,playlist,
+//        qualities,audios,captions}] } — every proven internal
+//        lane (direct lanes + extra streams), generic labels
+//        only, best first, so the player can switch server
+//        inside Server 4 like the old embed UI could.
 // GET /api/vidrift?proxy=<encoded upstream url> -> proxied body
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const WRAP_REF = "https://aayush-tv-minter.aayushjoshi592.workers.dev/";
@@ -74,16 +78,48 @@ async function resolveVidrift(type,tmdb,season,episode){
       if(!r.ok) continue;
       const html=await r.text();
       if(!html.includes("embedMeta")) continue;
-      const lanes=[field(html,"bigbangUrl"),field(html,"bigbangFallback"),field(html,"bigbangLast")].filter(Boolean);
-      // Orion Hindi lane (relative /api/orion/.../master.m3u8) as last resort
-      const orion=(html.match(/"url":"(\/api\/orion\/[^"]+\/master\.m3u8)"/)||[])[1];
-      if(orion) lanes.push(`https://${host}${orion}`);
-      for(const lane of lanes){
-        const pr=await fetchT(lane,{headers:{"User-Agent":UA,Referer:embed}},8000).catch(()=>null);
-        if(!pr || !pr.ok) continue;
-        const text=await pr.text();
-        if(!text.startsWith("#EXTM3U")) continue;
-        const ans={playlist:proxyUrl(lane),captions:captionsFrom(html,`https://${host}`)};
+      // Every internal lane the embed itself can switch between:
+      // the direct lanes, extra streams (e.g. a Hindi dub lane),
+      // and any alternate-url fields. Generic labels only out.
+      const raw=[];
+      for(const f of ["bigbangUrl","bigbangFallback","bigbangLast","evionUrl","vexonUrl","selfhostUrl"]){
+        const u=field(html,f); if(u) raw.push({url:u.startsWith("/")?`https://${host}${u}`:u});
+      }
+      const orionRe=/"url":"(\/api\/orion\/[^"]+\/master\.m3u8)"[^}]*?"name":"([^"]*)"/g;
+      let om; while((om=orionRe.exec(html))){
+        const dub=(om[2].split("·")[1]||"").trim();
+        raw.push({url:`https://${host}${om[1]}`,audioHint:dub||""});
+      }
+      const seenUrl=new Set();
+      const cand=raw.filter((l)=>{ if(seenUrl.has(l.url)) return false; seenUrl.add(l.url); return true; });
+      const captions=captionsFrom(html,`https://${host}`);
+      // Prove every lane in parallel (playlist answers #EXTM3U),
+      // read its quality/audio metadata from the master itself.
+      const proven=(await Promise.all(cand.map(async(l,order)=>{
+        try{
+          const pr=await fetchT(l.url,{headers:{"User-Agent":UA,Referer:embed}},8000).catch(()=>null);
+          if(!pr || !pr.ok) return null;
+          const text=await pr.text();
+          if(!text.startsWith("#EXTM3U")) return null;
+          const qualities=[...new Set([...text.matchAll(/RESOLUTION=\d+x(\d+)/g)].map((m)=>+m[1]))].sort((a,b)=>b-a);
+          const audios=[...text.matchAll(/#EXT-X-MEDIA:TYPE=AUDIO[^\n]*/g)]
+            .map((m)=>(m[0].match(/NAME="([^"]+)"/)||[])[1]||"").filter(Boolean);
+          if(l.audioHint && !audios.some((a)=>a.toLowerCase().includes(l.audioHint.toLowerCase()))) audios.push(l.audioHint);
+          const subCount=[...text.matchAll(/#EXT-X-MEDIA:TYPE=SUBTITLES/g)].length;
+          return {order,url:l.url,qualities,audios,subCount};
+        }catch{ return null; }
+      }))).filter(Boolean);
+      if(proven.length){
+        // Best first: tallest quality, then more audio languages,
+        // then the embed's own lane order.
+        proven.sort((a,b)=>((b.qualities[0]||0)-(a.qualities[0]||0))||(b.audios.length-a.audios.length)||(a.order-b.order));
+        const lanes=proven.map((l,i)=>({
+          id:"lane-"+(i+1), label:"Server 4 · "+(i+1),
+          playlist:proxyUrl(l.url),
+          qualities:l.qualities, audios:l.audios,
+          captions, subtitleCount:l.subCount,
+        }));
+        const ans={playlist:lanes[0].playlist,captions,lanes};
         cache.set(key,{at:Date.now(),ans});
         return ans;
       }
