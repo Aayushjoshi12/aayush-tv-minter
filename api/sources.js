@@ -2767,8 +2767,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
     }
     // sv194: exact-auto (segment/event-ref/schedule) must not
     // carry a stale peer/channel demotion into the card label.
-    if (exactAutoProof(o, home, away) && !(x.v !== 'good' && ['footybite','tap4','cdnlivetv'].includes(o.kind))) { // sv202 dead-prone soft stays manual
-      o.exact = true; // sv204 direct exact auto priority (Girona manual exact vs Valladolid channel)
+    if (identityProof(o, home, away) && !(x.v !== 'good' && ['footybite','tap4','cdnlivetv'].includes(o.kind))) { // sv207 identity, not segment
+      o.exact = true; o.programmeProven = true; // sv204 direct exact auto priority
       delete o.channel; delete o.manualOnly; delete o.auto;
       if (o.segmentProven) delete o.unresolved;
     }
@@ -8685,6 +8685,31 @@ function exactAutoProof(src,home,away){
   if(src._programmeProof||src.programmeProven===true) return true;
   return eventRefProof(src,home,away);
 }
+// sv207 Bournemouth wrong Liverpool replay: segment proof proves
+// bytes play, NOT programme identity. Numeric tvapp/footybite/pit
+// ids are channel assignments that can air a replay/other match.
+// Identity proof = fixture-named/event-id ref or verified schedule.
+function identityProof(src,home,away){
+  if(!src||src._conflict) return false;
+  if(src._programmeProof||src.programmeProven===true) return true;
+  if(['tvapp','footybite','pit'].includes(src.kind)) return false;
+  return eventRefProof(src,home,away);
+}
+function applyIdentityGate(matches){
+  for(const m of matches||[]){
+    const ids=(m.sources||[]).filter((x)=>identityProof(x,m.home,m.away));
+    if(!ids.length) continue;
+    for(const x of m.sources||[]){
+      if(ids.includes(x)){x.exact=true;x.programmeProven=true;delete x.channel;delete x.manualOnly;delete x.auto;}
+      else if(x.segmentProven||x.proof===0||['tvapp','footybite','pit'].includes(x.kind)){
+        // exact delayed segment exists: generic direct is manual-only, never auto-wins replay
+        delete x.exact; x.channel=true; x.manualOnly=true; x.auto=false;
+      }
+    }
+    m.sources=diverseCap(sortProofRank(m.sources),6,2);
+  }
+  return matches;
+}
 function hasProgrammeProof(src,home,away,sport){
   if(!src) return false;
   if(src._programmeProof==='motorsport-schedule'&&
@@ -8790,7 +8815,7 @@ function applyConflictDemotion(matches){
       ...conflicted.map((src)=>({...src,proof:3,channel:true,manualOnly:true,auto:false,programmeProven:false,
         unresolved:true}))]),6,2);
   }
-  return (matches||[]).filter((m)=>m.sources&&m.sources.length);
+  return applyIdentityGate((matches||[]).filter((m)=>m.sources&&m.sources.length));
 }
 function isChannelFeed(src) {
   if (!src) return false;
