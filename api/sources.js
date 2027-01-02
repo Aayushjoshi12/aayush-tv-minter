@@ -7675,8 +7675,8 @@ function dedupeSources(list) {
           (typeof kept.proof !== "number" || s.proof < kept.proof))
         kept.proof = s.proof;
       if (s.native === true) kept.native = true;
-      if (typeof kept.proof === "number" && kept.proof <= 2 &&
-          !kept._conflict) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; }
+      if (!kept._conflict && ((typeof kept.proof === "number" && kept.proof <= 2) ||
+          kept._programme)) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; } // sv192 programme copy clears peer demotion
       continue;
     }
     const copy = { ...s };
@@ -8837,6 +8837,23 @@ function dedupeMatchList(input) {
   return out.filter((m) => m.sources.length).map((m) => decorateMatch(m));
 }
 let peerMergeMemo = { key: "", ts: 0, out: null };
+// sv192: peer copies of EVENT-ROW kinds (livetv gowm eid,
+// bintv/dami/fx1/huri fixture rows) carry programme proof by
+// assignment to the exact peer fixture (Abahani livetv manual
+// exact picture but auto manualOnly on the host missing the
+// local leg; Thunder/Sydney badge flicker between hosts).
+// A copy the peer already demoted (channel/manualOnly, e.g.
+// shared-channel conflict) stays manual-only. Channel-mapped
+// kinds (cdnlivetv etc.) stay unproven peer copies.
+const PEER_EVENT_ROW_KINDS = new Set(["livetv","bintv","dami","fx1","huri"]);
+function peerSource(x, pm) {
+  if (PEER_EVENT_ROW_KINDS.has(x.kind) && !x.channel && !x.manualOnly && x.auto !== false)
+    return { ...x, _programme: pm.home + " vs " + pm.away };
+  return (x.ck || x.channel || isChannelFeed(x))
+    ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
+        proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3) }
+    : x;
+}
 async function mergePeerList(local, peer) {
   if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
     return local;
@@ -8880,11 +8897,7 @@ async function mergePeerList(local, peer) {
       // fields stripped on the wire); tag channel-ish copies
       // _peerChannel so identity re-check caps them proof3/
       // manual. No fabricated programme proof.
-      const nm = { ...pm, sources: dedupeSources((pm.sources || []).map((x) =>
-        (x.ck || x.channel || isChannelFeed(x))
-          ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
-              proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3) }
-          : x)) };
+      const nm = { ...pm, sources: dedupeSources((pm.sources || []).map((x) => peerSource(x, pm))) };
       matches.push(nm); added++;
       if (!byPair.has(key)) byPair.set(key, []);
       byPair.get(key).push(nm);
@@ -8897,11 +8910,7 @@ async function mergePeerList(local, peer) {
     // identity fields from the peer copy into the local one.
     const before = hit.sources.length;
     hit.sources = dedupeSources([...hit.sources,
-      ...(pm.sources || []).map((s) =>
-        (s.ck || s.channel || isChannelFeed(s))
-          ? { ...s, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
-              proof: Math.max(typeof s.proof === "number" ? s.proof : 3, 3) }
-          : s)]);
+      ...(pm.sources || []).map((s) => peerSource(s, pm))]);
     if (hit.sources.length > before &&
         (hit.status === "live" || pm.status === "live")) touched.add(hit);
     fillScore(hit, pm,
@@ -9492,7 +9501,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS, annotateProof };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
