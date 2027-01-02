@@ -126,12 +126,13 @@ test("player validation + fallback never raw JSON", () => {
   assert.doesNotMatch(body.trimStart(), /^\{/);
 });
 
-test("revalidate age truth from dataAt", async () => {
+test("revalidate age truth sv187 build vs dataAt", async () => {
   const old = new Date(Date.now() - 120e3).toISOString();
   const out = await revalidateSnapshot(
     { matches: [], dataAt: old, fetchedAt: new Date().toISOString() },
     true, Date.now());
-  assert.equal(out.snapshotAt, old);
-  assert.ok(out.ageSec >= 118);
-  assert.equal(out.stale, true);
+  assert.equal(out.dataAt, old);
+  assert.ok(out.dataAgeSec >= 118);
+  assert.ok(out.ageSec < 10); // fresh build resets refresh age
+  assert.notEqual(out.snapshotAt, old);
 });

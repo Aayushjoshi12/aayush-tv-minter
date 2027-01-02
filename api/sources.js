@@ -8374,11 +8374,18 @@ async function revalidateSnapshot(data, listMode, builtAt) {
   // Age truth (§2): snapshotAt = oldest contributing data
   // time (data.dataAt), never cache-store/serve time.
   const dataAtMs = parseTimeMs(data && data.dataAt) || builtAt || now;
-  const ageSec = Math.max(0, Math.round((now - dataAtMs) / 1000));
+  // sv187: age/stale measure the LIST BUILD, not the oldest leg.
+  // Oldest-leg dataAt (a 2h stale-leg memo) made age grow past
+  // 108s forever even on a fresh 15s refresh. dataAt/dataAgeSec
+  // keep the oldest-leg truth beside it.
+  const builtMs = parseTimeMs(data && data.fetchedAt) || builtAt || now;
+  const ageSec = Math.max(0, Math.round((now - builtMs) / 1000));
   const stamp = {
-    snapshotAt: new Date(dataAtMs).toISOString(),
+    generatedAt: new Date(builtMs).toISOString(),
+    snapshotAt: new Date(builtMs).toISOString(),
     dataAt: new Date(dataAtMs).toISOString(),
-    fetchedAt: (data && data.fetchedAt) || new Date(dataAtMs).toISOString(),
+    dataAgeSec: Math.max(0, Math.round((now - dataAtMs) / 1000)),
+    fetchedAt: new Date(builtMs).toISOString(),
     servedAt: new Date(now).toISOString(),
     ageSec,
     stale: ageSec * 1000 >= CACHE_TTL_MS || !!(data && data.degraded),
@@ -8633,7 +8640,10 @@ function dedupeMatchList(input) {
       .sort((x,y)=>((y.status==="live")-(x.status==="live"))||
         Math.abs((x.startTs||0)-(g.startTs||0))-Math.abs((y.startTs||0)-(g.startTs||0)))[0];
     if(exact){exact.sources=dedupeSources([...exact.sources,...(g.sources||[])]);
-      if(g.status==="live")exact.status="live";out.splice(i,1);}}
+      if(g.status==="live")exact.status="live";}
+    // sv187: generic programme row with no exact fixture (D3 T20
+    // vs Live event) is not a match card — never list it.
+    out.splice(i,1);}
   // Women/men alias duplicate: Wanderers/United suffix variants
   // with (W)/Women league are one fixture.
   for(let i=out.length-1;i>=0;i--){const g=out[i];

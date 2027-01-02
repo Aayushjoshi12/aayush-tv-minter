@@ -15,6 +15,6 @@ test("generic BBL/D3 fold into exact, women alias dedupe",()=>{
  assert.ok(out.find(m=>m.home==="Sydney Thunder").sources.length>=2);
  assert.equal(out.filter(m=>/Western Sydney/.test(m.home)).length,1);
  assert.ok(out.find(m=>/Western Sydney/.test(m.home)).sources.length>=2);
- // D3 has no exact fixture: kept, not invented/dropped
- assert.equal(out.filter(m=>m.home==="D3 T20").length,1);
+ // sv187: D3 generic no exact fixture: dropped, not a card
+ assert.equal(out.filter(m=>m.home==="D3 T20").length,0);
 });
