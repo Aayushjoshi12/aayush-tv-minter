@@ -2,6 +2,7 @@
 // cap). Same /api/<name> paths + handlers as Vercel/Workers.
 // Run: PORT=8811 SELF_BASE=https://<host> node node-server/server.js
 const http = require("http");
+const zlib = require("zlib");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -26,13 +27,30 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   // Vercel-style helpers
   res.status = (c) => { res.statusCode = c; return res; };
-  res.json = (o) => { if (!res.getHeader("content-type")) res.setHeader("content-type", "application/json; charset=utf-8"); res.end(JSON.stringify(o)); return res; };
-  res.send = (d) => { if (d && typeof d === "object" && !Buffer.isBuffer(d)) return res.json(d); res.end(d == null ? undefined : d); return res; };
+  // Always Content-Length, gzip when accepted: chunked identity
+  // JSON was arriving truncated mid-string on some paths
+  // (download/channels checks), and without a length neither
+  // client nor proxy could tell. Gzip also shrinks big lists.
+  const sendBody = (buf) => {
+    if (!Buffer.isBuffer(buf)) buf = Buffer.from(String(buf));
+    const ae = String(req.headers["accept-encoding"] || "");
+    if (buf.length > 1024 && /\bgzip\b/.test(ae) && !res.getHeader("content-encoding")) {
+      buf = zlib.gzipSync(buf);
+      res.setHeader("content-encoding", "gzip");
+      res.setHeader("vary", "Accept-Encoding");
+    }
+    res.setHeader("content-length", buf.length);
+    res.end(req.method === "HEAD" ? undefined : buf);
+    return res;
+  };
+  res.json = (o) => { if (!res.getHeader("content-type")) res.setHeader("content-type", "application/json; charset=utf-8"); return sendBody(JSON.stringify(o)); };
+  res.send = (d) => { if (d && typeof d === "object" && !Buffer.isBuffer(d)) return res.json(d); if (d == null) { res.end(); return res; } return sendBody(d); };
   if (STATIC[url.pathname]) {
     const f = path.join(__dirname, "..", "public", url.pathname);
     res.setHeader("content-type", "application/json; charset=utf-8");
     res.setHeader("cache-control", STATIC[url.pathname]);
     res.setHeader("access-control-allow-origin", "*");
+    try { res.setHeader("content-length", fs.statSync(f).size); } catch {}
     return fs.createReadStream(f).on("error", () => { res.statusCode = 404; res.end("{}"); }).pipe(res);
   }
   if (url.pathname === "/" || url.pathname === "/health")

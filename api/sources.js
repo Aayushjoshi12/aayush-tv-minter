@@ -7626,7 +7626,7 @@ const RANK = {
   reed: 8.1,
   falcon: 8.15,
   tap4: 8.25, // event embed, same shell as ppv; SD/home-away/Reed/Alpha variants behind it
-  huri: 8.2, // event embed, framing allowed, links live-only
+  huri: 5.5, // sv195 event-row embed, links publish near kickoff; ahead of pit/preroll shells so Brighton top6 includes it
   offside: 8.3, // event-row embeds, ad-stripped inner at resolve; aura inner-probes tier2 (WebP segments, not native)
   fly: 9,
   dami: 9.5, // channel-mapped embed, playback unverified — below natives
@@ -7741,17 +7741,38 @@ function fixtureClaimId(home, away) {
 function diverseCap(list, cap, perKind) {
   const max = cap || 6, per = perKind || 2;
   const out = [], seen = new Set(), counts = {};
-  for (const x of list || []) {
-    if (out.length >= max) break;
-    const k = (x && x.s ? x.s.kind : x && x.kind) || "";
-    if ((counts[k] || 0) >= per) continue;
-    counts[k] = (counts[k] || 0) + 1;
-    seen.add(x); out.push(x);
+  const kindOf = (x) => (x && x.s ? x.s.kind : x && x.kind) || "";
+  // sv195 round-robin diversity: 1 per kind first, then 2nd per
+  // kind. Max-2-first let fx1 x2 + 4 kinds fill Brighton top6
+  // before huri (rank 11 channel demotion) was even reached.
+  for (let round = 1; round <= per && out.length < max; round++) {
+    for (const x of list || []) {
+      if (out.length >= max) break;
+      if (seen.has(x)) continue;
+      const k = kindOf(x);
+      if ((counts[k] || 0) >= round) continue;
+      counts[k] = (counts[k] || 0) + 1;
+      seen.add(x); out.push(x);
+    }
   }
   for (const x of list || []) {
     if (out.length >= max) break;
     if (seen.has(x)) continue;
     seen.add(x); out.push(x);
+  }
+  // sv195 huri reserve: event-row links publish only near
+  // kickoff and are the Nepal/NPL leg; a peer/manual copy sorted
+  // last (channel demotion) must still reach the card top6.
+  // Swap the last non-segment-proven slot; never displace proof0.
+  if (max >= 6 && !out.some((x) => kindOf(x) === "huri")) {
+    const huri = (list || []).find((x) => kindOf(x) === "huri" && !seen.has(x));
+    if (huri) {
+      for (let i = out.length - 1; i >= 0; i--) {
+        const o = out[i] && out[i].s ? out[i].s : out[i];
+        if (o && (o.segmentProven || o.proof === 0)) continue;
+        out[i] = huri; break;
+      }
+    }
   }
   return out;
 }
@@ -8092,6 +8113,7 @@ function dropChannelFeeds(sources) {
     // distinct event-row refs (up to 10/match), identity-gated
     // above; capping at 4 would silently remove servers.
     if (isChannelFeed(s) && s.kind !== "offside" && s.kind !== "falcon" &&
+        !(s.kind === "huri" && s._programme) && // sv195 event-row huri: no rank-11 demotion (auto still exact-proof gated)
         s._programmeProof !== "motorsport-schedule") {
       if (channelKept >= 4) continue;
       channelKept++;
@@ -8617,7 +8639,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     fetchedAt: new Date(builtMs).toISOString(),
     servedAt: new Date(now).toISOString(),
     ageSec,
-    stale: ageSec * 1000 >= CACHE_TTL_MS || !!(data && data.degraded),
+    stale: ageSec >= 30, // sv195 degraded (old leg) is not snapshot stale: age0+stale=true blocked site settled counts/reprobe loop
     degraded: !!(data && data.degraded),
   };
   if (listMode && data && Array.isArray(data.matches)) {
@@ -8930,11 +8952,14 @@ function peerSource(x, pm) {
 async function mergePeerList(local, peer) {
   if (!peer || !Array.isArray(peer.matches) || !peer.matches.length)
     return local;
-  const memoKey = (local.dataAt || local.fetchedAt || "") + "|" +
-    (peer.dataAt || peer.fetchedAt || "") +
+  const memoKey = (local.fetchedAt || local.dataAt || "") + "|" +
+    (peer.fetchedAt || peer.dataAt || "") +
     "|" + (local.matches || []).length + "|" + peer.matches.length;
+  // sv195: key on fetchedAt + 20s TTL. dataAt (oldest leg) is
+  // constant for minutes, so the 75s memo served the pre-huri
+  // merged snapshot long after links published.
   if (peerMergeMemo.out && peerMergeMemo.key === memoKey &&
-      Date.now() - peerMergeMemo.ts < 75000)
+      Date.now() - peerMergeMemo.ts < LIST_TTL_MS)
     return peerMergeMemo.out;
   const matches = (Array.isArray(local.matches) ? local.matches : [])
     .map((m) => ({ ...m, sources: [...(m.sources || [])] }));
@@ -9021,7 +9046,7 @@ async function mergePeerList(local, peer) {
     peerMerged: added,
     ...(Number.isFinite(mergedAt)
       ? { dataAt: new Date(mergedAt).toISOString() } : {}),
-    degraded: !!(local.degraded || peer.degraded) };
+    degraded: !!(local.degraded && peer.degraded) }; // sv195 union coverage: one degraded host does not taint merged list forever
   peerMergeMemo = { key: memoKey, ts: Date.now(), out: merged };
   return merged;
 }
@@ -9574,7 +9599,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion, diverseCap };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};

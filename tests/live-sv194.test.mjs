@@ -48,9 +48,9 @@ test("sv194 stale max49 + markers",async()=>{
  const pol=policyFor(new URL("https://x.test/api/sources?list=1"));
  assert.ok(pol.fresh+pol.swr<=35,JSON.stringify(pol));
  const idx=fs.readFileSync(new URL("../worker/src/index.js",import.meta.url),"utf8");
- assert.match(idx,/BUILD = "sv194"/);
+ assert.match(idx,/BUILD = "sv195"/);
  const site=process.env.HOME+"/workspace/live-sv194/site/";
- assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=58/);
- assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102l/);
- assert.match(fs.readFileSync(site+"streams.html","utf8"),/sv194 segment clears demotion/);
+ assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=59/);
+ assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102m/);
+ assert.match(fs.readFileSync(site+"streams.html","utf8"),/sv195 huri top6/);
 });

@@ -17,7 +17,7 @@ import lightserv from "../../api/lightserv.js";
 import vidrift from "../../api/vidrift.js";
 import { createEdgeCache, policyFor, staticPolicy, cdnCacheControl } from "./cache.js";
 
-const BUILD = "sv194"; // deploy verification: /health + x-atv-build
+const BUILD = "sv196"; // deploy verification: /health + x-atv-build
 const HANDLERS = {
   entertainment, latent, npltest, onexbet,
   "resolve-movie": resolveMovie, resolve, sources, stream,
@@ -107,7 +107,11 @@ async function runHandler(handler, request, url, ctx) {
     status(code) { statusCode = code; return res; },
     json(obj) {
       if (!outHeaders.has("content-type")) outHeaders.set("content-type", "application/json; charset=utf-8");
-      finish(new Response(JSON.stringify(obj), { status: statusCode, headers: outHeaders }));
+      const body = JSON.stringify(obj);
+      // Explicit length: truncated mid-string JSON must be
+      // detectable/retryable, never silently accepted.
+      outHeaders.set("content-length", String(new TextEncoder().encode(body).length));
+      finish(new Response(body, { status: statusCode, headers: outHeaders }));
       return res;
     },
     send(data) {
