@@ -8765,7 +8765,7 @@ function applyConflictDemotion(matches){
       conflictClash(claims,src.ck?"ck:"+src.ck:conflictKey(src),
         mineId,mine,src,m.home,m.away,m.sport));
     // sv204: exact direct exists => generic channel copies manual-only, never auto-win wrong programme
-    const exacts=(m.sources||[]).filter((src)=>exactAutoProof(src,m.home,m.away)&&!src.manualOnly);
+    const exacts=(m.sources||[]).filter((src)=>exactAutoProof(src,m.home,m.away)&&!src.manualOnly&&!(src.proof>=3&&['footybite','tap4','cdnlivetv'].includes(src.kind))); // sv204 dead-prone proof3 never exact-auto
     if(exacts.length){
       for(const src of m.sources||[]){
         if(exacts.includes(src)){src.exact=true;continue;}
