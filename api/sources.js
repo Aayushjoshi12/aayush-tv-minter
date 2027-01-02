@@ -132,8 +132,17 @@
 //             ppv = ad-stripped inner. Aura's HLS segments are
 //             WebP-wrapped TS only its segment-decoder unwraps,
 //             so a bare native mproxy URL plays black).
-//             "PC only" rows kept, rank-demoted (DASH+ClearKey
-//             blob decrypted by the league player in-browser).
+//             "PC only" rows kept, rank-demoted; at resolve
+//             their enc AES-GCM blob is decrypted server-side
+//             (exact picked index) to direct DASH+ClearKey,
+//             falling back to the ad-stripped league embed.
+//   falcon    ref = FalconStreams iframeStreams embed (kingdome
+//             / streamec / streamer / hls / embdlol / strmfree)
+//             or match-page ref. Kingdome resolves to direct
+//             HLS via the Azure ?kingplay=1 strip proxy when
+//             its segments prove PNG-prefixed TS (WebP/ALPH
+//             channels keep the ad-stripped embed); embdlol
+//             routes to the pit browser-mint, strmfree to sf.
 //   iframe    ref = full embed URL (DaddyLive — its player never got
 //             past the robot/Turnstile gates, so no direct link)
 //   hls       ref = direct .m3u8 URL (already resolved)
@@ -1227,7 +1236,11 @@ async function fetchKingPlaylist(ch) {
   const playTok = KING_PLAY_TOKEN_CH.has(lower);
   const attempt = async () => {
     let url = kingPlaylistUrl(ch);
-    const headers = { "User-Agent": UA, Referer: referer };
+    // Token endpoints origin-check (403 {"error":"origin"}
+    // without it, probed web520/web570): send the embed origin
+    // the browser would send.
+    const headers = { "User-Agent": UA, Referer: referer,
+      Origin: "https://kingdome.top" };
     if (secure || playTok) {
       const tokUrl = "https://dovomin.cyou/" +
         (secure ? "secure-token" : "play-token") +
