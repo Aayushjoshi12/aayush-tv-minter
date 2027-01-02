@@ -35,7 +35,7 @@ test("sv195 stale is snapshot age only, degraded separate",async()=>{
 });
 test("sv195 markers",()=>{
  const idx=fs.readFileSync(new URL("../worker/src/index.js",import.meta.url),"utf8");
- assert.match(idx,/BUILD = "sv203"/);
+ assert.match(idx,/BUILD = "sv204"/);
  const site=process.env.HOME+"/workspace/live-sv194/site/";
  assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=61/);
  assert.match(fs.readFileSync(site+"streams.html","utf8"),/sv195 huri top6/);

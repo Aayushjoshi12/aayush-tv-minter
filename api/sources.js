@@ -2760,6 +2760,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
     // sv194: exact-auto (segment/event-ref/schedule) must not
     // carry a stale peer/channel demotion into the card label.
     if (exactAutoProof(o, home, away) && !(x.v !== 'good' && ['footybite','tap4','cdnlivetv'].includes(o.kind))) { // sv202 dead-prone soft stays manual
+      o.exact = true; // sv204 direct exact auto priority (Girona manual exact vs Valladolid channel)
       delete o.channel; delete o.manualOnly; delete o.auto;
       if (o.segmentProven) delete o.unresolved;
     }
@@ -8507,8 +8508,11 @@ async function finalizeSources(candidates, home, away, sport, status, listMode) 
 function sortProofRank(list) {
   // Served order mirror for merges that bypass dropDeadEmbedUrls:
   // proof tier, native/direct first, kind rank, stable input order.
+  const exactDirect = (x) => (x.exact || x.segmentProven || x.programmeProven) && !x.channel && !x.manualOnly ? 0 : 1;
   return (list || []).map((x, i) => ({ x, i })).sort((a, b) =>
-    (((a.x.channel ? 1 : 0) - (b.x.channel ? 1 : 0)) ||
+    ((exactDirect(a.x) - exactDirect(b.x)) ||
+     ((a.x.channel || a.x.manualOnly ? 1 : 0) - (b.x.channel || b.x.manualOnly ? 1 : 0)) ||
+     ((a.x.prerollRisk && !a.x.exact ? 1 : 0) - (b.x.prerollRisk && !b.x.exact ? 1 : 0)) ||
      ((typeof a.x.proof === "number" ? a.x.proof : 9) -
       (typeof b.x.proof === "number" ? b.x.proof : 9)) ||
      ((a.x.unresolved ? 1 : 0) - (b.x.unresolved ? 1 : 0)) ||
@@ -8760,6 +8764,17 @@ function applyConflictDemotion(matches){
     const conflicted=(m.sources||[]).filter((src)=>
       conflictClash(claims,src.ck?"ck:"+src.ck:conflictKey(src),
         mineId,mine,src,m.home,m.away,m.sport));
+    // sv204: exact direct exists => generic channel copies manual-only, never auto-win wrong programme
+    const exacts=(m.sources||[]).filter((src)=>exactAutoProof(src,m.home,m.away)&&!src.manualOnly);
+    if(exacts.length){
+      for(const src of m.sources||[]){
+        if(exacts.includes(src)){src.exact=true;continue;}
+        if(src.channel||src.manualOnly||src.auto===false||isChannelFeed(src)){
+          src.channel=true;src.manualOnly=true;src.auto=false;delete src.exact;
+        }
+      }
+      m.sources=diverseCap(sortProofRank(m.sources),6,2);
+    }
     if(!conflicted.length) continue;
     const clean=(m.sources||[]).filter((src)=>!conflicted.includes(src));
     if(clean.some((src)=>!src.channel||exactAutoProof(src,m.home,m.away))) m.sources=clean; // sv194
@@ -9580,6 +9595,17 @@ function dedupeMatchList(input) {
       namesMatch(hit.home, m.away) && namesMatch(hit.away, m.home) &&
       !(namesMatch(hit.home, m.home) && namesMatch(hit.away, m.away)));
   }
+  // sv204 finished/live duplicate upcoming: same fixture already
+  // live or finished within 18h must not also list as upcoming
+  // (tomorrow-start duplicate of today's finished match).
+  for(let i=out.length-1;i>=0;i--){const g=out[i];
+    if(g.status!=="upcoming")continue;
+    const dup=out.find((x,j)=>j!==i&&x.status!=="upcoming"&&
+      !sportsConflict(x.sport,x.league,g.sport,g.league)&&
+      ((namesMatch(x.home,g.home)&&namesMatch(x.away,g.away))||
+       (namesMatch(x.home,g.away)&&namesMatch(x.away,g.home)))&&
+      (!x.startTs||!g.startTs||Math.abs(x.startTs-g.startTs)<18*3600));
+    if(dup)out.splice(i,1);}
   // Generic channel cards (BBL vs BBL, D3 T20 vs D3 T20, "Live
   // event") are programme rows, not fixtures: fold their servers
   // into the exact fixture in same sport+competition near start.
@@ -10310,7 +10336,7 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   cdnlivetvStateFrom,
   stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion, diverseCap,
   daddySportForTitle, parseDaddyTitle, parseDaddySchedule, ppvEntries, listedLivePlayable, isDaddy,
-  parseAuraSportsSchedule, auraSportForLeague, collectAuraSports };
+  parseAuraSportsSchedule, auraSportForLeague, collectAuraSports, sortProofRank };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
