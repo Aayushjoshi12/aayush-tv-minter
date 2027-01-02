@@ -66,6 +66,7 @@ function pol(fresh, swr, extra = {}) {
     emptyAll: extra.emptyAll || null,   // reject if ALL patterns match
     require: extra.require || null,     // reject unless pattern matches
     degradeShorten: !!extra.degradeShorten,
+    restamp: !!extra.restamp,
   };
 }
 const RX = {
@@ -96,20 +97,18 @@ export function policyFor(url) {
   switch (url.pathname) {
     case "/api/sources": {
       if (has("list")) {
-        // Live list: 45s fresh + 300s SWR + 300s SIE (30 Dec: the
-        // old 45+45+30=120s physical life meant any colo not polled
-        // for 2min was cold and rebuilt inline 6-19s; caches.default
-        // is per-colo, anycast scatters polls across colos). Stale
-        // is served instantly while ONE background refresh runs, so
-        // a longer SWR costs no liveness while refresh succeeds;
-        // it only bounds how long a copy survives a refresh outage.
-        // Peer nofallback builds are a separate entry, same window.
-        return pol(45, 300, { sie: 300, emptyAll: [RX.matchesEmpty], degradeShorten: true });
+        // Live list: 15s fresh + 60s SWR + 120s SIE (2 Jan 2027
+        // audit: 45+300 served a minutes-old body claiming
+        // ageSec:0/stale:false). Restamp ageSec/stale/servedAt
+        // at edge serve so the body never lies about its age;
+        // stale still serves instantly while ONE background
+        // refresh runs. Peer nofallback = separate entry.
+        return pol(15, 60, { sie: 120, emptyAll: [RX.matchesEmpty], degradeShorten: true, restamp: true });
       }
       if (has("bintv")) return pol(60, 90, { emptyAll: [RX.matchesEmpty] });
       if (p.get("home") && p.get("away")) {
         // Single match stays fresh: 12s + short SWR, empty never stored.
-        return pol(12, 18, { sie: 30, emptyAll: [RX.sourcesEmpty], degradeShorten: true });
+        return pol(12, 18, { sie: 30, emptyAll: [RX.sourcesEmpty], degradeShorten: true, restamp: true });
       }
       return null;
     }
@@ -316,6 +315,25 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
     return work;
   }
 
+  // Truthful age at edge serve: cached body carries ageSec/
+  // stale/servedAt computed at build; rewrite them from the
+  // stored-at age so a stale copy never claims ageSec:0.
+  async function restamped(resp, policy, mark, age) {
+    const headers = browserHeaders(resp, policy, mark, age);
+    if (!policy.restamp) return new Response(resp.body, { status: resp.status, headers });
+    let text = "";
+    try { text = await resp.text(); } catch { return new Response(null, { status: resp.status, headers }); }
+    const ageSec = Math.max(0, Math.round(age));
+    text = text
+      .replace(/"ageSec"\s*:\s*\d+/, '"ageSec":' + ageSec)
+      .replace(/"stale"\s*:\s*(true|false)/,
+        '"stale":' + (age >= policy.fresh ? "true" : "false"))
+      .replace(/"servedAt"\s*:\s*"[^"]*"/,
+        '"servedAt":"' + new Date(now()).toISOString() + '"');
+    headers.delete("content-length");
+    headers.delete("etag");
+    return new Response(text, { status: resp.status, headers });
+  }
   function materialisedResponse(mat, policy, mark) {
     const h = new Headers(mat.headers);
     // Only stored responses get the policy cache headers; an
@@ -358,12 +376,10 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
         if (age >= fresh) refreshInBackground(key, policy, produce, ctx);
         return new Response(null, { status: 304, headers: browserHeaders(hit, policy, "hit", age) });
       }
-      if (age < fresh) {
-        return new Response(hit.body, { status: hit.status, headers: browserHeaders(hit, policy, "hit", age) });
-      }
+      if (age < fresh) return restamped(hit, policy, "hit", age);
       if (age < fresh + policy.swr) {
         refreshInBackground(key, policy, produce, ctx);
-        return new Response(hit.body, { status: hit.status, headers: browserHeaders(hit, policy, "stale", age) });
+        return restamped(hit, policy, "stale", age);
       }
       // Stale-if-error window: refresh inline once; on failure
       // (or recent failure backoff) serve the stale copy.
@@ -379,10 +395,7 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
         }
       }
       const staleHit = await cache.match(key).catch(() => null);
-      if (staleHit) {
-        return new Response(staleHit.body,
-          { status: staleHit.status, headers: browserHeaders(staleHit, policy, "stale-error", age) });
-      }
+      if (staleHit) return restamped(staleHit, policy, "stale-error", age);
       // Entry expired between match and re-match: fall through.
     }
 

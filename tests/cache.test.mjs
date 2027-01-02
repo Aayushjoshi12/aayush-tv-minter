@@ -5,7 +5,7 @@ import { policyFor, staticPolicy, normalizeCacheKey, createEdgeCache } from "../
 const U = (s) => new URL(s, "https://worker.example");
 
 test("allowlist: safe routes cached, signed/player/proxy never", () => {
-  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 45);
+  assert.equal(policyFor(U("/api/sources?list=1")).fresh, 15);
   assert.equal(policyFor(U("/api/sources?home=A&away=B")).fresh, 12);
   assert.equal(policyFor(U("/api/onexbet?mode=scoreboard")).fresh, 5);
   assert.ok(policyFor(U("/api/entertainment?latest=1")));
@@ -94,7 +94,7 @@ test("miss stores, hit serves without produce, dedupe shares one run", async () 
   const c = await edge.serve({ request: req(), url, ctx: null, produce });
   assert.equal(runs, 1);
   assert.equal(c.headers.get("x-atv-cache"), "hit");
-  assert.match(c.headers.get("cache-control"), /s-maxage=45/);
+  assert.match(c.headers.get("cache-control"), /s-maxage=15/);
 });
 
 test("stale hit serves immediately and refreshes once in background", async () => {
@@ -108,7 +108,7 @@ test("stale hit serves immediately and refreshes once in background", async () =
   const ctx = { waitUntil: (p) => waits.push(p) };
   await edge.serve({ request: new Request(url), url, ctx, produce });
   await Promise.all(waits.splice(0));
-  now += 50_000; // past 45s fresh, inside 45s SWR
+  now += 20_000; // past 15s fresh, inside 60s SWR
   const stale = await edge.serve({ request: new Request(url), url, ctx, produce });
   assert.equal(stale.headers.get("x-atv-cache"), "stale");
   assert.equal((await stale.json()).matches[0].home, "A1");
@@ -179,9 +179,9 @@ test("degraded snapshot stored with shortened fresh window", async () => {
 // --- 30 Dec: per-colo cold-miss fix ---
 import { cdnCacheControl, storeDecision } from "../worker/src/cache.js";
 
-test("list window: 45 fresh + 300 SWR + 300 SIE (physical 645s, was 120s)", () => {
+test("list window: 15 fresh + 60 SWR + 120 SIE (2 Jan audit, was 45/300/300)", () => {
   const p = policyFor(U("/api/sources?list=1&limit=600"));
-  assert.deepEqual([p.fresh, p.swr, p.sie], [45, 300, 300]);
+  assert.deepEqual([p.fresh, p.swr, p.sie], [15, 60, 120]);
 });
 
 test("list key: unknown params dropped, limit clamped to paginate cap", () => {
@@ -197,7 +197,7 @@ test("workers-cache gate: public only for stored allowlist hit/miss", () => {
   const r = (mark, status = 200) => new Response("{}", { status,
     headers: mark ? { "x-atv-cache": mark } : {} });
   assert.match(cdnCacheControl(U("/api/sources?list=1&limit=600"), r("miss")),
-               /^public, max-age=45, stale-while-revalidate=300, stale-if-error=300$/);
+               /^public, max-age=15, stale-while-revalidate=60, stale-if-error=120$/);
   assert.match(cdnCacheControl(U("/api/sources?list=1"), r("hit")), /^public,/);
   for (const [url, resp] of [
     ["/api/sources?list=1", r("bypass-store")],   // empty/degraded/error
@@ -218,7 +218,7 @@ test("ISO snapshotAt older than 30s shortens fresh (guard was dead)", () => {
   const body = (iso) => new TextEncoder().encode(JSON.stringify(
     { matches: [{ home: "A" }], snapshotAt: iso, stale: false }));
   const resp = new Response("{}", { headers: { "content-type": "application/json" } });
-  assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 45);
+  assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 15);
   assert.equal(storeDecision(resp, p,
     body(new Date(Date.now() - 120000).toISOString())).fresh, 5);
 });

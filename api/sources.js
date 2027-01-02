@@ -339,6 +339,9 @@ function isAdShellEmbed(url) {
     // iframe aclib shell (30 Dec audit): keep server, ad-strip.
     if (/(^|\.)sportsonliinne\.click$/.test(h)) return true;
     if (/(^|\.)falconstreams\.st$/.test(h)) return true;
+    // sf/tap4 raw embeds carry aclib/popunder (2 Jan audit):
+    // keep the server, always ad-strip proxy, never raw.
+    if (/(^|\.)(strmfree\.st|tap4sport\.st)$/.test(h)) return true;
     return h === "reedstreams.pk" && /^\/embed\//.test(u.pathname);
   } catch { return false; }
 }
@@ -2030,6 +2033,84 @@ function probeMemoSet(key, result) {
     verdict,
   });
 }
+// fx1 segment proof (2 Jan audit): collector playing-flag alone
+// listed 502 mints as proof2. Probe only the FIRST fx1 per live
+// match (mint bot-flag risk), memo 90s, one mint retry on fail.
+const fx1ProbeMemo = new Map(); // ref -> {ts, good}
+async function probeFx1Segment(ref) {
+  const hit = fx1ProbeMemo.get(ref);
+  if (hit && Date.now() - hit.ts < 90000) return hit.good;
+  let good = false;
+  try {
+    const parts = fx1EmbedParts(ref);
+    if (parts) {
+      let minted = await mintFx1Manifest(parts.host, parts.fx, parts.ch);
+      if (!minted) { // one retry: clear negative memo first
+        fx1MintFail.delete(parts.host + "|" + parts.fx + "|" + parts.ch);
+        minted = await mintFx1Manifest(parts.host, parts.fx, parts.ch);
+      }
+      if (minted && minted.url) {
+        const referer = "https://" + (minted.host || parts.host) +
+          (parts.fx ? "/embed/match/" + parts.fx + "?ch=" + parts.ch
+                    : "/embed/channel/" + parts.ch);
+        const headers = { "User-Agent": UA, Referer: referer };
+        let r = await fetchGuarded(minted.url, { headers }, 4000, 262144);
+        let body = r.ok ? await r.text() : "";
+        if (body && /#EXT-X-STREAM-INF/.test(body)) {
+          const variant = body.split(/\r?\n/).find((l) => l && !l.startsWith("#"));
+          if (variant) {
+            const vu = new URL(variant.trim(), minted.url).href;
+            r = await fetchGuarded(vu, { headers }, 4000, 262144);
+            body = r.ok ? await r.text() : "";
+            if (body.startsWith("#EXTM3U")) {
+              const segs = body.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
+              if (segs.length) {
+                const segUrl = new URL(segs[segs.length - 1].trim(), vu).href;
+                const sr = await fetchGuarded(segUrl,
+                  { headers: { ...headers, Range: "bytes=0-16383" } }, 4000, 65536);
+                if (sr.ok || sr.status === 206) {
+                  const buf = Buffer.from(await sr.arrayBuffer());
+                  good = buf.length >= 188 &&
+                    (buf[0] === 0x47 || /ftyp|moov|styp/.test(buf.toString("latin1", 0, 64)));
+                }
+              }
+            }
+          }
+        } else if (body.startsWith("#EXTM3U")) {
+          const segs = body.split(/\r?\n/).filter((l) => l && !l.startsWith("#"));
+          if (segs.length) {
+            const segUrl = new URL(segs[segs.length - 1].trim(), minted.url).href;
+            const sr = await fetchGuarded(segUrl,
+              { headers: { ...headers, Range: "bytes=0-16383" } }, 4000, 65536);
+            if (sr.ok || sr.status === 206) {
+              const buf = Buffer.from(await sr.arrayBuffer());
+              good = buf.length >= 188 &&
+                (buf[0] === 0x47 || /ftyp|moov|styp/.test(buf.toString("latin1", 0, 64)));
+            }
+          }
+        }
+      }
+    }
+  } catch (e) { good = false; }
+  if (fx1ProbeMemo.size >= 300) fx1ProbeMemo.clear();
+  fx1ProbeMemo.set(ref, { ts: Date.now(), good });
+  return good;
+}
+// tvapp/footybite resolve honesty: manifest-probe before handing
+// out HLS; dead (404/502 class) = honest fail + 60s negative memo.
+const nativeResolveMemo = new Map(); // kind|ref -> {ts, ok}
+async function nativeManifestOk(kind, ref) {
+  const key = kind + "|" + ref;
+  const hit = nativeResolveMemo.get(key);
+  if (hit && Date.now() - hit.ts < 60000) return hit.ok;
+  const api = kind === "tvapp" ? TVAPP_API : FB_API;
+  const r = await probeManifestPlayable(
+    api + "/stream?id=" + encodeURIComponent(ref), null).catch(() => ({ v: "soft" }));
+  const ok = r.v !== "dead"; // soft = unknown egress, keep server
+  if (nativeResolveMemo.size >= 300) nativeResolveMemo.clear();
+  nativeResolveMemo.set(key, { ts: Date.now(), ok });
+  return ok;
+}
 async function dropDeadEmbedUrls(sources, home, away, sport) {
   // Verified ONLY: identity-proven AND playable-proven. No soft
   // fallback (list card count must equal player buttons).
@@ -2037,6 +2118,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // checked, huri/dami event-row embeds unprobeable server-side)
   // count verified once identity passes; every other kind is
   // resolved/probed exactly as the player would play it.
+  const firstFx1 = sources.findIndex((x) => x && x.kind === "fx1" && x._playing);
   const scored = await mapLimit(sources, 12, async (s, i) => {
     const memoKey = s.kind + "|" + s.ref + "|" + (s.iframe || "") +
       "|" + norm(home) + "|" + norm(away);
@@ -2051,22 +2133,27 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     if(s.kind==='tvapp'||s.kind==='footybite'){
       const api=s.kind==='tvapp'?TVAPP_API:FB_API;
       const r=await probeManifestPlayable(api+'/stream?id='+encodeURIComponent(s.ref),null);
-      return {s,i,...r,native:true,tier:r.v==='good'?0:1};
+      return {s,i,...r,native:true,tier:r.v==='good'?0:3};
     }
     if(s.kind==='fx1'){
-      // Collector-verified only: minting /api/play per channel
-      // per rebuild bot-flags the egress (reason "bot" after
-      // ~10 rapid mints, 28 Dec 2026) and burns CPU. Playing
-      // flag = shell-good tier; non-playing = soft fallback.
-      // Native now: resolve -> Azure ?fxplay=1 HLS (PP unwrap
-      // above), still collector-verified only at list time.
-      return s._playing
-        ? {s,i,v:'good',ms:0,native:true,tier:2}
-        : {s,i,v:'soft',ms:0,native:true,tier:3};
+      // Playing flag alone is NOT proof (2 Jan: Geelong fx1
+      // 502 listed proof2). First fx1 per live match gets a
+      // real mint+manifest+last-segment probe (90s memo, one
+      // mint retry); segment-proven = tier0 good, everything
+      // else soft tier3 behind proven servers. Minting every
+      // channel bot-flags egress, so siblings stay unprobed.
+      if (i === firstFx1 && s._playing) {
+        const t0 = Date.now();
+        const good = await probeFx1Segment(String(s.ref)).catch(() => false);
+        return good
+          ? {s,i,v:'good',ms:Date.now()-t0,native:true,tier:0}
+          : {s,i,v:'soft',ms:Date.now()-t0,native:true,tier:3};
+      }
+      return {s,i,v:'soft',ms:0,native:true,tier:3};
     }
     if(s.kind==='fx2'){
       const r=await probeEmbedPlayable(String(s.ref),home,away);
-      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+      return {s,i,...r,native:false,tier:3}; // fx2 shell: preroll/ads risk, never proof2
     }
     if(s.kind==='huri'||s.kind==='dami'){
       let inner=null; try{inner=new URL(String(s.ref)).searchParams.get('url');}catch(e){}
@@ -2075,9 +2162,9 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         if(r.v==='good') return {s,i,...r,native:false,tier:0};
       }
       const r=await probeEmbedPlayable(String(s.ref),home,away);
-      // Shell-good only: player page loads, stream/mint/segment
-      // unproven (27 Dec Santa Clara dami Server 1 black).
-      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+      // Shell only + preroll risk (2 Jan Illawarra 22s preroll
+      // won auto): tier3, never counts proven, rescue target.
+      return {s,i,...r,native:false,tier:3};
     }
     if(s.kind==='offside'){
       const t=offsideType(String(s.ref||''));
@@ -2109,7 +2196,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
               return {s,i,v:'dead',ms:Date.now()-t0,native:false,tier:3};
           }
           if(r.ok&&/hls\.auraplay\.cfd\/live\//.test(body)&&/segment-decoder/.test(body))
-            return {s,i,v:'good',ms:Date.now()-t0,native:false,tier:2};
+            return {s,i,v:'good',ms:Date.now()-t0,native:false,tier:3}; // offside shell prerollRisk
         }catch(e){}
         return {s,i,v:'soft',ms:Date.now()-t0,native:false,tier:3};
       }
@@ -2127,10 +2214,10 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
           const inner=(body.match(/<iframe[^>]+src=["']([^"']+)["']/i)||[])[1]||'';
           const ih=new URL(inner).hostname.toLowerCase();
           if(ih==='hls.st'||/^[a-z0-9-]+\.ddns\.net$/.test(ih))
-            return {s,i,v:'good',ms:r.ms,native:false,tier:2};
+            return {s,i,v:'good',ms:r.ms,native:false,tier:3}; // offside shell prerollRisk
         }catch(e){}
       }
-      return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+      return {s,i,...r,native:false,tier:3};
     }
     if(s.kind==='tap4'){
       // Resolve mints HLS/embed from the event API; a 403/null
@@ -2143,11 +2230,11 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       const u=resolved&&String(resolved.url||'');
       if(u&&/\.m3u8(\?|$)/i.test(u)){
         const r=await probeManifestPlayable(u,null);
-        return {s,i,...r,native:true,tier:r.v==='good'?0:1};
+        return {s,i,...r,native:true,tier:r.v==='good'?0:3};
       }
       if(u&&/^https?:\/\//i.test(u)){
         const r=await probeEmbedPlayable(u,home,away);
-        return {s,i,...r,native:false,tier:r.v==='good'?2:3};
+        return {s,i,...r,native:false,tier:3};
       }
       return {s,i,v:'soft',ms:Date.now()-t0,native:false,tier:3};
     }
@@ -2172,8 +2259,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     let tier = 2;
     let embedShell = false;
     let resolvedManifest = false;
-    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:1; }
-    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed','falcon'].includes(s.kind)) { embedShell = true; r = await probeEmbedPlayable(ref, home, away); tier = r.v==='good'?2:3; }
+    if (/^https?:\/\//i.test(ref) && /\.(m3u8|mpd)(\?|$)/i.test(ref)) { r = await probeManifestPlayable(ref, extras); tier = r.v==='good'?0:3; }
+    else if (/^https?:\/\//i.test(ref) && ['iframe','ppv','reed','falcon'].includes(s.kind)) { embedShell = true; r = await probeEmbedPlayable(ref, home, away); tier = (r.v==='good' && !PREROLL_KINDS.has(s.kind))?2:3; }
     else {
       // Resolve-then-probe (sf/pit/s4u/taifood/cdnlivetv/zico/
       // livetv/bintv-nonmanifest): same route as click-time.
@@ -2184,8 +2271,8 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
       // the token): probing resolved.url only read every pit
       // server dead on Azure. Probe the iframe shell (tier2).
       const u=resolved&&String(resolved.url||resolved.iframe||'');
-      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { resolvedManifest = true; r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:1; }
-      else if(u&&/^https?:\/\//i.test(u)) { embedShell = true; r=await probeEmbedPlayable(u,home,away); tier=r.v==='good'?2:3; }
+      if(u&&/\.(m3u8|mpd)(\?|$)/i.test(u)) { resolvedManifest = true; r=await probeManifestPlayable(u,extras); tier=r.v==='good'?0:3; }
+      else if(u&&/^https?:\/\//i.test(u)) { embedShell = true; r=await probeEmbedPlayable(u,home,away); tier=(r.v==='good' && !PREROLL_KINDS.has(s.kind))?2:3; }
       // cdnlivetv playlist 453/provider-cap is a proven dead
       // live verdict, not soft programme proof (30 Dec audit).
       else if(s.kind==='cdnlivetv'&&
@@ -2203,7 +2290,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
         titleHasTeam(norm(s._programme),away))
         r={v:'soft',ms:9999};
     }
-    if(tier===2 && !embedShell) tier=1; // unresolved direct-class soft before embed shell; shell-good stays proof2
+    if(tier===2 && !embedShell) tier=3; // unprobed/unresolved is never proof1/2 (2 Jan audit)
     const native = resolvedManifest || /\.(m3u8|mpd)(\?|$)/i.test(ref) || ["hls", "dash", "tvapp", "footybite"].includes(s.kind);
     return { s, i, ...r, native, tier };
     };
@@ -2212,7 +2299,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     // over-cap servers stay soft (kept behind verified, identity
     // gated, race decides) instead of burning quota pre-cache.put.
     if (!spendProbe())
-      return {s,i,v:'soft',ms:0,native:nativeGuess,tier:nativeGuess?1:3};
+      return {s,i,v:'soft',ms:0,native:nativeGuess,tier:3}; // cap exhausted: never proof1
     // Deadline starts AFTER a probe slot is acquired (queued
     // probes previously timed out soft at 7.5s before running).
     // Late verdict still memoises for the next build/serve.
@@ -2220,7 +2307,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     const raced = await withProbeSlot(() => withOptionalSub(() => {
       lateProbe = runProbe();
       return Promise.race([lateProbe,
-        new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:7500,native:nativeGuess,tier:nativeGuess?1:3}),7500))]);
+        new Promise((res)=>setTimeout(()=>res({s,i,v:'soft',ms:7500,native:nativeGuess,tier:3}),7500))]); // timeout: never proof1
     }));
     if (raced.ms !== 7500 || raced.v !== "soft") probeMemoSet(memoKey, raced);
     else if (lateProbe) lateProbe.then((r) => probeMemoSet(memoKey, r)).catch(() => {});
@@ -2230,9 +2317,10 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
   // proven > embed-shell proven > soft; then native, kind
   // rank, slow-good demoted, probe ms. Static rank alone put
   // shell-black embeds ahead of proven direct servers.
-  const byRank=(a,b)=>((a.tier??2)-(b.tier??2))||(b.native-a.native)||
+  const byRank=(a,b)=>((a.tier??3)-(b.tier??3))||(b.native-a.native)||
     (rankKey(a.s)-rankKey(b.s))||(((a.ms>2500)?1:0)-((b.ms>2500)?1:0))||
-    (a.ms-b.ms)||(a.i-b.i);
+    (a.ms-b.ms)||String(a.s.kind).localeCompare(String(b.s.kind))||
+    String(a.s.ref).localeCompare(String(b.s.ref))||(a.i-b.i);
   const good=scored.filter((x)=>x.v==='good').sort(byRank);
   // Soft = identity-proven but playback unproven server-side
   // (probe timeout / shell loads, stream may still black in
@@ -2262,11 +2350,11 @@ async function dropDeadEmbedUrls(sources, home, away, sport) {
     // of a proven player just because its kind ranks higher
     // (27 Dec homepage Server 1). Soft fallbacks still race in
     // parallel behind the verified servers.
-    return out.sort(byRank).map((x)=>({...x.s,proof:x.tier??2,native:!!x.native}));
+    return out.sort(byRank).map((x)=>annotateProof(x.s,x.tier??3,x.native));
   }
   // Nothing verified (probe timeouts/upstream blip): keep best
   // identity-proven soft servers instead of an empty/black card.
-  return diverseCap(soft,6,2).map((x)=>({...x.s,proof:x.tier??3,native:!!x.native}));
+  return diverseCap(soft,6,2).map((x)=>annotateProof(x.s,x.tier??3,x.native));
 }
 async function probeEmbedHosts(listMode) {
   // Worker list: 31 host probes alone nearly eat the quota and
@@ -2666,6 +2754,174 @@ function fillLogos(dst, src, reversed) {
   if (!dst.homeLogo) delete dst.homeLogo;
   if (!dst.awayLogo) delete dst.awayLogo;
   return dst;
+}
+
+// --- Live honesty/taxonomy helpers (2 Jan 2027 audit) ---
+// Embed shells can carry a preroll/ad before the match picture:
+// shell-good is never segment proof and must never win/lock auto
+// ahead of a segment-proven server. Generic labels unchanged.
+const PREROLL_KINDS = new Set(["dami","huri","falcon","tap4","sf","fx2","offside"]);
+function annotateProof(src, tier, native) {
+  const proof = typeof tier === "number" ? tier : 3;
+  const out = { ...src, proof, native: !!native };
+  if (proof === 0) out.segmentProven = true;
+  if (PREROLL_KINDS.has(out.kind) && proof >= 2) out.prerollRisk = true;
+  return out;
+}
+function numOrNull(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+// Score/clock only when upstream carries it; absent = omit,
+// never fake 0-0. scoreAt lets the site tick from minute.
+function scoreFrom(o, reversed) {
+  if (!o || typeof o !== "object") return null;
+  let h = numOrNull(o.home_score ?? o.homeScore ?? o.score_home ?? o.home_goals);
+  let a = numOrNull(o.away_score ?? o.awayScore ?? o.score_away ?? o.away_goals);
+  if ((h == null || a == null) && typeof o.score === "string") {
+    const m = o.score.match(/(\d+)\s*[-:]\s*(\d+)/);
+    if (m) { h = +m[1]; a = +m[2]; }
+  }
+  if (h == null || a == null || h < 0 || a < 0 || h > 999 || a > 999) return null;
+  if (reversed) { const t = h; h = a; a = t; }
+  const out = { scoreHome: h, scoreAway: a, scoreAt: Math.floor(Date.now() / 1000) };
+  let minute = numOrNull(o.minute ?? o.match_minute ?? o.elapsed);
+  if (minute == null && typeof o.minute === "string") {
+    const mm = o.minute.match(/(\d+)\s*(?:\+\s*(\d+))?/);
+    if (mm) minute = +mm[1] + (+(mm[2] || 0));
+  }
+  if (minute != null && minute >= 0 && minute <= 300) out.minute = Math.floor(minute);
+  const period = String(o.period || o.match_period ||
+    (/^(1H|2H|HT|FT|P1|P2|P3|Q1|Q2|Q3|Q4|BT|LIVE)$/i.test(String(o.status || ""))
+      ? o.status : "")).trim().slice(0, 40);
+  if (period) out.period = period;
+  return out;
+}
+function fillScore(dst, src, reversed) {
+  if (!dst || !src || dst.scoreHome != null) return dst;
+  const sc = src.scoreHome != null ? scoreFrom(src, reversed) : null;
+  if (sc) Object.assign(dst, sc);
+  return dst;
+}
+const COMPETITION_MAP = [
+  [/^(england\s*[-:]\s*|english\s+)?premier league( streams)?$/i, "Premier League", "football"],
+  [/^(spanish\s+)?la ?liga( ea sports| santander)?( streams)?$/i, "La Liga", "football"],
+  [/^(spanish\s+)?la ?liga 2( streams)?$/i, "LaLiga 2", "football"],
+  [/^bundesliga( streams)?$/i, "Bundesliga", "football"],
+  [/^2\.\s*bundesliga( streams)?$/i, "2. Bundesliga", "football"],
+  [/^(italian\s+)?serie a( streams)?$/i, "Serie A", "football"],
+  [/^(italian\s+)?serie b( streams)?$/i, "Serie B", "football"],
+  [/^(france\s*[-:]\s*)?ligue 1( streams)?$/i, "Ligue 1", "football"],
+  [/^(france\s*[-:]\s*)?ligue 2( streams)?$/i, "Ligue 2", "football"],
+  [/^(uefa\s+)?champions league( streams)?$|^ucl$/i, "UEFA Champions League", "football"],
+  [/^(uefa\s+)?europa league( streams)?$|^uel$/i, "UEFA Europa League", "football"],
+  [/^(uefa\s+)?conference league( streams)?$/i, "UEFA Conference League", "football"],
+  [/^fa cup( streams)?$/i, "FA Cup", "football"],
+  [/^nba( streams)?$/i, "NBA", "basketball"],
+  [/^wnba( streams)?$/i, "WNBA", "basketball"],
+  [/^nhl( streams)?$/i, "NHL", "hockey"],
+  [/^nfl( streams)?$/i, "NFL", "american-football"],
+  [/^mlb( streams)?$/i, "MLB", "baseball"],
+  [/^(indian premier league|ipl)( streams)?$/i, "IPL", "cricket", "T20"],
+  [/^(nepal premier league|npl)( streams)?$/i, "NPL", "cricket", "T20"],
+  [/^(australian\s+)?big bash league( streams)?$|^bbl$/i, "Big Bash League", "cricket", "T20"],
+  [/^german bbl( streams)?$/i, "German BBL", "basketball"],
+  [/^(psl|pakistan super league)( streams)?$/i, "PSL", "cricket", "T20"],
+  [/^(bpl|bangladesh premier league)( streams)?$/i, "BPL", "cricket", "T20"],
+  [/^(cpl|caribbean premier league)( streams)?$/i, "CPL", "cricket", "T20"],
+  [/^(sa20)( streams)?$/i, "SA20", "cricket", "T20"],
+  [/^(ilt20|international league t20)( streams)?$/i, "ILT20", "cricket", "T20"],
+  [/^(volleyball nations league|vnl)( streams)?$/i, "Volleyball Nations League", "volleyball"],
+  [/^(fivb\s+)?volleyball.*(world championship|world cup)/i, "Volleyball World Championship", "volleyball"],
+  [/^formula 1( streams)?$|^f1$/i, "Formula 1", "motorsport"],
+  [/^formula 2( streams)?$|^f2$/i, "Formula 2", "motorsport"],
+  [/^motogp( streams)?$/i, "MotoGP", "motorsport"],
+];
+function competitionInfo(league, sport, home, away) {
+  let raw = decodeEntities(String(league || "")).trim()
+    .replace(/\s+streams$/i, "").trim();
+  const sportRaw = String(sport || "").trim();
+  // League-like sport field (Ligue 2 as sport) is competition.
+  if (!raw && /ligue|premier|bundesliga|serie|la ?liga|champions league/i.test(sportRaw))
+    raw = sportRaw.replace(/\s+streams$/i, "").trim();
+  let format = "";
+  const text = (raw + " " + sportRaw + " " + (home || "") + " " + (away || "")).toLowerCase();
+  if (/\btest\b|test championship|world test/.test(text) && /cricket|test/.test(text)) format = "Test";
+  else if (/\bodi\b|one day international/.test(text)) format = "ODI";
+  else if (/\bt20i?\b|twenty20/.test(text)) format = "T20";
+  let session = "";
+  if (/formula|\bf1\b|grand prix/.test(text)) {
+    const sm = text.match(/\b(practice\s*\d?|qualifying|sprint|race)\b/);
+    if (sm) session = sm[1].replace(/\s+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+  }
+  for (const [re, name, fam, fmt] of COMPETITION_MAP) {
+    // BBL collision: bare BBL is cricket only with cricket
+    // context; German BBL handled by its own row above it in
+    // practice because raw carries the German prefix.
+    if (name === "Big Bash League" && /^bbl$/i.test(raw) &&
+        /basket|german/i.test(text)) continue;
+    if (re.test(raw)) return { competition: name, sport: fam, format: fmt || format, session };
+  }
+  if (!raw) {
+    if (/formula|\bf1\b|grand prix/.test(text))
+      return { competition: "Formula 1", sport: "motorsport", format: session, session };
+    if (format && /cricket/.test(text))
+      return { competition: format === "Test" ? "Test Cricket" : format + " Cricket",
+        sport: "cricket", format, session };
+    return { competition: "", sport: "", format, session };
+  }
+  // Country-prefix strip for unmapped leagues, keep distinct
+  // tiers (LaLiga 2 never collapses into La Liga above).
+  const cleaned = raw.replace(/^(england|france|germany|italy|spain|netherlands|portugal|scotland|turkey)\s*[-:]\s*/i, "").trim();
+  return { competition: cleaned, sport: "", format, session };
+}
+function taxonomyScore(league, sport) {
+  const info = competitionInfo(league, sport);
+  if (!info.competition) return 0;
+  let score = 10 + Math.min(info.competition.length, 30) / 10;
+  if (/streams$/i.test(String(league || ""))) score -= 5; // fake long beats clean no more
+  if (/^(england|france)\s*[-:]/i.test(String(league || ""))) score -= 2;
+  return score;
+}
+const BIG_COMPETITIONS = {
+  "UEFA Champions League": 100, "Premier League": 95, "La Liga": 92,
+  "Bundesliga": 88, "Serie A": 88, "Ligue 1": 85,
+  "UEFA Europa League": 80, "IPL": 95, "NPL": 90,
+  "Big Bash League": 82, "Formula 1": 95, "NBA": 85, "NFL": 85,
+  "Volleyball Nations League": 85, "Test Cricket": 88,
+};
+function decorateMatch(m) {
+  if (!m || typeof m !== "object") return m;
+  const info = competitionInfo(m.league, m.sport, m.home, m.away);
+  if (info.competition) m.competition = info.competition;
+  const fmt = info.session || info.format;
+  if (fmt) m.format = fmt;
+  if (info.session) m.session = info.session;
+  const fam = info.sport || sportFamily(m.sport, m.league) ||
+    (/combat|mma|boxing/i.test(String(m.sport || "")) ? "fighting" : "");
+  if (fam) m.sport = fam;
+  else if (/^(other|others|unknown|sports?)$/i.test(String(m.sport || ""))) m.sport = "";
+  else if (m.sport) m.sport = normalizeSportLabel(m.sport, m.league) || m.sport;
+  if (!m.startTs) m.startUnknown = true; else delete m.startUnknown;
+  let big = BIG_COMPETITIONS[m.competition] || 0;
+  if (!big && /world cup|championship final|grand slam/i.test(m.competition || "")) big = 80;
+  if (m.status === "live") big += 25;
+  big += Math.min((m.sources || []).length, 6) * 2;
+  const pop = numOrNull(m._popular);
+  if (pop != null && pop > 0) big += Math.min(20, Math.log10(pop + 1) * 5);
+  m.bigScore = Math.round(big);
+  delete m._popular;
+  return m;
+}
+function medianStart(rows) {
+  // rows: [{ts, tag}] — prefer dated legs over falcon/footybite
+  // dateless-clock legs; median, never first-leg or min.
+  const dated = (rows || []).filter((r) => r && r.ts > 0);
+  if (!dated.length) return null;
+  const pref = dated.filter((r) => r.tag !== "falcon" && r.tag !== "footybite");
+  const use = (pref.length ? pref : dated).map((r) => r.ts).sort((a, b) => a - b);
+  return use[Math.floor(use.length / 2)];
 }
 async function readCapped(res, maxBytes, ctrl) {
   if (!res.body) return new Uint8Array(0);
@@ -3284,7 +3540,7 @@ async function resolveStreamfree(ref, iframeUrl) {
   if (pl && pl.indexOf("#EXTM3U") !== -1) {
     return { kind: "hls", url: plUrl };
   }
-  return { kind: "iframe", url: embedUrl };
+  return { kind: "iframe", url: adStrippedPlayerUrl(embedUrl) }; // never raw aclib embed
 }
 
 // ZicoTV: the player page is server-fetchable and carries a
@@ -3864,6 +4120,7 @@ async function cdnlivetvPlaylistState(url) {
     if (/provider-cap/i.test(text) || r.status === 404 || r.status === 410 ||
         r.status === 453) // 453 = provider-cap answer (30 Dec audit)
       return "dead";
+    if (r.status === 502 || r.status === 503) return "retry"; // egress-flaky: peer retry
     return "unknown";
   } catch (e) {
     return "unknown";
@@ -3873,7 +4130,9 @@ async function resolveCdnlivetv(ref) {
   const minted = await mintCdnlivetv(ref);
   if (!minted) return null;
   const state = await cdnlivetvPlaylistState(minted.url);
-  return state === "dead" ? null : minted;
+  // dead = honest fail; retry (502/503) = fail here so the
+  // handler peer-egress retry answers instead.
+  return state === "dead" || state === "retry" ? null : minted;
 }
 // Boolean-only memo (never the minted URL — tokens are minted
 // fresh per click): a capped channel can free up, so 2 min TTL.
@@ -4313,17 +4572,19 @@ async function resolveS4u(ref) {
 let tap4ApiFailUntil = 0; // CF-403 negative cache for tap4 /api/event
 async function resolveSource(kind, ref, iframeUrl) {
   switch (kind) {
-    case "tvapp":
-      // Native HLS exactly as the site race/manual path plays it;
-      // segments are PNG/WebP-prefixed TS, so the player must use
-      // its StripLoader (strip flag travels with the result).
-      return /^\d{1,12}$/.test(String(ref || ""))
-        ? { kind: "hls", url: TVAPP_API + "/stream?id=" + encodeURIComponent(ref), strip: true }
-        : null;
-    case "footybite":
-      return /^\d{1,12}$/.test(String(ref || ""))
-        ? { kind: "hls", url: FB_API + "/stream?id=" + encodeURIComponent(ref) }
-        : null;
+    case "tvapp": {
+      // Native HLS; segments PNG/WebP-prefixed TS (StripLoader).
+      // Manifest-probed first: a dead id fails honestly here
+      // instead of handing the player a 404 playlist.
+      if (!/^\d{1,12}$/.test(String(ref || ""))) return null;
+      if (!(await nativeManifestOk("tvapp", String(ref)))) return null;
+      return { kind: "hls", url: TVAPP_API + "/stream?id=" + encodeURIComponent(ref), strip: true };
+    }
+    case "footybite": {
+      if (!/^\d{1,12}$/.test(String(ref || ""))) return null;
+      if (!(await nativeManifestOk("footybite", String(ref)))) return null;
+      return { kind: "hls", url: FB_API + "/stream?id=" + encodeURIComponent(ref) };
+    }
     case "cdnlivetv":
       return resolveCdnlivetv(ref);
     case "zico":
@@ -4449,7 +4710,8 @@ async function resolveSource(kind, ref, iframeUrl) {
       // Server egress CF-403s; browser passes (Chrome-proven
       // picture, no ads/popunder). Match page plays in-site.
       if (/^[a-z0-9][a-z0-9-]{2,159}$/.test(String(ref || "")))
-        return { kind: "iframe", url: "https://tap4sport.st/match/" + ref };
+        return { kind: "iframe",
+          url: adStrippedPlayerUrl("https://tap4sport.st/match/" + ref) };
       return null;
     }
     case "huri":
@@ -4497,6 +4759,10 @@ const resolveCache = new Map(); // key -> {ts, ttl, val}
 const resolveInflight = new Map(); // key -> Promise<val>
 function resolveTtlMs(kind, val) {
   if (!val) return 3000;
+  // Egress-flaky minted answers are not segment-proven here:
+  // never cache them (peer retry must see a fresh mint).
+  if ((kind === "cdnlivetv" || kind === "bintv") &&
+      (val.kind === "hls" || val.kind === "dash")) return 0;
   // fx1 resolve is a deterministic ?fxplay=1 transform (the
   // PP mint happens at playlist fetch on Azure, signed URL
   // memoised there only) — cacheable like offside; no token,
@@ -4587,6 +4853,9 @@ async function collectTvapp(home, away, listMode) {
         sport: String(m.category || ""),
         startTs,
         status,
+        ...entryLogos(m.poster || m.thumbnail || m.image, m.home_logo || m.homeLogo, m.away_logo || m.awayLogo),
+        ...(scoreFrom(m) || {}),
+        _popular: numOrNull(m.viewers ?? m.popular ?? m.watching) || undefined,
         src: { kind: "tvapp", ref: String(m.id), quality: "1080p" },
       });
     }
@@ -4639,6 +4908,9 @@ async function collectTvapp(home, away, listMode) {
       sport: String(data.category || ""),
       startTs,
       status,
+      ...entryLogos(data.poster || data.thumbnail || data.image, data.home_logo || data.homeLogo, data.away_logo || data.awayLogo),
+      ...(scoreFrom(data) || {}),
+      _popular: numOrNull(data.viewers ?? data.popular ?? data.watching) || undefined,
       src: { kind: "tvapp", ref: String(data.id), quality: "1080p" },
     },
   ];
@@ -5040,6 +5312,10 @@ async function collectStreamfree() {
       sport: s.category || "",
       startTs,
       status,
+      ...entryLogos(s.thumbnail_url || s.thumbnail || s.poster,
+        s.team1 && (s.team1.logo || s.team1.logo_url),
+        s.team2 && (s.team2.logo || s.team2.logo_url)),
+      ...(scoreFrom(s) || {}),
       // kind sf: the signed .m3u8 is resolved at click time
       // (?resolve=1); `iframe` is the embed-URL fallback.
       src: { kind: "sf", ref: key, quality: "1080p", iframe: String(s.iframe) },
@@ -5252,16 +5528,11 @@ async function collectFalcon() {
     else {
       const parsed = rawStart ? Date.parse(rawStart) : NaN;
       if (Number.isFinite(parsed)) startTs = Math.floor(parsed / 1000);
-      else {
-        // Bare "HH:MM" clock (text1 shape): today UTC, rolled
-        // to tomorrow when long past (livetv pattern).
-        const hm = String(rawStart || "").match(/^(\d{1,2}):(\d{2})$/);
-        if (hm) {
-          startTs = parseUtcTimeToday(hm[1] + ":" + hm[2]);
-          if (startTs && startTs < Date.now() / 1000 - 3 * 3600)
-            startTs += 24 * 3600;
-        }
-      }
+      // Bare "HH:MM" clock: timezone unknown — do NOT assume
+      // UTC (that split Cagliari/Clermont into +6/+7h falcon-
+      // only duplicate cards). startTs stays null; merge joins
+      // the dated copy of the same pair+league, site shows no
+      // countdown for a falcon-only card (startUnknown).
     }
     const statusRaw = field(un.slice(at, at + 2400), "status").toLowerCase();
     let status = statusRaw === "live" ? "live" : null;
@@ -5290,6 +5561,9 @@ async function collectFalcon() {
       // (validator rejects rigiy) — 30 Dec census, 3/66 refs.
       const kind = /^https:\/\/rigiy\.st\/event\//.test(ref) ? "fx2" : "falcon";
       rows.push({ home: fHome, away: fAway, league, sport: league, startTs, status,
+        ...entryLogos(field(win, "poster") || field(win, "thumbnail") || field(win, "image"),
+          field(win, "home_logo") || field(win, "homeLogo"),
+          field(win, "away_logo") || field(win, "awayLogo")),
         src: { kind, ref, quality: "HD" } });
       if (rows.length >= 300) break;
     }
@@ -5355,6 +5629,9 @@ async function collectTap4() {
           rows.push({ slug: slugify(home) + "-vs-" + slugify(away),
             title: home + " vs " + away,
             category: m.category_name || cat.category || "",
+            poster: m.poster || m.thumbnail || "",
+            homeLogo: (m.teams.home && m.teams.home.logo) || "",
+            awayLogo: (m.teams.away && m.teams.away.logo) || "",
             league: m.tag || "", startTime: (m.starts_at || 0) * 1000,
             status: m.live ? "live" : "upcoming" });
         }
@@ -5412,7 +5689,14 @@ async function collectTap4() {
     } else if (!status) status = "upcoming";
     seen.add(slug);
     out.push({ home: teams.home, away: teams.away, league, sport,
-      startTs, status, src: { kind: "tap4", ref: slug, quality: "HD" } });
+      startTs, status,
+      ...entryLogos(r.poster || r.thumbnail || r.image,
+        r.homeLogo || (r.teams && r.teams.home && r.teams.home.logo) ||
+          (r.homeTeam && r.homeTeam.logo),
+        r.awayLogo || (r.teams && r.teams.away && r.teams.away.logo) ||
+          (r.awayTeam && r.awayTeam.logo)),
+      ...(scoreFrom(r) || {}),
+      src: { kind: "tap4", ref: slug, quality: "HD" } });
   }
   return out;
 }
@@ -5449,6 +5733,9 @@ async function collectPitsport() {
       sport: p.competitionSlug || "",
       startTs,
       status,
+      ...entryLogos(p.poster || p.thumbnail || p.background || p.logo,
+        p.homeLogo || p.home_logo, p.awayLogo || p.away_logo),
+      ...(scoreFrom(p) || {}),
       src: { kind: "pit", ref: String(p.programId), quality: q },
     });
   }
@@ -5572,6 +5859,10 @@ async function collectBintv() {
         sport: ev.Category || "",
         startTs,
         status,
+        ...entryLogos(ev.poster || info.poster || info.thumbnail || ev.thumbnail,
+          info.teamALogo || info.homeLogo || ev.homeLogo,
+          info.teamBLogo || info.awayLogo || ev.awayLogo),
+        ...(scoreFrom(info) || scoreFrom(ev) || {}),
         src: { kind: "bintv", ref, quality, _channel: ch, ...(starProof || {}) },
       });
       emitted++;
@@ -5605,6 +5896,7 @@ async function collectBintv() {
         home: String(ev.team1).trim(), away: String(ev.team2).trim(),
         league: String(ev.event_name || ev.category || ""),
         sport: String(ev.category || ""), startTs, status,
+        ...entryLogos(ev.poster || ev.thumbnail, ev.team1_logo || ev.homeLogo, ev.team2_logo || ev.awayLogo),
         src: { kind: "bintv", ref: url, quality: /fhd/i.test(ch) ? "FHD" : /\bhd\b/i.test(ch) ? "HD" : "", _channel: ch, ...(starProof || {}) },
       });
       emitted++;
@@ -6024,6 +6316,8 @@ async function collectCdnlivetv() {
             sport: cat,
             startTs,
             status,
+            ...entryLogos(ev.poster || ev.thumbnail, ev.homeLogo || ev.home_logo, ev.awayLogo || ev.away_logo),
+            ...(scoreFrom(ev) || {}),
             // kind cdnlivetv: the native 720p .m3u8 is minted
             // at click time (?resolve=1) from the channel
             // player page and playlist-verified there.
@@ -6175,6 +6469,8 @@ async function collectZicotv() {
         status,
         ...entryLogos(e.thumbnail_url || e.photo_url,
           e.home_team_badge, e.away_team_badge),
+        ...(scoreFrom(e) || {}),
+        _popular: numOrNull(e.viewers ?? e.watching ?? e.popular) || undefined,
         src: zm
           ? { kind: "zico", ref: zm[1], quality: k.q, iframe: k.url, _channel: k.nm, ...(k.starProof || {}) }
           : { kind: "iframe", ref: k.url, quality: k.q, _channel: k.nm, ...(k.starProof || {}), ...(k.rank ? { _rankOverride: k.rank } : {}) },
@@ -6453,6 +6749,10 @@ async function collectDamitv() {
       for (const src of sources) {
         out.push({
           home, away, league, sport: category, startTs, status,
+          ...entryLogos(s.poster || s.thumbnail || s.image,
+            s.teams && s.teams.home && (s.teams.home.logo || s.teams.home.logo_url),
+            s.teams && s.teams.away && (s.teams.away.logo || s.teams.away.logo_url)),
+          ...(scoreFrom(s) || {}),
           src: { kind: "dami", ref: src.url, quality: src.quality, iframe: src.url },
         });
       }
@@ -6541,6 +6841,9 @@ async function collectOffside() {
       seenFeed.add(feedKey);
       out.push({
         home, away, league, sport, startTs, status,
+        ...entryLogos(m.poster || m.thumbnail || m.image,
+          m.home_logo || m.homeLogo, m.away_logo || m.awayLogo),
+        ...(scoreFrom(m) || {}),
         src: { kind: "offside", ref: r.ref, quality: r.quality,
           iframe: r.ref, _channel: r.channel,
           ...(r.shared ? { _sharedRef: true } : {}),
@@ -6626,6 +6929,9 @@ function sportivoEntry(fx, src) {
   return {
     home: fx.home, away: fx.away, league: fx.league, sport: fx.sport,
     startTs: fx.startTs, status: fx.status,
+    ...entryLogos(fx.poster, fx.homeLogo, fx.awayLogo),
+    ...(fx.scoreHome != null ? { scoreHome: fx.scoreHome, scoreAway: fx.scoreAway,
+      scoreAt: fx.scoreAt, ...(fx.minute != null ? { minute: fx.minute } : {}) } : {}),
     src: { ...src, _programme: fx.home + " vs " + fx.away },
   };
 }
@@ -6723,6 +7029,10 @@ async function collectSportivoInner() {
     if (!status) continue;
     selected.push({
       id: String(f.id || ""), home, away, league, sport, status,
+      ...entryLogos(f.poster || f.thumbnail || f.image,
+        f.teams && f.teams.home && (f.teams.home.logo || f.teams.home.logo_url),
+        f.teams && f.teams.away && (f.teams.away.logo || f.teams.away.logo_url)),
+      ...(scoreFrom(f) || {}),
       // Multi-day live (Test cricket day 3, kickoff 59h ago):
       // statusFor/finalStatus would call it finished and the
       // 6h merge window would split the card. Upstream says
@@ -6904,6 +7214,11 @@ async function collectFlixivo1() {
     for (const c of chans) {
       out.push({
         home, away, league, sport, startTs, status,
+        ...entryLogos(ev.poster || ev.thumbnail || ev.image || ev.league_badge,
+          ev.home_logo || ev.homeLogo || ev.home_badge,
+          ev.away_logo || ev.awayLogo || ev.away_badge),
+        ...(scoreFrom(ev) || {}),
+        _popular: numOrNull(ev.viewers ?? ev.watching ?? ev.popular) || undefined,
         src: {
           kind: "fx1",
           ref: "https://matchora.pro/embed/match/" +
@@ -6962,6 +7277,9 @@ async function collectFlixivo2() {
       out.push({
         home: teams.home, away: teams.away,
         league: String(ev.league || "").trim(), sport, startTs, status,
+        ...entryLogos(ev.poster || ev.thumbnail || ev.image,
+          ev.home_logo || ev.homeLogo, ev.away_logo || ev.awayLogo),
+        ...(scoreFrom(ev) || {}),
         src: {
           kind: "fx2",
           ref: "https://rigiy.st/event/" +
@@ -7136,15 +7454,10 @@ function stampIdentitySources(sources) {
   // Upcoming/finished-manual stamp, identical both paths (was
   // list-only; single arrived proof-less and site rank treated
   // proof-less as kind-rank, jumping ahead of proof-2 embeds).
-  return diverseCap(sources, 6, 2).map((x) => ({
-    ...x,
-    // fx1 upcoming: native HLS shape, proof 3 (playing flag is
-    // the live proof; pre-kickoff nothing is proven yet).
-    // Unconfirmed footybite likewise demoted from proof 1.
-    proof: x._unconfirmed ? 3
-      : ["tvapp", "footybite", "hls", "dash", "bintv"].includes(x.kind) ? 1 : 3,
-    native: ["tvapp", "footybite", "hls", "dash", "bintv", "fx1"].includes(x.kind),
-  }));
+  // Nothing is segment-proven pre-kickoff: proof3 for all
+  // (never proof1 unprobed), native shape still flagged.
+  return diverseCap(sources, 6, 2).map((x) => annotateProof(x, 3,
+    ["tvapp", "footybite", "hls", "dash", "bintv", "fx1"].includes(x.kind)));
 }
 function candidateSources(ordered, deadHosts) {
   // Dead hosts before hideAdServer; dead-dembed filter both paths
@@ -7166,7 +7479,10 @@ function sortProofRank(list) {
     (((typeof a.x.proof === "number" ? a.x.proof : 9) -
       (typeof b.x.proof === "number" ? b.x.proof : 9)) ||
      ((b.x.native ? 1 : 0) - (a.x.native ? 1 : 0)) ||
-     (rankKey(a.x) - rankKey(b.x)) || (a.i - b.i))).map((y) => y.x);
+     (rankKey(a.x) - rankKey(b.x)) ||
+     String(a.x.kind).localeCompare(String(b.x.kind)) ||
+     String(a.x.ref).localeCompare(String(b.x.ref)) ||
+     (a.i - b.i))).map((y) => y.x);
 }
 async function resolveMatchStatus(status, startTs, sources, home, away, league, sport) {
   // Status from PRE-probe candidates both paths (list did this,
@@ -7768,7 +8084,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
         ]).catch(() => "keep");
         if (v !== "keep") status = v;
       }
-      return { ...m, status };
+      return decorateMatch({ ...m, status });
     })).filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
     return { ...data, matches, ...stamp };
   }
@@ -7781,7 +8097,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
       ]).catch(() => "keep");
       if (v !== "keep") status = v;
     }
-    return { ...data, status, ...stamp };
+    return { ...decorateMatch({ ...data, status }), ...stamp };
   }
   return { ...data, ...stamp };
 }
@@ -7948,8 +8264,10 @@ function dedupeMatchList(input) {
     const m = { ...rawM, home: cleanName(rawM.home), away: cleanName(rawM.away),
       sport: normalizeSportLabel(rawM.sport || "", rawM.league) || rawM.sport || "" };
     const mSk = sessionEventKey(m.home, m.away, m.league, m.sport);
+    const falconish = (mm) => (mm.sources || []).some((src) => src.kind === "falcon");
     const hit = out.find((x) =>
-      ((!x.startTs || !m.startTs || Math.abs(x.startTs - m.startTs) < 6 * 3600) &&
+      ((!x.startTs || !m.startTs || Math.abs(x.startTs - m.startTs) <
+        ((falconish(x) || falconish(m)) ? 12 : 6) * 3600) &&
       !sportsConflict(x.sport, x.league, m.sport, m.league) &&
       ((namesMatch(x.home, m.home) && namesMatch(x.away, m.away)) ||
        (namesMatch(x.home, m.away) && namesMatch(x.away, m.home)))) ||
@@ -7967,7 +8285,11 @@ function dedupeMatchList(input) {
     hit.sources = dedupeSources([...hit.sources, ...(m.sources || [])]);
     if (m.status === "live") hit.status = "live";
     if (!hit.startTs && m.startTs) hit.startTs = m.startTs;
-    if (!hit.league && m.league) hit.league = m.league;
+    if (m.league && taxonomyScore(m.league, m.sport) > taxonomyScore(hit.league, hit.sport))
+      hit.league = m.league;
+    fillScore(hit, m,
+      namesMatch(hit.home, m.away) && namesMatch(hit.away, m.home) &&
+      !(namesMatch(hit.home, m.home) && namesMatch(hit.away, m.away)));
     fillLogos(hit, m,
       namesMatch(hit.home, m.away) && namesMatch(hit.away, m.home) &&
       !(namesMatch(hit.home, m.home) && namesMatch(hit.away, m.away)));
@@ -7992,7 +8314,7 @@ function dedupeMatchList(input) {
       return !o || o.mi === mi;
     })), 6, 2);
   }
-  return out.filter((m) => m.sources.length);
+  return out.filter((m) => m.sources.length).map((m) => decorateMatch(m));
 }
 let peerMergeMemo = { key: "", ts: 0, out: null };
 async function mergePeerList(local, peer) {
@@ -8051,6 +8373,9 @@ async function mergePeerList(local, peer) {
         ...(s.kind === "cdnlivetv" ? { _programme: hit.home + " vs " + hit.away } : {}) }))]);
     if (hit.sources.length > before &&
         (hit.status === "live" || pm.status === "live")) touched.add(hit);
+    fillScore(hit, pm,
+      namesMatch(hit.home, pm.away) && namesMatch(hit.away, pm.home) &&
+      !(namesMatch(hit.home, pm.home) && namesMatch(hit.away, pm.away)));
     fillLogos(hit, pm,
       namesMatch(hit.home, pm.away) && namesMatch(hit.away, pm.home) &&
       !(namesMatch(hit.home, pm.home) && namesMatch(hit.away, pm.away)));
@@ -8136,16 +8461,22 @@ function findSnapshotMatch(matches, home, away, qExtra) {
 }
 function listSnapshotSingle(home, away, qExtra) {
   const entry = cacheEntry("list");
-  if (!entry || Date.now() - entry.ts >= 20000 ||
+  if (!entry || Date.now() - entry.ts >= 30000 ||
       !entry.data || !Array.isArray(entry.data.matches)) return null;
   const m = findSnapshotMatch(entry.data.matches, home, away, qExtra);
   if (!m) return null;
-  return { ts: entry.ts, data: {
+  return { ts: entry.ts, data: decorateMatch({
     home, away, league: m.league || "", sport: m.sport || "",
+    ...(m.poster ? { poster: m.poster } : {}),
+    ...(m.homeLogo ? { homeLogo: m.homeLogo } : {}),
+    ...(m.awayLogo ? { awayLogo: m.awayLogo } : {}),
+    ...(m.scoreHome != null ? { scoreHome: m.scoreHome, scoreAway: m.scoreAway,
+      scoreAt: m.scoreAt, ...(m.minute != null ? { minute: m.minute } : {}),
+      ...(m.period ? { period: m.period } : {}) } : {}),
     sources: m.sources.map((x) => ({ ...x })),
     startTs: m.startTs || qExtra.startTs || null,
     status: m.status || "", fetchedAt: entry.data.fetchedAt,
-  } };
+  }) };
 }
 
 async function sourcesHandler(req, res) {
@@ -8258,7 +8589,7 @@ async function sourcesHandler(req, res) {
       // only a direct dash/hls answer for reed.
       const reedIframe = kind === "reed" && r && r.kind === "iframe" &&
         isReedAlphaRef(ref);
-      if ((!r && kind === "cdnlivetv" || reedIframe) &&
+      if ((!r && (kind === "cdnlivetv" || kind === "bintv") || reedIframe) &&
           !(q.nopeer === "1" || q.nopeer === 1)) {
         const selfHost = String((req.headers && req.headers.host) || "").toLowerCase();
         for (const base of PEER_LIST_HOSTS) {
@@ -8267,7 +8598,7 @@ async function sourcesHandler(req, res) {
             const d = await withReserveSub(() => fetchJson(base +
               "/api/sources?resolve=1&nopeer=1&kind=" +
               encodeURIComponent(kind) + "&ref=" +
-              encodeURIComponent(ref), 6000));
+              encodeURIComponent(ref), 4000)); // one peer retry, 4s cap
             if (d && d.url && (!reedIframe ||
                 d.kind === "dash" || d.kind === "hls")) { r = d; break; }
           } catch { /* peer unreachable: fail honestly below */ }
@@ -8438,11 +8769,14 @@ async function sourcesHandler(req, res) {
         fillLogos(built.out, peer,
           namesMatch(home, peer.away) && namesMatch(away, peer.home) &&
           !(namesMatch(home, peer.home) && namesMatch(away, peer.away)));
-        built = { ...built, out: { ...built.out, sources,
+        fillScore(built.out, peer,
+          namesMatch(home, peer.away) && namesMatch(away, peer.home) &&
+          !(namesMatch(home, peer.home) && namesMatch(away, peer.away)));
+        built = { ...built, out: decorateMatch({ ...built.out, sources,
           status: localSources.length ? built.out.status
             : (peer.status || built.out.status),
           startTs: built.out.startTs || peer.startTs || null,
-          peerFallback: true } };
+          peerFallback: true }) };
       }
     }
   }
@@ -8460,14 +8794,17 @@ async function sourcesHandler(req, res) {
 };
 
 // Every Worker request runs inside the 40-subrequest budget;
-// list builds get 10 unmemoised probes, single/bintv 24/10,
+// list builds get 18 unmemoised probes (live only; upcoming
+// stamp unprobed), single/bintv 24/10,
 // resolve/player/proxy 24 (click-time, few fetches by design).
 module.exports = async (req, res) => {
   const q = req.query || {};
-  const probeLimit = (q.list === "1" || q.list === 1) ? 10
+  const probeLimit = (q.list === "1" || q.list === 1) ? 18
     : (q.bintv === "1" || q.bintv === 1) ? 10 : 24;
   return withSubBudget(() => sourcesHandler(req, res), probeLimit);
 };
+module.exports._test = { competitionInfo, scoreFrom, decorateMatch,
+  medianStart, annotateProof, taxonomyScore };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
@@ -8487,7 +8824,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   // slow leg stretched builds past 10s and starved rebuilds.
   // A capped leg answers ok:false and legMemo reuses its
   // last-good answer inside the new snapshot.
-  const LEG_TIMEOUT_MS = 9000; // balance: 4s cut slow-but-good legs -> empty/fluctuating list; legs run parallel, client cap 15s
+  const LEG_TIMEOUT_MS = 6000; // 2 Jan audit: 9s legs = 10-17s builds; last-good legMemo covers a capped leg
   const add = (tag, fn) => jobs.push(Promise.race([
     timed(fn()),
     new Promise((r) => setTimeout(
@@ -8585,7 +8922,9 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
       let m = matches.find(
         (mm) =>
           (!sportsConflict(mm.sport, mm.league, e.sport, e.league) &&
-            (!mm.startTs || !e.startTs || Math.abs(mm.startTs - e.startTs) < 6 * 3600) &&
+            (!mm.startTs || !e.startTs ||
+              Math.abs(mm.startTs - e.startTs) <
+                ((e._tag === "falcon" || (mm._tags && mm._tags.has("falcon"))) ? 12 : 6) * 3600) &&
             ((namesMatch(mm.home, e.home) && namesMatch(mm.away, e.away)) ||
               (namesMatch(mm.home, e.away) && namesMatch(mm.away, e.home)))) ||
           (motorsportCompatible(mm._ms, eMs) &&
@@ -8605,7 +8944,7 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           status: e.status || "live",
           ...entryLogos(e.poster, e.homeLogo, e.awayLogo),
           sources: [],
-          _rank: [], _ids: [],
+          _rank: [], _ids: [], _starts: [], _tags: new Set(),
           _nh: norm(e.home),
           _na: norm(e.away),
           _ms: eMs,
@@ -8626,10 +8965,19 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
         if (swapped) { const t = m.homeLogo; m.homeLogo = m.awayLogo; m.awayLogo = t;
           if (!m.homeLogo) delete m.homeLogo; if (!m.awayLogo) delete m.awayLogo; }
       }
-      if (e.league && String(e.league).length > String(m.league || "").length) m.league = decodeEntities(e.league);
+      // League by taxonomy score, not longest string (fake
+      // "Premier League Streams" beat clean "Premier League").
+      if (e.league && taxonomyScore(e.league, e.sport) > taxonomyScore(m.league, m.sport))
+        m.league = decodeEntities(e.league);
       if ((!m.sport || /^(other|others)$/i.test(m.sport)) && e.sport && !/^(other|others)$/i.test(e.sport)) m.sport = normalizeSportLabel(decodeEntities(e.sport), e.league);
       else if (m.sport) m.sport = normalizeSportLabel(m.sport, m.league);
       if (!m.startTs && e.startTs) m.startTs = e.startTs;
+      if (e.startTs) m._starts.push({ ts: e.startTs, tag: e._tag });
+      if (e._tag) m._tags.add(e._tag);
+      if (e._popular && (!m._popular || e._popular > m._popular)) m._popular = e._popular;
+      fillScore(m, e,
+        namesMatch(m.home, e.away) && namesMatch(m.away, e.home) &&
+        !(namesMatch(m.home, e.home) && namesMatch(m.away, e.away)));
       if (e.status === "live") m.status = "live";
       m.sources.push(e.src);
       m._rank.push(rankKey(e.src));
@@ -8672,15 +9020,21 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
           m.status, m.startTs, sources, m.home, m.away, m.league, m.sport);
         sources = await finalizeSources(
           sources, m.home, m.away, m.sport, m.status);
-        delete m._rank; delete m._ids;
+        // List start = median of leg starts, dated legs first
+        // (was first non-null leg = collector order).
+        const med = medianStart(m._starts);
+        if (med) m.startTs = med;
+        delete m._rank; delete m._ids; delete m._starts; delete m._tags;
         delete m._nh;
         delete m._na;
         delete m._ms;
         delete m._sk;
-        return { ...m, sources };
+        return decorateMatch({ ...m, sources });
       }))
       .filter((m) => m.sources.length > 0 && m.status !== "finished")
-      .sort((a, b) => (a.startTs || 0) - (b.startTs || 0));
+      // Null start sorts LAST (was (startTs||0) = first, no
+      // countdown possible); API keeps startTs order + bigScore.
+      .sort((a, b) => (a.startTs || Infinity) - (b.startTs || Infinity));
     _ph.mergeVerify = Date.now() - _t0;
     out = { matches: dedupeMatchList(outMatches), fetchedAt: new Date().toISOString(), buildMs: _ph };
   } else {
@@ -8758,15 +9112,18 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     const startTsList = hits
       .map((e) => e.startTs)
       .filter((t) => typeof t === "number" && t > 0);
+    const medianHitStart = medianStart(
+      hits.map((e) => ({ ts: e.startTs, tag: e._tag })));
     const candSources = candidateSources(ordered, deadHosts);
     // Kickoff: caller-supplied start (list handoff) wins; else
     // median of collector starts. Math.min let one leg's 1h-early
     // start (27 Dec Virtus: single 14:00Z vs list 15:00Z) flip a
     // live match to finished with 0 sources in the player.
-    const singleStartTs = qStart || (startTsList.length
-      ? [...startTsList].sort((a, b) => a - b)[Math.floor(startTsList.length / 2)]
-      : null);
-    const singleLeague = decodeEntities((hits.find((e) => e.league) || {}).league || "");
+    const singleStartTs = qStart || medianHitStart;
+    const singleLeague = decodeEntities(
+      [...hits].filter((e) => e.league)
+        .sort((a, b) => taxonomyScore(b.league, b.sport) - taxonomyScore(a.league, a.sport))
+        .map((e) => e.league)[0] || qLeague || "");
     const singleSport = normalizeSportLabel(decodeEntities((hits.find((e) => e.sport) || {}).sport || ""), singleLeague);
     const singleStatus = await resolveMatchStatus(
       hits.some((e) => e.status === "live") ? "live"
@@ -8779,17 +9136,23 @@ async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
     for (const e of hits) fillLogos(singleLogos, e,
       namesMatch(home, e.away) && namesMatch(away, e.home) &&
       !(namesMatch(home, e.home) && namesMatch(away, e.away)));
-    out = {
+    const singleScore = {};
+    for (const e of hits) fillScore(singleScore, e,
+      namesMatch(home, e.away) && namesMatch(away, e.home) &&
+      !(namesMatch(home, e.home) && namesMatch(away, e.away)));
+    out = decorateMatch({
       home,
       away,
       league: singleLeague,
       sport: singleSport,
       ...singleLogos,
+      ...singleScore,
+      _popular: Math.max(0, ...hits.map((e) => e._popular || 0)) || undefined,
       sources: singleSources,
       startTs: singleStartTs,
       status: singleStatus,
       fetchedAt: new Date().toISOString(),
-    };
+    });
   }
   // Clean payload only — the handler caches it as the snapshot;
   // debug detail travels beside it, never inside the snapshot.
