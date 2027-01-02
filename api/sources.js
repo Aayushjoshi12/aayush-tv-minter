@@ -2028,6 +2028,7 @@ function identityOk(src,home,away,sport,upcoming){
    !((namesMatch(src._eh,home)&&namesMatch(src._ea,away))||
      (namesMatch(src._eh,away)&&namesMatch(src._ea,home)))) return false;
  if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||'')) return false;
+ if(sportsConflict(sport,'',channelNameOf(src),src._programme||'')) return false;
  if(home&&away&&!slugIdentityOk(src,home,away)) return false;
  const progPair=String(src._programme||'').match(/^(.+?)\s+vs\.?\s+(.+)$/i);
  if(progPair&&home&&away&&
@@ -2470,7 +2471,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
   // black/empty card or a wrong-match auto winner.
   if (demoted.length)
     return diverseCap(demoted,6,2).map((x) => ({
-      ...annotateProof(x.s, 3, false), channel: true, unresolved: true }));
+      ...annotateProof(x.s, 3, false), channel: true, manualOnly: true, auto: false, unresolved: true }));
   return [];
 }
 async function probeEmbedHosts(listMode) {
@@ -2889,7 +2890,7 @@ function annotateProof(src, tier, native) {
   // on the public payload after internal fields are stripped.
   const ck = ckFor(src);
   if (ck) out.ck = ck;
-  if (src && src.channel) out.channel = true;
+  if (src && src.channel) { out.channel = true; out.manualOnly = true; out.auto = false; }
   return out;
 }
 function numOrNull(v) {
@@ -7540,7 +7541,7 @@ function dedupeSources(list) {
       // trust removed); ck/channel carry over, a proven copy
       // clears the demotion flags below.
       if (!kept.ck && s.ck) kept.ck = s.ck;
-      if (s.channel) kept.channel = true;
+      if (s.channel) { kept.channel = true; kept.manualOnly = true; kept.auto = false; }
       if (typeof s._rankOverride === "number" &&
           (typeof kept._rankOverride !== "number" ||
            s._rankOverride < kept._rankOverride))
@@ -7550,7 +7551,7 @@ function dedupeSources(list) {
         kept.proof = s.proof;
       if (s.native === true) kept.native = true;
       if (typeof kept.proof === "number" && kept.proof <= 2 &&
-          !kept._conflict) { delete kept.channel; delete kept.unresolved; }
+          !kept._conflict) { delete kept.channel; delete kept.manualOnly; delete kept.auto; delete kept.unresolved; }
       continue;
     }
     const copy = { ...s };
@@ -7646,7 +7647,7 @@ async function finalizeSources(candidates, home, away, sport, status, listMode) 
   const demoted = capped.filter((x) =>
     identityDemotable(x, home, away, sport));
   return stripInternal(diverseCap(demoted, 6, 2).map((x) => ({
-    ...annotateProof(x, 3, false), channel: true })));
+    ...annotateProof(x, 3, false), channel: true, manualOnly: true, auto: false })));
 }
 function sortProofRank(list) {
   // Served order mirror for merges that bypass dropDeadEmbedUrls:
@@ -7819,6 +7820,7 @@ function identityDemotable(src,home,away,sport){
        (namesMatch(src._eh,away)&&namesMatch(src._ea,home)))) return false;
   if(sportsConflict(sport,src._cardLeague||'',src._esport||'',src._eleague||''))
     return false;
+  if(sportsConflict(sport,'',channelNameOf(src),src._programme||'')) return false;
   if(home&&away&&!slugIdentityOk(src,home,away)) return false;
   const progPair=String(src._programme||'').match(/^(.+?)\s+vs\.?\s+(.+)$/i);
   if(progPair&&home&&away&&
@@ -7857,7 +7859,7 @@ function applyConflictDemotion(matches){
     const clean=(m.sources||[]).filter((src)=>!conflicted.includes(src));
     if(clean.some((src)=>!src.channel)) m.sources=clean;
     else m.sources=diverseCap(sortProofRank([...clean,
-      ...conflicted.map((src)=>({...src,proof:3,channel:true,
+      ...conflicted.map((src)=>({...src,proof:3,channel:true,manualOnly:true,auto:false,
         unresolved:true}))]),6,2);
   }
   return (matches||[]).filter((m)=>m.sources&&m.sources.length);
@@ -8064,6 +8066,8 @@ function sportFamily(sport, league) {
   if (/athletics|track and field/.test(t)) return "athletics";
   if (/cycling/.test(t)) return "cycling";
   if (/wrestling|\bwwe\b/.test(t)) return "wrestling";
+  if (/ski|snowboard|winter|biathlon|cross[- ]country/.test(t)) return "winter-sports";
+  if (/volleyball/.test(t)) return "volleyball";
   return "";
 }
 // One display label for the same sport (30 Dec audit: NCAAF vs
@@ -8708,7 +8712,7 @@ async function mergePeerList(local, peer) {
       // manual. No fabricated programme proof.
       const nm = { ...pm, sources: dedupeSources((pm.sources || []).map((x) =>
         (x.ck || x.channel || isChannelFeed(x))
-          ? { ...x, _peerChannel: true, channel: true, unresolved: true,
+          ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
               proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3) }
           : x)) };
       matches.push(nm); added++;
@@ -8725,7 +8729,7 @@ async function mergePeerList(local, peer) {
     hit.sources = dedupeSources([...hit.sources,
       ...(pm.sources || []).map((s) =>
         (s.ck || s.channel || isChannelFeed(s))
-          ? { ...s, _peerChannel: true, channel: true, unresolved: true,
+          ? { ...s, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
               proof: Math.max(typeof s.proof === "number" ? s.proof : 3, 3) }
           : s)]);
     if (hit.sources.length > before &&
@@ -9248,10 +9252,10 @@ async function sourcesHandler(req, res) {
             probeSetFor(union), home, away, qExtra.sport || peer.sport || "");
           sources = probed.length ? stripInternal(probed)
             : diverseCap(sortProofRank(stripInternal(union.map((x) =>
-                x._peerChannel ? { ...x, proof: 3, channel: true } : x))), 6, 2);
+                x._peerChannel ? { ...x, proof: 3, channel: true, manualOnly: true, auto: false } : x))), 6, 2);
         } else {
           sources = diverseCap(sortProofRank(stripInternal(union.map((x) =>
-            x._peerChannel ? { ...x, proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3), channel: true, unresolved: true } : x))), 6, 2);
+            x._peerChannel ? { ...x, proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3), channel: true, manualOnly: true, auto: false, unresolved: true } : x))), 6, 2);
         }
         fillLogos(built.out, peer,
           namesMatch(home, peer.away) && namesMatch(away, peer.home) &&
