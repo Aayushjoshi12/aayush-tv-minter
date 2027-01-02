@@ -1263,6 +1263,7 @@ const REED_API = "https://fixtures.st/api/streams"; // Reedstreams public API, n
 const PIT_API = "https://pitsport.st/api/v1";
 const OFFSIDE_API = "https://offside.st/api/v1/public/matches?status=all";
 const AURASPORTS_API = "https://aurasports.xyz/api/schedule";
+const AURASPORTS_API_MIRROR = "https://aurasports.live/api/schedule"; // sv200 Azure aura 0 while Worker 8: mirror fallback
 const FLY_API = "https://ovogoal.pages.dev/api/v2/flyembed2.json";
 // BinTV's old JSON API (api.bintv.link) is dead — it does not even
 // answer (verified 7 Dec 2026). The current BinTV app
@@ -7426,7 +7427,15 @@ async function collectAuraSports() {
     return staleEntries(auraMemo.out, auraMemo.ts);
   let rows;
   try {
-    rows = parseAuraSportsSchedule(await fetchJson(AURASPORTS_API, 5000));
+    // sv200: Azure egress intermittently yields aura 0 while
+    // Worker has servers — race primary + mirror, first
+    // plausible schedule wins.
+    const _auraFetch = async (u) => {
+      const r = parseAuraSportsSchedule(await fetchJson(u, 7000));
+      if (r.length < 10) throw new Error("implausible aurasports payload " + r.length);
+      return r;
+    };
+    rows = await Promise.any([_auraFetch(AURASPORTS_API), _auraFetch(AURASPORTS_API_MIRROR)]);
     if (rows.length < 10)
       throw new Error("implausible aurasports payload " + rows.length);
   } catch (e) {
