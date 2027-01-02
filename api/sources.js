@@ -324,7 +324,7 @@ function isAdShellEmbed(url) {
     // tim (*.ddns.net) / ppv (streamer.st) inners carry aclib
     // popunder; aura inner listed (resolve goes native HLS).
     if (h === "offside.st" || h.endsWith(".offside.st") || h === "hls.st" ||
-        h === "frame.embedme.cfd" || h === "streamer.st" ||
+        h === "frame.embedme.cfd" || h === "clappr.embedme.cfd" || h === "streamer.st" || // sv199 aura admin inner
         /^[a-z0-9-]+\.ddns\.net$/.test(h)) return true;
     if (/(^|\.)matchora\.(pro|st)$/.test(h)) return true;
     // fx2 rigiy wrapper + falcon unknown embeds (kingdome/
@@ -606,7 +606,8 @@ async function fetchStrippedPlayer(u, ms) {
       // aura inner 403s unless the referer is offside.st itself
       // (proven 28 Dec 2026); every other shell answers any.
       headers: { "User-Agent": UA, Referer: u.hostname.toLowerCase() === "frame.embedme.cfd"
-        ? "https://offside.st/" : "https://balenshah.tech/" },
+        ? "https://offside.st/" : u.hostname.toLowerCase() === "clappr.embedme.cfd"
+        ? "https://play.aurasportsplayer.cfd/" : "https://balenshah.tech/" }, // sv199 aura inner referer-gated
       signal: ctl.signal,
     });
     if (!r.ok) return null;
@@ -741,9 +742,9 @@ async function serveStrippedPlayer(req, res, rawUrl, opts) {
         // so a future tsMode stamp can still verify in-page.
         ? "script-src https://cdnjs.cloudflare.com https://challenges.cloudflare.com 'unsafe-inline' 'unsafe-eval' blob:; " +
           "worker-src blob:; child-src blob:; frame-src https://challenges.cloudflare.com; object-src 'none'; "
-        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
-          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
-          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
+        : "script-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st https://cdn.jsdelivr.net https://cdn.jwplayer.com https://www.gstatic.com 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; " +
+          "worker-src blob: https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; child-src blob:; " +
+          "frame-src https://ondemand.st https://*.ondemand.st https://damitv.st https://*.damitv.st https://reedstreams.pk https://offside.st https://*.offside.st https://hls.st https://frame.embedme.cfd https://clappr.embedme.cfd https://streamer.st https://*.ddns.net https://rigiy.st https://*.rigiy.st https://kingdome.top https://*.kingdome.top https://streamec.st https://*.streamec.st https://dlstreams.pk https://emb.apl126.xyz https://emb.apl124.xyz https://sportsonliinne.click https://*.sportsonliinne.click https://falconstreams.st https://*.falconstreams.st; object-src 'none'; ") +
       "connect-src https: wss:; media-src https: blob: data:; " +
       "img-src https: data: blob:; style-src https: 'unsafe-inline'; font-src https: data:; " +
       "frame-ancestors https://balenshah.tech https://www.balenshah.tech https://aayushlife.live https://www.aayushlife.live tauri://localhost http://tauri.localhost https://tauri.localhost");
@@ -2390,7 +2391,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
           const id=s.kind==='aura'?String(s.ref).split('/').pop():new URL(String(s.ref)).pathname.split('/')[3]||'';
           if(!/^[A-Za-z0-9._-]{1,80}$/.test(id)) throw new Error('bad aura id');
           const r=await fetchGuarded(s.kind==='aura'?String(s.ref):'https://frame.embedme.cfd/offside/'+id,
-            {headers:{'User-Agent':UA,Referer:String(s.ref)}},3500,65536);
+            {headers:{'User-Agent':UA,Referer:s.kind==='aura'?'https://play.aurasportsplayer.cfd/':String(s.ref)}},3500,65536); // sv199
           const body=r.ok?await r.text():'';
           const title=((body.match(/"title"\s*:\s*"([^"]+)"/)||[])[1]||'');
           if(/\bvs\.?\b/i.test(title)&&home&&away){
@@ -3719,6 +3720,12 @@ function validateResolveInput(kind, ref, iframeUrl) {
       return u && u.hostname === "rigiy.st" &&
         /^\/event\/[A-Za-z0-9_-]{1,160}$/.test(u.pathname)
         ? { ref, iframeUrl: "" } : null;
+    }
+    case "aura": {
+      // sv199: was missing -> resolve 400 bad-resolve, manual tap dead.
+      const u = parsePublicUrl(ref, true);
+      return u && u.hostname === "clappr.embedme.cfd" &&
+        /^\/clappr\/espn-\d+$/.test(u.pathname) ? { ref, iframeUrl: "" } : null;
     }
     case "ppv":
     case "huri":
@@ -7421,13 +7428,15 @@ async function collectAuraSports() {
       return staleEntries(auraMemo.out, auraMemo.ts);
     throw e;
   }
-  const checked = await mapLimit(rows, 8, async (r) => {
-    if (r.status === "live" &&
-        !(await auraInnerPlayable(r.espnId, r.home, r.away)))
-      return null; // listed live must play: dead inner = unlisted
-    return r;
-  });
-  const out = checked.filter(Boolean).map((r) => ({
+  // sv199: do NOT inner-probe every live row here. On Worker
+  // egress/budget those probes false-failed and unlisted ALL
+  // live aura (upcoming aura appeared, live aura 0, Arsenal
+  // missing) while local/Azure probes passed. Schedule
+  // admin+live is programme proof; finalize probeSet/
+  // dropDeadEmbedUrls probes the aura server in top6 and
+  // listed-live-must-play hides a card whose only server is
+  // manual/dead — playability still gated, not assumed.
+  const out = rows.map((r) => ({
     home: r.home, away: r.away, league: r.league, sport: r.sport,
     startTs: r.startTs, status: r.status,
     ...entryLogos(r.poster, r.homeLogo, r.awayLogo),
