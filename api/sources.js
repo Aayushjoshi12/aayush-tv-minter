@@ -1247,6 +1247,11 @@ const FB_API = "https://mret.balenshah.tech/footybite-api";
 const TAIFOOD_API = "https://exknczgc-node-js-cinesrc-mint-uppcode.apps-6.websson.cloud";
 const STRMFREE_API = "https://strmfree.pk/api/v1/streams";
 const PPV_API = "https://api.ppv.st/api/streams";
+// sv197 verified mirror: sportsbite board is the same catalog
+// (111/111 common ids, same uri_name; iframe redacted to "/").
+// Failover only: iframe reconstructed as streamer.st/embed/<uri_name>,
+// which matched the primary iframe for 111/111 common rows.
+const PPV_MIRROR_API = "https://sportsbite.org/api/board/streams";
 const REED_API = "https://fixtures.st/api/streams"; // Reedstreams public API, no key, ACAO *, s-maxage=15
 const PIT_API = "https://pitsport.st/api/v1";
 const OFFSIDE_API = "https://offside.st/api/v1/public/matches?status=all";
@@ -2584,7 +2589,7 @@ async function dropDeadEmbedUrls(sources, home, away, sport, listMode) {
   // black/empty card or a wrong-match auto winner.
   if (demoted.length)
     return diverseCap(demoted,6,2).map((x) => ({
-      ...annotateProof(x.s, 3, false), channel: true, manualOnly: true, auto: false, unresolved: true }));
+      ...annotateProof(x.s, 3, false), channel: true, manualOnly: true, auto: false, programmeProven: false, unresolved: true }));
   return [];
 }
 async function probeEmbedHosts(listMode) {
@@ -3003,7 +3008,8 @@ function annotateProof(src, tier, native) {
   // on the public payload after internal fields are stripped.
   const ck = ckFor(src);
   if (ck) out.ck = ck;
-  if (src && src.channel) { out.channel = true; out.manualOnly = true; out.auto = false; }
+  if (src && src.channel) { out.channel = true; out.manualOnly = true; out.auto = false;
+    delete out.programmeProven; } // sv197 demoted copy must not resurrect auto on site
   return out;
 }
 function numOrNull(v) {
@@ -3187,7 +3193,7 @@ async function readCapped(res, maxBytes, ctrl) {
 // is never read the deadline aborts it) and are size-capped.
 // Callers keep using .ok/.status/.url/.headers/.text()/.json()/
 // .arrayBuffer() exactly as before.
-function wrapResponse(res, ctrl, maxBytes, timer) {
+function wrapResponse(res, ctrl, maxBytes, timer, finalUrl) {
   let bytesP = null;
   const bytes = () =>
     bytesP ||
@@ -3196,7 +3202,7 @@ function wrapResponse(res, ctrl, maxBytes, timer) {
   return {
     ok: res.ok,
     status: res.status,
-    url: res.url,
+    url: finalUrl || res.url, // sv197 manual redirects: res.url is the first hop
     headers: res.headers,
     text: decode,
     json: async () => JSON.parse(await decode()),
@@ -3246,7 +3252,7 @@ async function fetchGuarded(url, init, timeoutMs, maxBytes, validate) {
         }
         continue;
       }
-      return wrapResponse(res, ctrl, maxBytes, timer);
+      return wrapResponse(res, ctrl, maxBytes, timer, current);
     }
     throw new Error("Too many redirects");
   } catch (e) {
@@ -3321,6 +3327,19 @@ async function fetchText(url, ms, maxBytes) {
 async function fetchJson(url, ms) {
   const text = await fetchText(url, ms);
   return JSON.parse(text);
+}
+// sv197: text + final origin after redirects (Daddy domain drift:
+// thedaddy.li -> dlstreams.pk; refs must be emitted on the final
+// origin, not a stale dlhd.st hop).
+async function fetchTextWithUrl(url, ms, maxBytes) {
+  const r = await fetchGuarded(
+    url,
+    { headers: { "User-Agent": UA, Accept: "*/*" } },
+    ms || FETCH_MS,
+    maxBytes || 8 * 1024 * 1024
+  );
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return { text: await r.text(), url: r.url || url };
 }
 
 function timed(promise) {
@@ -5575,14 +5594,22 @@ async function collectStreamfree() {
   return out;
 }
 
-async function collectPpv() {
-  const data = await fetchJson(PPV_API);
+function ppvEntries(data, reconstruct) {
   const groups = Array.isArray(data && data.streams) ? data.streams : [];
   const out = [];
   for (const g of groups) {
     for (const s of g.streams || []) {
-      if (!s || s.always_live || !s.iframe) continue;
-      if (isLandingEmbedUrl(s.iframe)) continue; // homepage, not a player
+      if (!s || s.always_live) continue;
+      // sv197 mirror rows redact iframe to "/"; uri_name is the
+      // exact embed slug (verified 111/111 vs primary).
+      let iframe = String(s.iframe || "");
+      if (reconstruct && (!iframe || iframe === "/")) {
+        const uri = String(s.uri_name || "").replace(/^\/+|\/+$/g, "");
+        if (!/^[a-z0-9][a-z0-9/_-]*$/i.test(uri) || uri.includes("..")) continue;
+        iframe = "https://streamer.st/embed/" + uri;
+      }
+      if (!iframe || iframe === "/") continue;
+      if (isLandingEmbedUrl(iframe)) continue; // homepage, not a player
       const teams = splitVs(String(s.name || "").replace(/\s+vs\.\s+/i, " vs ")) ||
         splitAtFixture(String(s.name || ""));
       if (!teams) continue;
@@ -5599,8 +5626,8 @@ async function collectPpv() {
         status,
         ...entryLogos(s.poster, s.home_logo || s.homeLogo,
           s.away_logo || s.awayLogo),
-        src: { kind: "ppv", ref: String(s.iframe), quality: "HD",
-          ...(() => { const slug = String(s.iframe)
+        src: { kind: "ppv", ref: iframe, quality: "HD",
+          ...(() => { const slug = iframe
               .replace(/^https?:\/\/[^/]+\/embed\//, "").replace(/\/+$/, "");
             return slug && !/\d{4}-\d{2}-\d{2}/.test(slug) &&
               !/^f1\/\d{4}\//.test(slug)
@@ -5611,7 +5638,7 @@ async function collectPpv() {
       // mints + proxies it (1080p, no ads). The slug is the embed
       // path after /embed/ (channel slug or sport/date/teams).
       try {
-        const iu = new URL(String(s.iframe));
+        const iu = new URL(iframe);
         if (/(^|\.)taifood-blog\.asia$/i.test(iu.hostname)) {
           const slug = iu.pathname.replace(/^\/embed\//, "").replace(/\/+$/, "");
           if (slug) {
@@ -5623,7 +5650,7 @@ async function collectPpv() {
               startTs: startsAt,
               status,
               ...entryLogos(s.poster),
-              src: { kind: "taifood", ref: slug, quality: "HD", iframe: String(s.iframe),
+              src: { kind: "taifood", ref: slug, quality: "HD", iframe,
                 ...(!/\d{4}-\d{2}-\d{2}/.test(slug) && !/^f1\/\d{4}\//.test(slug)
                   ? { _channel: slug.replace(/[-_]+/g, " ") } : {}) },
             });
@@ -5633,6 +5660,19 @@ async function collectPpv() {
     }
   }
   return out;
+}
+
+async function collectPpv() {
+  try {
+    const out = ppvEntries(await fetchJson(PPV_API), false);
+    if (out.length >= 10) return out;
+    throw new Error("ppv implausible payload " + out.length);
+  } catch (e) {
+    // Verified mirror failover only (see PPV_MIRROR_API).
+    const out = ppvEntries(await fetchJson(PPV_MIRROR_API), true);
+    if (!out.length) throw e;
+    return out;
+  }
 }
 
 // Reedstreams / fixtures.st (29 Dec 2026 probe): one GET returns
@@ -6246,70 +6286,153 @@ async function collectS4u() {
   return out;
 }
 
-async function collectDaddy() {
-  const html = await fetchText(DADDY_HOME);
+// sv197 Daddy sport mapping: emoji first, league/title keyword
+// fallback, unknown is "" (Other) — never default rugby/volleyball/
+// etc. to football (58/300 channel rows were mislabelled).
+function daddySportForTitle(rawTitle, league) {
+  const t = String(rawTitle || "");
+  const emoji = [
+    ["⚽", "football"], ["🏀", "basketball"], ["🏒", "hockey"],
+    ["🏉", "rugby"], ["🎾", "tennis"], ["🏏", "cricket"],
+    ["🏐", "volleyball"], ["🏈", "american-football"],
+    ["🤾", "handball"], ["🥊", "fighting"], ["🥋", "fighting"],
+    ["⚾", "baseball"], ["🤽", "water-polo"], ["🎯", "darts"],
+    ["🏁", "motorsport"], ["🏎", "motorsport"], ["⛷", "winter-sports"],
+    ["🎿", "winter-sports"], ["⛸", "winter-sports"], ["🚴", "cycling"],
+    ["🐎", "horse-racing"], ["🏇", "horse-racing"], ["🥍", "lacrosse"],
+    ["🎱", "snooker"], ["🏓", "table-tennis"], ["🏸", "badminton"],
+    ["⛳", "golf"], ["🏌", "golf"], ["🏊", "swimming"],
+  ];
+  for (const [e, sport] of emoji) if (t.includes(e)) return sport;
+  const hint = (t + " " + String(league || "")).toLowerCase();
+  if (/\bsoccer\b|premier league|la ?liga|bundesliga|serie a|ligue 1|champions league/.test(hint)) return "football";
+  if (/\bnba\b|basketball|euroleague/.test(hint)) return "basketball";
+  if (/\bnhl\b|ice hockey/.test(hint)) return "hockey";
+  if (/\bnfl\b|american football|ncaa football/.test(hint)) return "american-football";
+  if (/rugby/.test(hint)) return "rugby";
+  if (/cricket/.test(hint)) return "cricket";
+  if (/tennis/.test(hint)) return "tennis";
+  if (/volleyball/.test(hint)) return "volleyball";
+  if (/handball/.test(hint)) return "handball";
+  if (/boxing|\bmma\b|\bufc\b/.test(hint)) return "fighting";
+  if (/baseball|\bmlb\b/.test(hint)) return "baseball";
+  if (/darts/.test(hint)) return "darts";
+  if (/snooker/.test(hint)) return "snooker";
+  if (/golf/.test(hint)) return "golf";
+  if (/formula|motorsport|grand prix/.test(hint)) return "motorsport";
+  if (/cycling|cyclo/.test(hint)) return "cycling";
+  if (/ski|biathlon|snowboard/.test(hint)) return "winter-sports";
+  if (/lacrosse/.test(hint)) return "lacrosse";
+  return "";
+}
+function cleanDaddyTeam(name) {
+  return decodeEntities(String(name || ""))
+    .replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF\uFE0F\u{E0020}-\u{E007F}]/gu, " ")
+    .replace(/\s+/g, " ").trim();
+}
+// Title shapes: "<emoji> <league> : A vs B HH:MM" and
+// "<emoji> <country> - <league> – A vs B HH:MM" (UK/GMT time).
+function parseDaddyTitle(rawTitle) {
+  const raw = decodeEntities(String(rawTitle || "")).replace(/&amp;/g, "&");
+  const timeM = raw.match(/\s+(\d{1,2}):(\d{2})\s*$/);
+  let startTs = timeM ? parseUtcTimeToday(timeM[1] + ":" + timeM[2]) : null;
+  if (startTs) {
+    const now = Math.floor(Date.now() / 1000);
+    if (startTs < now - 3 * 3600) startTs += 24 * 3600;
+  }
+  const noTime = raw.replace(/\s+\d{1,2}:\d{2}\s*$/, "").trim();
+  let league = "", fixture = noTime;
+  if (noTime.includes(":")) {
+    league = noTime.slice(0, noTime.lastIndexOf(":"));
+    fixture = noTime.slice(noTime.lastIndexOf(":") + 1);
+  }
+  fixture = fixture.split("|")[0].trim();
+  const vsm = fixture.match(/(.+?)\s+vs\.?\s+(.+)/i);
+  if (!vsm) return null;
+  let home = vsm[1].trim();
+  const away = cleanDaddyTeam(vsm[2]);
+  if (!league) {
+    // Dash form: strip "<emoji> country - league –" prefix.
+    const parts = home.split(/\s+[–—]\s+/);
+    if (parts.length > 1) {
+      league = parts.slice(0, -1).join(" – ");
+      home = parts.pop().trim();
+    } else {
+      const dash = home.split(/\s+-\s+/);
+      if (dash.length > 1 && /(league|liga|cup|premiership|championship|serie|division|trophy|playoff|a-league)/i.test(dash.slice(0, -1).join(" - "))) {
+        league = dash.slice(0, -1).join(" - ");
+        home = dash.pop().trim();
+      }
+    }
+  } else {
+    const parts = home.split(/\s+[–—-]\s+/);
+    if (parts.length > 1 && /(cup|final|league|liga|championship|trophy|playoff)/i.test(parts[0]))
+      home = parts.pop().trim();
+  }
+  home = cleanDaddyTeam(home);
+  league = cleanDaddyTeam(league).replace(/^[^A-Za-z0-9]+/, "").trim();
+  if (!home || !away || home.length > 60 || away.length > 60) return null;
+  if (norm(home) === norm(away)) return null;
+  const sport = daddySportForTitle(raw, league);
+  const status = startTs ? statusFor(startTs, null, sport || league) : "live";
+  if (startTs && !status) return null;
+  return { home, away, league, sport, startTs, status };
+}
+function parseDaddySchedule(html, finalUrl) {
+  let origin = "https://dlstreams.pk";
+  try { origin = new URL(finalUrl || origin).origin; } catch {}
   const out = [];
-  // Event blocks carry data-title="<emoji> <league> : <team a> vs
-  // <team b> [| ...] HH:MM" and the channels showing it as
-  // watch.php?id=N links right after. NOTE: the time itself
-  // contains a colon ("12:30"), so the trailing time is stripped
-  // BEFORE taking the text after the last ":" — taking after the
-  // last colon first yields "00" and matches nothing. The time
-  // is UK time (GMT in November = UTC).
   const re = /data-title="([^"]*)"/g;
   let m;
   while ((m = re.exec(html)) !== null) {
-    const rawTitle = m[1].replace(/&amp;/g, "&");
-    const timeM = rawTitle.match(/\s+(\d{1,2}):(\d{2})\s*$/);
-    let startTs = timeM ? parseUtcTimeToday(timeM[1] + ":" + timeM[2]) : null;
-    if (startTs) {
-      const now = Math.floor(Date.now() / 1000);
-      if (startTs < now - 3 * 3600) startTs += 24 * 3600; // tomorrow's early event
-    }
-    const noTime = rawTitle.replace(/\s+\d{1,2}:\d{2}\s*$/, "").trim();
-    const afterColon = noTime.includes(":")
-      ? noTime.slice(noTime.lastIndexOf(":") + 1)
-      : noTime;
-    const beforePipe = afterColon.split("|")[0].trim();
-    const vsm = beforePipe.match(/(.+?)\s+vs\.?\s+(.+)/i);
-    if (!vsm) continue;
-    // A dash before the "vs" is a tournament label, not a team
-    // ("Copa Libertadores final – Palmeiras vs Estudiantes").
-    let home = vsm[1].trim(); { const parts=home.split(/\s+[–—-]\s+/); if(parts.length>1 && /(cup|final|league|liga|championship|trophy|playoff)/i.test(parts[0])) home=parts.pop().trim(); }
-    const away = vsm[2].trim();
-    if (!home || !away || home.length > 60 || away.length > 60) continue;
-    // Sport/league from the title prefix ("🏀 turkey süper ligi :")
-    // so the live-window cap is per-sport, not football for all.
-    const league = noTime.includes(":") ? noTime.slice(0, noTime.lastIndexOf(":")).replace(/^[^\p{L}\p{N}]+/u, "").trim() : "";
-    const sport = /🏀/.test(rawTitle) ? "basketball" : /🏒/.test(rawTitle) ? "hockey" : /🎾/.test(rawTitle) ? "tennis" : /🏏/.test(rawTitle) ? "cricket" : "football";
-    const status = startTs ? statusFor(startTs, null, sport) : "live";
-    if (startTs && !status) continue;
-    // ALL channels showing the event (cap 6), not just the first:
-    // the first channel is often dead client-side ("Not allowed
-    // to stream", Fenerbahce id=1010) while Arena/Sportklub
-    // alternatives on the same event play. Bound the scan to this
-    // event's channels div so ids never bleed from the next event.
+    const parsed = parseDaddyTitle(m[1]);
+    if (!parsed) continue;
+    // Bound scan to this event's channels div (ids/names never
+    // bleed from the next event). Channel NAME is in title/data-ch.
     const tail = html.slice(m.index, m.index + 6000);
     const chanDiv = tail.match(/schedule__channels">([\s\S]*?)<\/div>/);
-    const ids = [...new Set([...(chanDiv ? chanDiv[1] : tail).matchAll(/\/watch\.php\?id=(\d+)/g)].map((x) => x[1]))].filter((id) => +id > 0).slice(0, 6); // id=00 placeholder was attached to 152 matches (18 Dec wrong-match)
-    if (!ids.length) continue;
-    for (const id of ids) {
+    const seen = new Set(), channels = [];
+    for (const a of (chanDiv ? chanDiv[1] : tail).matchAll(
+      /href="\/watch\.php\?id=(\d+)"(?:\s+title="([^"]*)")?/g)) {
+      const id = a[1];
+      if (!(+id > 0) || seen.has(id)) continue;
+      seen.add(id);
+      channels.push({ id, name: decodeEntities(String(a[2] || "")).trim() });
+      if (channels.length >= 6) break;
+    }
+    if (!channels.length) continue;
+    out.push({ ...parsed, origin, channels });
+  }
+  return out;
+}
+let daddyScheduleMemo = { ts: 0, rows: [] };
+async function daddySchedule() {
+  if (Date.now() - daddyScheduleMemo.ts < 5 * 60 * 1000 && daddyScheduleMemo.rows.length)
+    return daddyScheduleMemo.rows;
+  try {
+    const { text, url } = await fetchTextWithUrl(DADDY_HOME, 8000, 2 * 1024 * 1024);
+    const rows = parseDaddySchedule(text, url);
+    if (rows.length) daddyScheduleMemo = { ts: Date.now(), rows };
+    return rows.length ? rows : daddyScheduleMemo.rows;
+  } catch { return daddyScheduleMemo.rows; }
+}
+async function collectDaddy() {
+  const rows = await daddySchedule();
+  const out = [];
+  for (const ev of rows) {
+    for (const ch of ev.channels) {
       out.push({
-        home,
-        away,
-        league,
-        sport,
-        startTs,
-        status,
+        home: ev.home, away: ev.away, league: ev.league,
+        sport: ev.sport, startTs: ev.startTs, status: ev.status,
         src: {
           kind: "iframe",
-          // dlhd stream page (7 Dec 2026): dembed.st direct embed
-          // now serves "Not allowed to stream" in the user's Chrome
-          // for most ids, while dlhd.st/stream/stream-N.php (same
-          // channel id, redirects to thedaddy player) plays picture
-          // tap-tested same night. Sandbox in player blocks its ads.
-          ref: "https://dlhd.st/stream/stream-" + id + ".php",
+          // Final origin (dlstreams.pk today), not dlhd.st hop.
+          // Still captcha-hidden by hideAdServer; leg stays
+          // uncollected, schedule is CDN programme proof below.
+          ref: ev.origin + "/stream/stream-" + ch.id + ".php",
           quality: "",
+          ...(ch.name ? { _channel: ch.name } : {}),
+          _programme: ev.home + " vs " + ev.away,
         },
       });
     }
@@ -6500,10 +6623,16 @@ async function collectCdnlivetv() {
   // football matches, and that is the honest outcome.
   // Event times are "YYYY-MM-DD HH:MM", read as UTC (an NFL
   // 01:15 start is the Sunday 20:15 US game).
-  const [data, proofRows, channelData] = await Promise.all([
+  // sv197: free-plan event->channel mapping is empty upstream
+  // (282 events, channels:[] for all). Programme proof now comes
+  // from S4U watch labels AND the Daddy schedule (event -> named
+  // channels, 66/282 exact-pair events with an online CDN channel
+  // at probe). Channel attached only on exact pair + online mint.
+  const [data, proofRows, channelData, daddyRows] = await Promise.all([
     fetchJson(CDNLIVE_EVENTS),
     s4uProof().catch(() => []),
     fetchJson(CDNLIVE_CHANNELS).catch(() => null),
+    daddySchedule().catch(() => []),
   ]);
   const channelNames = ((channelData && channelData.channels) || [])
     .filter((c) => c && String(c.status || "").toLowerCase() === "online")
@@ -6521,21 +6650,37 @@ async function collectCdnlivetv() {
       if (!Array.isArray(evs)) continue;
       for (const ev of evs) {
         if (!ev || typeof ev !== "object") continue;
-        const home = String(ev.homeTeam || "").trim();
-        const away = String(ev.awayTeam || "").trim();
+        const home = cleanDaddyTeam(ev.homeTeam || "");
+        const away = cleanDaddyTeam(ev.awayTeam || "");
         if (!home || !away) continue;
+        const sp0 = String(ev.start || "").split(" ");
+        const ep0 = String(ev.end || "").split(" ");
+        const startTs0 = sp0.length === 2 ? parseUtcDateTime(sp0[0], sp0[1]) : null;
+        const endsAt0 = ep0.length === 2 ? parseUtcDateTime(ep0[0], ep0[1]) : null;
         let channels = Array.isArray(ev.channels) ? ev.channels : [];
-        let programme = "";
+        let programme = "", programmeProof = "";
         if (!channels.length) {
-          const proof = proofRows.find((r) =>
+          const pair = (r) =>
             (namesMatch(r.home, home) && namesMatch(r.away, away)) ||
-            (namesMatch(r.home, away) && namesMatch(r.away, home)));
-          if (proof) {
-            programme = home + " vs " + away;
-            channels = proof.labels
+            (namesMatch(r.home, away) && namesMatch(r.away, home));
+          const labelSources = [];
+          const s4u = proofRows.find(pair);
+          if (s4u) labelSources.push(["s4u-schedule", s4u.labels]);
+          const daddy = daddyRows.find((r) => pair(r) &&
+            !sportsConflict(cat, ev.tournament || "", r.sport, r.league) &&
+            !(startTs0 && r.startTs && Math.abs(r.startTs - startTs0) > 3 * 3600));
+          if (daddy) labelSources.push(["daddy-schedule",
+            daddy.channels.map((c) => c.name).filter(Boolean)]);
+          for (const [kind, labels] of labelSources) {
+            const mapped = [...new Set(labels
               .map((label) => cdnChannelForLabel(label, channelNames))
-              .filter(Boolean)
-              .map((channel_name) => ({ channel_name, channel_code: "" }));
+              .filter(Boolean))];
+            if (!mapped.length) continue;
+            programme = home + " vs " + away;
+            programmeProof = kind;
+            channels = mapped.map((channel_name) =>
+              ({ channel_name, channel_code: "" }));
+            break;
           }
         }
         if (onlineSet.size) {
@@ -6559,12 +6704,7 @@ async function collectCdnlivetv() {
           });
         }
         if (!channels.length) continue;
-        const sp = String(ev.start || "").split(" ");
-        const ep = String(ev.end || "").split(" ");
-        const startTs =
-          sp.length === 2 ? parseUtcDateTime(sp[0], sp[1]) : null;
-        const endsAt =
-          ep.length === 2 ? parseUtcDateTime(ep[0], ep[1]) : null;
+        const startTs = startTs0, endsAt = endsAt0;
         const status = startTs ? statusFor(startTs, endsAt, cat) : "live";
         if (startTs && !status) continue;
         // Cap at 3 channels per event: an NFL game maps 15+
@@ -6596,7 +6736,13 @@ async function collectCdnlivetv() {
               kind: "cdnlivetv",
               ref: cname + "||" + ccode,
               quality: "720p", _channel: cname,
-              ...(programme ? { _programme: programme } : {}),
+              ...(programme ? { _programme: programme,
+                _programmeProof: programmeProof,
+                _proofStart: startTs || Math.floor(Date.now() / 1000),
+                _proofUntil: (endsAt && startTs && endsAt > startTs)
+                  ? endsAt
+                  : (startTs || Math.floor(Date.now() / 1000)) + slotSecForSport(cat),
+                programmeProven: true } : {}),
               ...(starCricketProofFields(cname, home, away, cat + " " + (ev.tournament || ""), startTs, endsAt) || {}),
               // No iframe fallback: the player page plays the
               // same (possibly provider-capped) playlist behind
@@ -7701,6 +7847,8 @@ function dedupeSources(list) {
       if (s.native === true) kept.native = true;
       if (kept.segmentProven === true || s.segmentProven === true)
         kept.segmentProven = true;
+      if (s.programmeProven === true) kept.programmeProven = true; // sv197
+      if (kept._conflict) delete kept.programmeProven;
       // sv194: demotion clears ONLY for exact-auto proof
       // (event-ref / segment / schedule), never shell proof<=2
       // and never a plain channel stamp (sv193 Sydney).
@@ -7821,7 +7969,7 @@ async function finalizeSources(candidates, home, away, sport, status, listMode) 
   const demoted = capped.filter((x) =>
     identityDemotable(x, home, away, sport));
   return stripInternal(diverseCap(demoted, 6, 2).map((x) => ({
-    ...annotateProof(x, 3, false), channel: true, manualOnly: true, auto: false })));
+    ...annotateProof(x, 3, false), channel: true, manualOnly: true, auto: false, programmeProven: false })));
 }
 function sortProofRank(list) {
   // Served order mirror for merges that bypass dropDeadEmbedUrls:
@@ -7876,9 +8024,8 @@ function isDaddy(src) {
   return (
     src &&
     src.kind === "iframe" &&
-    (String(src.ref || "").indexOf("https://thedaddy.li/stream/") === 0 ||
-      String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0 ||
-      String(src.ref || "").indexOf("https://dlhd.st/stream/") === 0)
+    (/^https:\/\/(thedaddy\.[a-z]+|dlhd\.st|dlstreams\.(pk|com))\/stream\//.test(String(src.ref || "")) ||
+      String(src.ref || "").indexOf("https://dembed.st/premiumtv/") === 0)
   );
 }
 
@@ -7988,7 +8135,7 @@ function eventRefProof(src,home,away){
 function exactAutoProof(src,home,away){
   if(!src||src._conflict) return false;
   if(src.segmentProven===true||src.proof===0) return true;
-  if(src._programmeProof) return true;
+  if(src._programmeProof||src.programmeProven===true) return true;
   return eventRefProof(src,home,away);
 }
 function hasProgrammeProof(src,home,away,sport){
@@ -8008,7 +8155,16 @@ function hasProgrammeProof(src,home,away,sport){
       typeof src._proofUntil==='number'&&nowS<=src._proofUntil+30*60&&
       (typeof src._proofStart!=='number'||nowS>=src._proofStart-45*60);
   }
-  if(src._programmeProof) return true;
+  if(src._programmeProof){
+    // sv197 schedule proof (daddy/s4u) is window-bound: channel
+    // rolls to next programme after the slot, proof expires.
+    if(/^(daddy|s4u)-schedule$/.test(src._programmeProof)){
+      const nowS=Math.floor(Date.now()/1000);
+      if(typeof src._proofUntil==='number'&&nowS>src._proofUntil+30*60) return false;
+      if(typeof src._proofStart==='number'&&nowS<src._proofStart-45*60) return false;
+    }
+    return true;
+  }
   return eventRefProof(src,home,away)||!ch0;
 }
 function refNamesFixture(src,home,away){
@@ -8073,7 +8229,7 @@ function applyConflictDemotion(matches){
     const clean=(m.sources||[]).filter((src)=>!conflicted.includes(src));
     if(clean.some((src)=>!src.channel||exactAutoProof(src,m.home,m.away))) m.sources=clean; // sv194
     else m.sources=diverseCap(sortProofRank([...clean,
-      ...conflicted.map((src)=>({...src,proof:3,channel:true,manualOnly:true,auto:false,
+      ...conflicted.map((src)=>({...src,proof:3,channel:true,manualOnly:true,auto:false,programmeProven:false,
         unresolved:true}))]),6,2);
   }
   return (matches||[]).filter((m)=>m.sources&&m.sources.length);
@@ -8114,6 +8270,7 @@ function dropChannelFeeds(sources) {
     // above; capping at 4 would silently remove servers.
     if (isChannelFeed(s) && s.kind !== "offside" && s.kind !== "falcon" &&
         !(s.kind === "huri" && s._programme) && // sv195 event-row huri: no rank-11 demotion (auto still exact-proof gated)
+        !(s.kind === "cdnlivetv" && (s._programmeProof || s.programmeProven)) && // sv197 schedule-proven CDN native: no rank-11/cap
         s._programmeProof !== "motorsport-schedule") {
       if (channelKept >= 4) continue;
       channelKept++;
@@ -8620,6 +8777,18 @@ async function verifyMergedLiveCached(home, away, league, sport) {
   verifyMemo.set(key, { at: Date.now(), v });
   return v;
 }
+// sv197 listed-live-must-play gate (user 2 Jan 22:00: live game
+// must play, otherwise it shouldn't be there): a LIVE card lists
+// only with at least one auto-eligible server (not manualOnly/
+// channel/auto:false). Upcoming cards keep manual servers — they
+// may gain an exact server by kickoff. Single-match path is
+// unchanged (direct tap/deep link still tries manual servers).
+function listedLivePlayable(matches) {
+  return (matches || []).filter((m) =>
+    !m || m.status !== "live" ||
+    (m.sources || []).some((x) => x && !x.manualOnly && !x.channel &&
+      x.auto !== false));
+}
 async function revalidateSnapshot(data, listMode, builtAt) {
   const now = Date.now();
   // Age truth (§2): snapshotAt = oldest contributing data
@@ -8656,7 +8825,7 @@ async function revalidateSnapshot(data, listMode, builtAt) {
     })).filter((m) => m.sources && m.sources.length > 0 && m.status !== "finished" && m.status !== "FT");
     // §3c: upcoming->live promotion re-runs conflict marking
     // with live status as of now (ck/ref claims, sport slot).
-    return { ...data, matches: applyConflictDemotion(matches), ...stamp };
+    return { ...data, matches: listedLivePlayable(applyConflictDemotion(matches)), ...stamp };
   }
   if (data && Array.isArray(data.sources)) {
     let status = finalStatus(data.status, data.startTs, data.sources, (data.league || "") + " " + (data.sport || ""));
@@ -8942,10 +9111,10 @@ let peerMergeMemo = { key: "", ts: 0, out: null };
 // not programme proof here (Sydney wrong programme auto).
 function peerSource(x, pm) {
   if (!x.channel && !x.manualOnly && x.auto !== false &&
-      eventRefProof(x, pm.home, pm.away))
+      (x.programmeProven === true || eventRefProof(x, pm.home, pm.away)))
     return { ...x, _programme: pm.home + " vs " + pm.away };
   return (x.ck || x.channel || isChannelFeed(x))
-    ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, unresolved: true,
+    ? { ...x, _peerChannel: true, channel: true, manualOnly: true, auto: false, programmeProven: false, unresolved: true,
         proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3) }
     : x;
 }
@@ -9533,10 +9702,10 @@ async function sourcesHandler(req, res) {
             probeSetFor(union), home, away, qExtra.sport || peer.sport || "");
           sources = probed.length ? stripInternal(probed)
             : diverseCap(sortProofRank(stripInternal(union.map((x) =>
-                x._peerChannel ? { ...x, proof: 3, channel: true, manualOnly: true, auto: false } : x))), 6, 2);
+                x._peerChannel ? { ...x, proof: 3, channel: true, manualOnly: true, auto: false, programmeProven: false } : x))), 6, 2);
         } else {
           sources = diverseCap(sortProofRank(stripInternal(union.map((x) =>
-            x._peerChannel ? { ...x, proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3), channel: true, manualOnly: true, auto: false, unresolved: true } : x))), 6, 2);
+            x._peerChannel ? { ...x, proof: Math.max(typeof x.proof === "number" ? x.proof : 3, 3), channel: true, manualOnly: true, auto: false, programmeProven: false, unresolved: true } : x))), 6, 2);
         }
         fillLogos(built.out, peer,
           namesMatch(home, peer.away) && namesMatch(away, peer.home) &&
@@ -9599,7 +9768,8 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
   huriGridPath, huriDataChunk, huriFeedConstants, huriLinks, rewriteTvappPlaylist, stripTsPrefix, tvSegUrlOk, conflictClash,
   cdnlivetvStateFrom,
-  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion, diverseCap };
+  stabilizeSnapshot, LIST_TTL_MS, annotateProof, peerSource, hasProgrammeProof, eventRefProof, exactAutoProof, dedupeSources, applyConflictDemotion, diverseCap,
+  daddySportForTitle, parseDaddyTitle, parseDaddySchedule, ppvEntries, listedLivePlayable, isDaddy };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};

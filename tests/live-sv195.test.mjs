@@ -35,10 +35,10 @@ test("sv195 stale is snapshot age only, degraded separate",async()=>{
 });
 test("sv195 markers",()=>{
  const idx=fs.readFileSync(new URL("../worker/src/index.js",import.meta.url),"utf8");
- assert.match(idx,/BUILD = "sv196"/);
+ assert.match(idx,/BUILD = "sv197"/);
  const site=process.env.HOME+"/workspace/live-sv194/site/";
- assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=59/);
+ assert.match(fs.readFileSync(site+"streams.html","utf8"),/__streamsSv=60/);
  assert.match(fs.readFileSync(site+"streams.html","utf8"),/sv195 huri top6/);
- assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102m/);
+ assert.match(fs.readFileSync(site+"stream.html","utf8"),/20270102n/);
  assert.match(fs.readFileSync(site+"stream.html","utf8"),/case 'huri': return 5\.5/);
 });
