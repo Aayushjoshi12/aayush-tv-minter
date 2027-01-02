@@ -385,7 +385,13 @@ function adStrippedPlayerUrl(url) {
     q.set("phost", u.hostname);
     q.set("ppath", u.pathname);
     if (!q.has("nopop")) q.set("nopop", "1");
-    return PLAYER_PROXY_BASE + "/api/sources?" + q.toString();
+    // sv199: aura clappr player via Worker (manifest open,
+    // segments direct+decoder; no IP-bound mint). Azure pin
+    // served bad-player-url while Azure lags sv199 deploy.
+    const base = u.hostname.toLowerCase() === "clappr.embedme.cfd"
+      ? "https://aayush-tv-minter.aayushjoshi592.workers.dev"
+      : PLAYER_PROXY_BASE;
+    return base + "/api/sources?" + q.toString();
   } catch {
     return PLAYER_PROXY_BASE + "/api/sources?player=1&u=" + encodeURIComponent(String(url));
   }
