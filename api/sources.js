@@ -6654,22 +6654,38 @@ function staleEntries(list, ts) {
 // Discover feed path + key from the site's own bundles:
 // homepage -> GameGrid script -> its data.<hash>.js import ->
 // adjacent `/live/*.bin` path and 44-char base64 key constants.
-async function discoverHuribatas() {
-  const home = await fetchText(HURI_ORIGIN + "/", 2500, 512 * 1024);
-  const gg = home.match(/src="(\/_astro\/GameGrid[^"]+\.js)"/);
-  if (!gg) throw new Error("huri grid script not found");
-  const grid = await fetchText(HURI_ORIGIN + gg[1], 2500, 256 * 1024);
-  const dm = grid.match(/from"\.\/(data\.[^"]+\.js)"/);
-  if (!dm) throw new Error("huri data chunk not found");
-  const bundle = await fetchText(
-    HURI_ORIGIN + "/_astro/" + dm[1], 2500, 512 * 1024);
-  let m = bundle.match(
+function huriGridPath(home) {
+  const m = String(home || "").match(
+    /(?:src|href)\s*=\s*["'](\/_astro\/GameGrid[^"']+\.js)["']/);
+  return m ? m[1] : null;
+}
+function huriDataChunk(grid) {
+  const m = String(grid || "").match(
+    /from\s*["']\.\/(data\.[^"']+\.js)["']/);
+  return m ? m[1] : null;
+}
+function huriFeedConstants(bundle) {
+  const text = String(bundle || "");
+  let m = text.match(
     /`(\/live\/[^`]*\.bin)`\s*,\s*[A-Za-z_$][\w$]*\s*=\s*`([A-Za-z0-9+/]{43}=)`/);
   if (!m) {
-    const p = bundle.match(/`(\/live\/[^`]*\.bin)`/);
-    const k = bundle.match(/`([A-Za-z0-9+/]{43}=)`/);
+    const p = text.match(/`(\/live\/[^`]*\.bin)`/);
+    const k = text.match(/`([A-Za-z0-9+/]{43}=)`/);
     if (p && k) m = [null, p[1], k[1]];
   }
+  return m ? { path: m[1], keyB64: m[2] } : null;
+}
+async function discoverHuribatas() {
+  const home = await fetchText(HURI_ORIGIN + "/", 2500, 512 * 1024);
+  const gg = huriGridPath(home);
+  if (!gg) throw new Error("huri grid script not found");
+  const grid = await fetchText(HURI_ORIGIN + gg, 2500, 256 * 1024);
+  const dm = huriDataChunk(grid);
+  if (!dm) throw new Error("huri data chunk not found");
+  const bundle = await fetchText(
+    HURI_ORIGIN + "/_astro/" + dm, 2500, 512 * 1024);
+  const fc = huriFeedConstants(bundle);
+  const m = fc ? [null, fc.path, fc.keyB64] : null;
   if (!m) throw new Error("huri feed constants not found");
   const key = Buffer.from(m[2], "base64");
   if (key.length !== 32) throw new Error("huri key length");
@@ -6821,7 +6837,14 @@ async function collectHuribatas() {
       seenEntry.add(key);
       out.push({
         home, away, league, sport: g.sport, startTs, status,
+        // Event-row assignment is programme proof (2 Jan 2027):
+        // without it, a channel-labelled link became a generic
+        // channel feed and identityOk rejected it unless the
+        // embed URL itself named the fixture — huri=0 even when
+        // links were published. _channel stays for conflict
+        // demotion when one channel is claimed by two fixtures.
         src: { kind: "huri", ref: link.url, quality: link.quality, iframe: link.url,
+          _programme: home + " vs " + away,
           ...(link.channel ? { _channel: link.channel } : {}) },
       });
     }
@@ -9323,7 +9346,8 @@ module.exports._test = { dedupeMatchList, competitionInfo, scoreFrom, decorateMa
   medianStart, annotateProof, taxonomyScore, snapshotDegraded, legMemo,
   conflictKey, chanKey, windowsOverlap, identityOk, identityDemotable,
   playerHtmlValid, playerFallback, applyConflictDemotion,
-  revalidateSnapshot, mergePeerList, cacheSet, cacheEntry };
+  revalidateSnapshot, mergePeerList, cacheSet, cacheEntry,
+  huriGridPath, huriDataChunk, huriFeedConstants, huriLinks };
 
 async function buildOut(listMode, home, away, debug, cacheKey, qExtra) {
   const _t0 = Date.now(); const _ph = {};
