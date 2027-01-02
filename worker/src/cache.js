@@ -247,6 +247,33 @@ export function storeDecision(resp, policy, bytes) {
   return { fresh, degraded };
 }
 
+// sv184 §1d edge count/kind guard: cheap regex counts on the
+// materialised bytes, no full JSON.parse on the miss path.
+export function payloadCount(bytes) {
+  const t = new TextDecoder().decode(bytes.subarray(0, 65536));
+  const m = /"total"\s*:\s*(\d+)/.exec(t);
+  if (m) return +m[1];
+  const homes = (t.match(/"home"\s*:/g) || []).length;
+  if (homes) return homes;
+  return (t.match(/"kind"\s*:/g) || []).length;
+}
+export function payloadKindCounts(bytes) {
+  const t = new TextDecoder().decode(bytes);
+  const counts = {};
+  for (const m of t.matchAll(/"kind"\s*:\s*"([a-z0-9]+)"/g))
+    counts[m[1]] = (counts[m[1]] || 0) + 1;
+  return counts;
+}
+function payloadDegraded(bytes, existing) {
+  if (!existing || !(existing.count > 0)) return false;
+  if (payloadCount(bytes) < existing.count * 0.85) return true;
+  const nk = payloadKindCounts(bytes);
+  for (const k of Object.keys(existing.kinds || {}))
+    if (existing.kinds[k] >= 8 && (nk[k] || 0) < existing.kinds[k] * 0.5)
+      return true;
+  return false;
+}
+
 const INFLIGHT_MAX = 200;
 const REFRESH_BACKOFF_MS = 30000;
 
@@ -267,7 +294,7 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
 
   // Run produce() once per key, materialise, maybe store.
   // Resolves {status, headers, bytes, stored} or null on throw.
-  function runOnce(key, policy, produce, ctx, hasExisting) {
+  function runOnce(key, policy, produce, ctx, hasExisting, existing) {
     if (inflight.has(key)) return inflight.get(key);
     if (inflight.size >= INFLIGHT_MAX) {
       // Bound memory under a key-spray: run uncached, unshared.
@@ -286,7 +313,12 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       // Degraded guard: a stale/degraded rebuild must never
       // overwrite a good edge entry (counts flip, then pin).
       // Keep the existing entry; caller serves it / backs off.
-      const degradedKept = !!(decision && decision.degraded && hasExisting);
+      // Count/kind guard mirrors sources.js §1a at the edge:
+      // a fresh-but-shrunk build never overwrites a good entry.
+      const degradedCount = !!(decision && hasExisting && policy.restamp &&
+        payloadDegraded(bytes, existing));
+      const degradedKept = !!((decision && decision.degraded && hasExisting) ||
+        degradedCount);
       if (decision && cache && !degradedKept) {
         const h = new Headers(resp.headers);
         const total = decision.fresh + policy.swr + policy.sie;
@@ -319,15 +351,30 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
   // stale/servedAt computed at build; rewrite them from the
   // stored-at age so a stale copy never claims ageSec:0.
   async function restamped(resp, policy, mark, age) {
-    const headers = browserHeaders(resp, policy, mark, age);
-    if (!policy.restamp) return new Response(resp.body, { status: resp.status, headers });
+    if (!policy.restamp) {
+      const headers = browserHeaders(resp, policy, mark, age);
+      return new Response(resp.body, { status: resp.status, headers });
+    }
     let text = "";
-    try { text = await resp.text(); } catch { return new Response(null, { status: resp.status, headers }); }
-    const ageSec = Math.max(0, Math.round(age));
+    try { text = await resp.text(); }
+    catch {
+      return new Response(null, { status: resp.status,
+        headers: browserHeaders(resp, policy, mark, age) });
+    }
+    // Age truth (§2): ageSec/stale/Age derive from the body's
+    // snapshotAt (oldest data time), never stored-at. Stored-at
+    // only drives fresh/SWR window decisions in serve().
+    const snap = /"snapshotAt"\s*:\s*"([^"]+)"/.exec(text) ||
+      /"dataAt"\s*:\s*"([^"]+)"/.exec(text);
+    const snapMs = snap ? Date.parse(snap[1]) : NaN;
+    const ageSec = Number.isFinite(snapMs)
+      ? Math.max(0, Math.round((now() - snapMs) / 1000))
+      : Math.max(0, Math.round(age));
+    const headers = browserHeaders(resp, policy, mark, ageSec);
     text = text
       .replace(/"ageSec"\s*:\s*\d+/, '"ageSec":' + ageSec)
       .replace(/"stale"\s*:\s*(true|false)/,
-        '"stale":' + (age >= policy.fresh ? "true" : "false"))
+        '"stale":' + (ageSec >= policy.fresh ? "true" : "false"))
       .replace(/"servedAt"\s*:\s*"[^"]*"/,
         '"servedAt":"' + new Date(now()).toISOString() + '"');
     headers.delete("content-length");
@@ -347,11 +394,11 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
     return new Response(mat.bytes, { status: mat.status, headers: h });
   }
 
-  function refreshInBackground(key, policy, produce, ctx) {
+  function refreshInBackground(key, policy, produce, ctx, existing) {
     if (inflight.has(key)) return;
     const lastFail = refreshFailAt.get(key) || 0;
     if (now() - lastFail < REFRESH_BACKOFF_MS) return;
-    const p = runOnce(key, policy, produce, ctx, true).then((mat) => {
+    const p = runOnce(key, policy, produce, ctx, true, existing).then((mat) => {
       if (!mat || mat.error || !mat.stored) refreshFailAt.set(key, now());
       else refreshFailAt.delete(key);
     });
@@ -370,29 +417,38 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
       const storedAt = Number(hit.headers.get("x-atv-stored-at") || 0);
       const fresh = Number(hit.headers.get("x-atv-fresh") || policy.fresh);
       const age = storedAt ? now() / 1000 - storedAt : Infinity;
+      // Existing-entry stats for the count/kind guard, read
+      // from a clone only when a refresh may run (age>=fresh,
+      // restamp routes) so fresh hits stay cheap.
+      let existing = null;
+      if (policy.restamp && age >= fresh) {
+        try {
+          const bytes = new Uint8Array(await hit.clone().arrayBuffer());
+          existing = { count: payloadCount(bytes),
+            kinds: payloadKindCounts(bytes) };
+        } catch { existing = null; }
+      }
       const etag = hit.headers.get("etag");
       const inm = request.headers.get("if-none-match");
       if (etag && inm && inm === etag && age < fresh + policy.swr) {
-        if (age >= fresh) refreshInBackground(key, policy, produce, ctx);
+        if (age >= fresh) refreshInBackground(key, policy, produce, ctx, existing);
         return new Response(null, { status: 304, headers: browserHeaders(hit, policy, "hit", age) });
       }
       if (age < fresh) return restamped(hit, policy, "hit", age);
       if (age < fresh + policy.swr) {
-        refreshInBackground(key, policy, produce, ctx);
+        refreshInBackground(key, policy, produce, ctx, existing);
         return restamped(hit, policy, "stale", age);
       }
       // Stale-if-error window: refresh inline once; on failure
       // (or recent failure backoff) serve the stale copy.
       const lastFail = refreshFailAt.get(key) || 0;
       if (now() - lastFail >= REFRESH_BACKOFF_MS) {
-        const mat = await runOnce(key, policy, produce, ctx, true);
+        const mat = await runOnce(key, policy, produce, ctx, true, existing);
         if (mat && mat.stored) return materialisedResponse(mat, policy, "miss");
         refreshFailAt.set(key, now());
-        if (mat && !mat.error && !mat.degradedKept && mat.status === 200 && mat.bytes.byteLength) {
-          // Fresh but unstoreable (e.g. empty/degraded): serve it
-          // rather than pinning the older stale copy.
-          return materialisedResponse(mat, policy, "miss");
-        }
+        // §1d: fresh-but-unstoreable (empty/degraded/shrunk)
+        // never replaces the stale good copy in SIE either.
+        if (mat && mat.degradedKept) { /* fall through to stale */ }
       }
       const staleHit = await cache.match(key).catch(() => null);
       if (staleHit) return restamped(staleHit, policy, "stale-error", age);
@@ -421,6 +477,13 @@ export function createEdgeCache({ cache, now = Date.now } = {}) {
 // max-age (not s-maxage: s-maxage disables SWR in Workers Cache)
 // in the CDN-only header; browser Cache-Control is untouched.
 export function cdnCacheControl(url, resp) {
+  // §2: upper tier cannot restamp body age (Age:52 + ageSec:0
+  // measured), so Live list/single are always no-store there;
+  // the Worker edge cache below still serves/restamps them.
+  if (url.pathname === "/api/sources" &&
+      (url.searchParams.has("list") ||
+       (url.searchParams.get("home") && url.searchParams.get("away"))))
+    return "no-store";
   const policy = policyFor(url) || staticPolicy(url.pathname);
   const mark = resp.headers.get("x-atv-cache");
   if (!policy || resp.status !== 200 || (mark !== "hit" && mark !== "miss"))

@@ -196,9 +196,13 @@ test("list key: unknown params dropped, limit clamped to paginate cap", () => {
 test("workers-cache gate: public only for stored allowlist hit/miss", () => {
   const r = (mark, status = 200) => new Response("{}", { status,
     headers: mark ? { "x-atv-cache": mark } : {} });
-  assert.match(cdnCacheControl(U("/api/sources?list=1&limit=600"), r("miss")),
-               /^public, max-age=15, stale-while-revalidate=60, stale-if-error=120$/);
-  assert.match(cdnCacheControl(U("/api/sources?list=1"), r("hit")), /^public,/);
+  // sv184 §2: Live list/single always no-store in upper tier
+  // (it cannot restamp body age); other allowlist routes public.
+  assert.equal(cdnCacheControl(U("/api/sources?list=1&limit=600"), r("miss")), "no-store");
+  assert.equal(cdnCacheControl(U("/api/sources?list=1"), r("hit")), "no-store");
+  assert.equal(cdnCacheControl(U("/api/sources?home=A&away=B"), r("miss")), "no-store");
+  assert.match(cdnCacheControl(U("/api/onexbet?mode=scoreboard"), r("miss")),
+               /^public, max-age=5, stale-while-revalidate=10, stale-if-error=15$/);
   for (const [url, resp] of [
     ["/api/sources?list=1", r("bypass-store")],   // empty/degraded/error
     ["/api/sources?list=1", r("stale")],          // old copy not re-pinned
@@ -221,4 +225,53 @@ test("ISO snapshotAt older than 30s shortens fresh (guard was dead)", () => {
   assert.equal(storeDecision(resp, p, body(new Date().toISOString())).fresh, 15);
   assert.equal(storeDecision(resp, p,
     body(new Date(Date.now() - 120000).toISOString())).fresh, 5);
+});
+
+// --- sv184 edge guard / age truth ---
+import { payloadCount } from "../worker/src/cache.js";
+
+test("payloadCount: total wins, home/kind fallbacks", () => {
+  const enc = (o) => new TextEncoder().encode(JSON.stringify(o));
+  assert.equal(payloadCount(enc({ total: 283, matches: [] })), 283);
+  assert.equal(payloadCount(enc({ matches: [{ home: "A" }, { home: "B" }] })), 2);
+  assert.equal(payloadCount(enc({ sources: [{ kind: "dami" }] })), 1);
+});
+
+test("edge count guard: shrunk fresh build never overwrites good entry", async () => {
+  const cache = fakeCache();
+  let now = 1_000_000;
+  const edge = createEdgeCache({ cache, now: () => now });
+  const url = U("/api/sources?list=1");
+  const good = async () => jsonResp({ total: 283,
+    matches: Array.from({ length: 3 }, (_, i) => ({ home: "A" + i })) });
+  await edge.serve({ request: new Request(url), url, ctx: null, produce: good });
+  now += 20_000; // SWR: background refresh with shrunk build
+  const waits = [];
+  const ctx = { waitUntil: (p) => waits.push(p) };
+  const shrunk = async () => jsonResp({ total: 157,
+    matches: [{ home: "X" }] });
+  const stale = await edge.serve({ request: new Request(url), url, ctx, produce: shrunk });
+  assert.equal((await stale.json()).total, 283);
+  await Promise.all(waits.splice(0));
+  const after = await edge.serve({ request: new Request(url), url, ctx, produce: shrunk });
+  assert.equal((await after.json()).total, 283); // good entry kept
+});
+
+test("restamp age truth: ageSec/Age from snapshotAt, not stored-at", async () => {
+  const cache = fakeCache();
+  const t0 = Date.now();
+  let now = t0;
+  const edge = createEdgeCache({ cache, now: () => now });
+  const url = U("/api/sources?list=1");
+  const snap = new Date(t0 - 52_000).toISOString();
+  const produce = async () => jsonResp({ matches: [{ home: "A" }],
+    snapshotAt: snap, dataAt: snap, ageSec: 0, stale: false,
+    servedAt: snap });
+  const miss = await edge.serve({ request: new Request(url), url, ctx: null, produce });
+  assert.equal(miss.headers.get("x-atv-cache"), "miss");
+  const hit = await edge.serve({ request: new Request(url), url, ctx: null, produce });
+  const body = await hit.json();
+  assert.ok(body.ageSec >= 50, "ageSec truthful, got " + body.ageSec);
+  assert.equal(body.stale, true);
+  assert.ok(Number(hit.headers.get("age")) >= 50);
 });
